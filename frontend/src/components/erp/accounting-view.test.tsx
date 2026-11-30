@@ -614,6 +614,7 @@ describe("AccountingView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Проверить проводки" }));
     fireEvent.click(await screen.findByRole("button", { name: "Сохранить и закрыть" }));
     expect(await screen.findByText("БС-8 · версия 1 сохранена и закрыта.")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Документы", exact: true })).toBeEnabled());
     openPage("Документы", "Ручная операция");
     fireEvent.click(await screen.findByRole("button", { name: /БС-8 · Справка 1/ }));
     expect(await screen.findByRole("region", { name: "История справки" })).toHaveTextContent("accountant · 2026-09-26T10:00:00Z");
