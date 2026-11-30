@@ -161,6 +161,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -344,6 +345,8 @@ describe("HrPayrollView", () => {
   });
 
   it("помечает ручное исключение в печатной ведомости и не смешивает два печатных preview", async () => {
+    vi.setSystemTime(new Date("2026-05-31T21:15:00Z"));
+    const month = "2026-06";
     const printSpy = vi.spyOn(window, "print").mockImplementation(() => {});
     const manualRow = {
       ...policyRow, manual: true, manual_reason: "Отдельное соглашение",
@@ -359,8 +362,9 @@ describe("HrPayrollView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Открыть черновую месячную ведомость" }));
     fireEvent.change(screen.getByLabelText("Сотрудник черновика"), { target: { value: "1" } });
     fireEvent.click(screen.getByRole("button", { name: "Добавить строку" }));
+    expect(screen.getByLabelText("Месяц черновика")).toHaveValue(month);
     for (const label of ["Аванс, BYN", "Налоговый вычет, BYN", "Прочие удержания, BYN"]) {
-      fireEvent.change(screen.getByLabelText(`${label} Иванов Иван ${new Date().toISOString().slice(0, 7)}`), { target: { value: "0" } });
+      fireEvent.change(screen.getByLabelText(`${label} Иванов Иван ${month}`), { target: { value: "0" } });
     }
     fireEvent.click(screen.getByRole("button", { name: "Рассчитать ведомость-черновик" }));
     await screen.findByText(/Готово 1 из 1/);
