@@ -20,11 +20,17 @@ from modules.accounting import (
     shipment_commands,
     trade_settlement_report,
 )
-from modules.accounting.models import BankImportReceipt, Entry, Line, Period, Policy, ShipmentAccountingReceipt
+from modules.accounting.models import (
+    BankImportReceipt,
+    Entry,
+    Line,
+    Period,
+    Policy,
+    ShipmentAccountingReceipt,
+)
 from modules.accounting.schemas import DocumentPostingPolicyInput, Input
 from modules.sales import invoice_settlements
 from modules.sales.access import scope_deals
-
 
 SYSTEM_ACTOR = "system:byn-invoice-bank-receipt"
 

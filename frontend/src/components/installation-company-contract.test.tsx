@@ -18,8 +18,10 @@ it("opens procurement automatically for the configured company without listing o
   vi.stubGlobal("fetch", fetcher);
   render(<ProcurementKanban />);
   expect(await screen.findByLabelText("Канбан закупок")).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole("button", { name: "Обновить канбан" })).toBeEnabled());
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
-  expect(fetcher.mock.calls.some(([url]) => url.includes("/organizations/7/"))).toBe(true);
+  expect(fetcher).toHaveBeenCalledWith("/api/procurement/organizations/7/request-plan-context", { cache: "no-store" });
   expect(fetcher.mock.calls.some(([url]) => /receipt-organizations|organizations\/8/.test(url))).toBe(false);
 });
 

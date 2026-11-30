@@ -46,7 +46,11 @@ from core.services import (
     tnved,
 )
 from core.services.auth import (
-    CurrentUser, can_edit_global_sales_stages, get_current_user, has_permission, require_permission,
+    CurrentUser,
+    can_edit_global_sales_stages,
+    get_current_user,
+    has_permission,
+    require_permission,
 )
 from core.services.installation_settings import (
     InstallationOrganizationUpdate,

@@ -4,7 +4,12 @@ from itertools import batched
 
 from sqlalchemy import and_, or_, select, text
 
-from modules.accounting.input_vat_register import PENDING, PENDING_ESCHF, current_evidence, needs_evidence
+from modules.accounting.input_vat_register import (
+    PENDING,
+    PENDING_ESCHF,
+    current_evidence,
+    needs_evidence,
+)
 from modules.accounting.models import Entry, InputVatRegisterEntry, LateCostReceipt, Line
 from modules.accounting.service import AccountingError, lock_organization
 

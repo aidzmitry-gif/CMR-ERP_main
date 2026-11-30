@@ -207,7 +207,8 @@ jobs:
 
   e2e:
     name: E2E (Playwright, критический путь)
-    runs-on: ubuntu-latest
+    # Playwright 1.60 cannot install Chromium on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:

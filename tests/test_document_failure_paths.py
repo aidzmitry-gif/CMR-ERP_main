@@ -11,7 +11,13 @@ from core.domain.models import Counterparty, OutboxEvent
 from core.services.eventbus import OutboxEventBus
 from modules.finance.document_versions import on_original_issued, on_original_superseded
 from modules.finance.models import Payment
-from modules.sales.documents import capture, contract_invoice_reference, mark_issued, original, validate_static
+from modules.sales.documents import (
+    capture,
+    contract_invoice_reference,
+    mark_issued,
+    original,
+    validate_static,
+)
 from modules.sales.models import Deal, DealDocument, DocumentPackage, Message
 from tests.test_document_versions import make_contract, make_invoice
 
