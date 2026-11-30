@@ -332,6 +332,18 @@ async def repair_result(session, org_id: int, request_key: UUID):
     ))
 
 
+def receipt_matches_entry(receipt: RepairAccountingReceipt, entry: Entry | None) -> bool:
+    return (
+        entry is not None
+        and entry.id == receipt.entry_id
+        and entry.organization_id == receipt.organization_id
+        and entry.operation == "repair_service"
+        and entry.source == f"service:repair:{receipt.organization_id}:{receipt.service_request_id}"
+        and entry.source_version == receipt.source_version
+        and entry.digest == receipt.digest
+    )
+
+
 async def repair_rows(session, org_id: int, month: str | None = None):
     query = select(RepairAccountingReceipt).where(
         RepairAccountingReceipt.organization_id == org_id,

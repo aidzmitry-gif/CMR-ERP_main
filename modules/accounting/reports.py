@@ -8,6 +8,8 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from modules.accounting import opening_import
+from modules.accounting.inventory_quantity_reporting import report_events
 from modules.accounting.models import (
     Entry,
     Inbox,
@@ -24,9 +26,29 @@ def money(value):
     return format(value, ".2f")
 
 
-async def report(session, org_id, start, end):
+def _trial_bucket(trial, account, title, dimensions, currency, *, off_balance=False):
+    key = (account, json.dumps(dimensions, sort_keys=True), currency)
+    return trial.setdefault(key, {
+        "account": account, "title": title, "dimensions": dimensions, "currency": currency,
+        "off_balance": off_balance,
+        "opening": Decimal(0), "debit": Decimal(0), "credit": Decimal(0),
+        "original_opening": Decimal(0), "original_debit": Decimal(0), "original_credit": Decimal(0),
+        "quantity_opening": Decimal(0), "quantity_debit": Decimal(0), "quantity_credit": Decimal(0),
+    })
+
+
+async def report(session, org_id, start, end, *, verified_closed_cost_months=()):
     from modules.accounting.closing_commands import authenticated_entries
     from modules.accounting.fx_revaluation import valuation_currencies
+    from modules.accounting.onec_sale_cost import (
+        OPERATION,
+        PREFIX,
+        REVENUE,
+        REVERSAL,
+        Correction,
+        observed_sale,
+        verified_storno,
+    )
 
     if end < start:
         raise AccountingError("End precedes start")
@@ -38,6 +60,10 @@ async def report(session, org_id, start, end):
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == org_id, Entry.posting_date <= end
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    storno_by_line = await verified_storno(session, org_id, rows)
+    opening_sources = await opening_import.sources_for_entries(session, org_id, {
+        entry.id for entry, _ in rows if entry.opening
+    })
     trial = {}
     balances = defaultdict(lambda: Decimal("0"))
     pnl = defaultdict(lambda: Decimal("0"))
@@ -45,7 +71,10 @@ async def report(session, org_id, start, end):
     movements = []
     opening_movements = []
     pnl_movements = []
+    onec_sales = []
     cash_movements = []
+    cash_opening_adjustment_movements = []
+    cash_valuation_movements = []
     balance_movements = []
     cash_ledger = defaultdict(lambda: Decimal("0"))
     cash_activities = {name: defaultdict(lambda: Decimal("0"))
@@ -55,20 +84,14 @@ async def report(session, org_id, start, end):
             raise AccountingError("Technical financial entry has no verified receipt")
         signed = line.amount if line.side == "debit" else -line.amount
         position_currency = valuation.get(line.id, line.currency)
-        key = (line.account_code, json.dumps(line.dimensions, sort_keys=True), position_currency)
-        bucket = trial.setdefault(key, {
-            "account": line.account_code, "title": line.account_title,
-            "dimensions": line.dimensions, "currency": position_currency,
-            "off_balance": line.category == "off_balance",
-            "opening": Decimal("0"), "debit": Decimal("0"), "credit": Decimal("0"),
-            "original_opening": Decimal("0"), "original_debit": Decimal("0"),
-            "original_credit": Decimal("0"), "quantity_opening": Decimal("0"),
-            "quantity_debit": Decimal("0"), "quantity_credit": Decimal("0"),
-        })
+        bucket = _trial_bucket(trial, line.account_code, line.account_title, line.dimensions, position_currency,
+                               off_balance=line.category == "off_balance")
         before = entry.posting_date < start or (entry.opening and entry.posting_date <= start)
-        column = "opening" if before else line.side
+        storno = storno_by_line.get(line.id)
+        turnover_side, turnover_amount = storno[:2] if storno else (line.side, line.amount)
+        column = "opening" if before else turnover_side
         sign = -1 if before and line.side == "credit" else 1
-        bucket[column] += sign * line.amount
+        bucket[column] += signed if before else turnover_amount
         bucket["original_" + column] += sign * (line.original_amount or Decimal("0"))
         bucket["quantity_" + column] += sign * (line.quantity or Decimal("0"))
         balances[line.category] += signed
@@ -83,7 +106,15 @@ async def report(session, org_id, start, end):
                 "account": line.account_code, "title": line.account_title,
                 "line_id": line.id, "currency": position_currency,
                 **({"ledger_currency": line.currency, "valuation_only": True} if line.id in valuation else {}),
+                **({"storno": {"side": turnover_side, "amount": money(turnover_amount), "native_line": storno[2]}}
+                   if storno else {}),
                 "side": line.side, "amount": money(line.amount), "dimensions": line.dimensions,
+            }
+        source = opening_sources.get(entry.id)
+        if source is not None:
+            movement["opening_import"] = {
+                **source,
+                "detail_path": f"/accounting/organizations/{org_id}/imports/{source['receipt_id']}",
             }
         (opening_movements if before else movements).append(movement)
         if line.category != "off_balance":
@@ -94,15 +125,27 @@ async def report(session, org_id, start, end):
             })
         if is_pnl_movement:
             pnl_movements.append({**movement, "category": line.category})
+            if line.account_code == REVENUE and (entry.operation, line.side) in {(OPERATION, "credit"), (REVERSAL, "debit")}:
+                onec_sales.append({
+                    "state": "confirmed", "source": entry.source, "entry_id": entry.id,
+                    **{key.removeprefix("onec_"): value for key, value in line.dimensions.items()
+                       if key.startswith("onec_")},
+                })
         if line.cash:
-            cash["opening" if before else "movement"] += signed
-            if not before:
-                cash[line.cash_activity or "unclassified"] += signed
-            if line.cash and not before:
+            if before:
+                cash["opening"] += signed
+            elif line.id in valuation:
+                cash["exchange_rate_effect"] += signed
+                cash_valuation_movements.append(movement)
+            else:
+                cash["movement"] += signed
                 if entry.opening:
+                    cash["opening_adjustment"] += signed
                     cash_ledger["opening_adjustment_net"] += signed
                     cash_ledger["opening_adjustment_count"] += 1
+                    cash_opening_adjustment_movements.append(movement)
                 else:
+                    cash[line.cash_activity or "unclassified"] += signed
                     cash_movements.append({**movement, "cash_activity": line.cash_activity})
                     activity = line.cash_activity
                     if activity in cash_activities:
@@ -118,6 +161,12 @@ async def report(session, org_id, start, end):
                         cash_ledger["unclassified_net"] += signed
                         cash_ledger["unclassified_inflow" if signed > 0 else "unclassified_outflow"] += abs(signed)
                         cash_ledger["unclassified_count"] += 1
+    for event in await report_events(session, org_id, end):
+        bucket = _trial_bucket(trial, event["account"], event["title"], event["dimensions"], "BYN")
+        before = event["posting_date"] < start
+        column = "opening" if before else event["side"]
+        direction = -1 if before and event["side"] == "credit" else 1
+        bucket["quantity_" + column] += direction * event["quantity"]
     for bucket in trial.values():
         for prefix in ("", "original_", "quantity_"):
             bucket[prefix + "closing"] = (
@@ -135,10 +184,17 @@ async def report(session, org_id, start, end):
     ))).all()
     final = (any(p.month == end.strftime("%Y-%m") for p in periods)
              and all(p.closed for p in periods) and not pending)
-    primary_pending = (await session.scalars(select(SourceControl.id).where(
+    primary_pending = (await session.scalars(select(SourceControl.source).where(
         SourceControl.organization_id == org_id, SourceControl.month <= end.strftime("%Y-%m"),
         SourceControl.entry_id.is_(None),
     ))).all()
+    for source in primary_pending:
+        if source.startswith(PREFIX):
+            sale = await observed_sale(session, org_id, source)
+            if sale is not None and start <= sale.day <= end:
+                onec_sales.append({"state": "awaiting_cost", "source": source, "number": sale.number,
+                                   "revenue": money(sale.revenue), "cost": None, "gross_profit": None,
+                                   **({"original": str(sale.original)} if isinstance(sale, Correction) else {})})
     manual_pending = (await session.scalars(select(ManualDocument.id).where(
         ManualDocument.organization_id == org_id, ManualDocument.posting_date <= end,
         ManualDocument.entry_id.is_(None),
@@ -158,8 +214,12 @@ async def report(session, org_id, start, end):
         month = start
         grouped = {}
         while month <= end:
-            controls = await closing_snapshot(session, org_id, month.strftime("%Y-%m"))
+            month_id = month.strftime("%Y-%m")
+            controls = await closing_snapshot(session, org_id, month_id)
             items = list(controls["review_items"])
+            if controls["period"]["closed"] and month_id in verified_closed_cost_months:
+                # A new quarterly receipt can certify legacy costs without changing the monthly receipt.
+                items = [item for item in items if item["code"] != "inventory_late_cost_provisional"]
             if not controls["period"]["closed"]:
                 items.append({"code": "reporting_period_open", "count": 1,
                               "message": "Не все месяцы отчёта закрыты."})
@@ -181,6 +241,7 @@ async def report(session, org_id, start, end):
     current_result = -balances["income"] - balances["expense"]
     assets, liabilities, equity = balances["asset"], -balances["liability"], -balances["equity"]
     difference = assets - liabilities - equity - current_result
+    cash_closing = cash["opening"] + cash["movement"] + cash.get("exchange_rate_effect", Decimal("0"))
     return {
         "organization_id": org_id, "from": str(start), "to": str(end),
         "status": "closed_periods" if final else "preliminary",
@@ -191,7 +252,10 @@ async def report(session, org_id, start, end):
         "movements": movements,
         "opening_movements": opening_movements,
         "pnl_movements": pnl_movements,
+        **({"onec_sales": onec_sales} if onec_sales else {}),
         "cash_movements": cash_movements,
+        "cash_opening_adjustment_movements": cash_opening_adjustment_movements,
+        "cash_valuation_movements": cash_valuation_movements,
         "balance_movements": balance_movements,
         "balance": {"assets": money(assets), "liabilities": money(liabilities),
                     "equity": money(equity), "current_result": money(current_result),
@@ -199,7 +263,7 @@ async def report(session, org_id, start, end):
         "pnl": {"income": money(-pnl["income"]), "expenses": money(pnl["expense"]),
                 "profit": money(-pnl["income"] - pnl["expense"])},
         "cashflow": {**{k: money(v) for k, v in cash.items()},
-                     "closing": money(cash["opening"] + cash["movement"])},
+                     "closing": money(cash_closing)},
         "cashflow_ledger": {
             "opening": money(cash["opening"]),
             "external_inflow": money(cash_ledger["external_inflow"]),
@@ -213,7 +277,8 @@ async def report(session, org_id, start, end):
             "unclassified_count": int(cash_ledger["unclassified_count"]),
             "opening_adjustment_net": money(cash_ledger["opening_adjustment_net"]),
             "opening_adjustment_count": int(cash_ledger["opening_adjustment_count"]),
-            "closing": money(cash["opening"] + cash["movement"]),
+            "closing": money(cash_closing),
+            **({"exchange_rate_effect": money(cash["exchange_rate_effect"])} if cash_valuation_movements else {}),
             "activities": {name: {key: money(bucket[key]) for key in ("inflow", "outflow", "net")}
                            for name, bucket in cash_activities.items()},
         },

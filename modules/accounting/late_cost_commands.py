@@ -1,14 +1,26 @@
 """Internal atomic late-cost command; public authorization belongs to its caller."""
+import json
 from uuid import UUID
 
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from modules.accounting import service
+from modules.accounting.expenses import validate_late_cost_articles
 from modules.accounting.late_cost_posting import candidate
 from modules.accounting.late_cost_preview import preview
 from modules.accounting.late_cost_receipts import LateCostCommand, verify_receipt
 from modules.accounting.models import LateCostReceipt, SourceControl
+
+FOREIGN_SUPPLIER_ACCOUNT_REQUIRED = "Foreign period expense requires a monetary supplier account in the approved currency policy"
+
+
+class InvalidLateCostAccountRole(service.AccountingError):
+    def __init__(self, code, category, quantity_tracking):
+        super().__init__("Late-cost account role or quantity tracking is inconsistent")
+        self.code = code
+        self.category = category
+        self.quantity_tracking = quantity_tracking
 
 
 class LateCostConfirmation(LateCostCommand):
@@ -20,20 +32,47 @@ class LateCostConfirmation(LateCostCommand):
 async def prepare(session, organization_id, expense_id, command, procurement):
     calculated = await preview(session, organization_id, expense_id, command.allocation, procurement)
     posting = candidate(calculated, command.accounts)
-    accounts, _ = await service.validate_posting(session, organization_id, posting, late_cost=True)
-    validate_account_roles(posting, accounts)
+    _, policy = await service.validate_posting(
+        session, organization_id, posting, late_cost=True, late_cost_account_roles="standard",
+    )
+    document = calculated["history"]["document"]
+    if posting.rule_version == service.FOREIGN_PERIOD_EXPENSE_RULE:
+        if (not policy.normative_verified or not policy.currency_revaluation
+                or command.accounts.settlement_account not in policy.currency_revaluation.get("monetary_accounts", [])):
+            raise service.AccountingError(FOREIGN_SUPPLIER_ACCOUNT_REQUIRED)
+        document = {**document, "fx_valued_rows": calculated["expense_lines_byn"]}
+    await verify_expense_row_classification(session, organization_id, document, command.accounts, posting.posting_date)
     return calculated, posting
+
+
+async def verify_expense_row_classification(session, org, document, accounts, posting_on):
+    await validate_late_cost_articles(session, org, accounts.excluded_costs)
+    if document.get("expense_lines") is None:
+        return
+    if session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("""
+        SELECT to_regprocedure('accounting.period_expense_rows_issue(integer,jsonb,jsonb,date)') IS NOT NULL
+    """)):
+        raise service.AccountingError("Itemized expenses require the verified accounting schema")
+    issue = await session.scalar(text("""
+        SELECT accounting.period_expense_rows_issue(:org,CAST(:source AS jsonb),CAST(:costs AS jsonb),:on)
+    """), {"org": org, "source": json.dumps(document),
+           "costs": json.dumps(accounts.model_dump(mode="json")["excluded_costs"]), "on": posting_on})
+    if issue:
+        raise service.AccountingError(issue)
 
 
 def validate_account_roles(posting, accounts, *, material=False):
     """Keep settlement, expense and inventory semantics shared by both writers."""
+    asset_roots = {"10", "41", "18", "20"} if material else {"10", "41", "18"}
     for line in posting.lines:
-        account = accounts[line.account]
+        account = accounts.get(line.account)
+        if account is None:
+            continue
         root = line.account.split(".")[0]
-        asset_roots = {"10", "41", "18", "20"} if material else {"10", "41", "18"}
         category = "asset" if root in asset_roots else "liability" if root == "60" else "expense"
-        if account.category != category or account.cash or account.quantity_tracking != (root in {"10", "41"}):
-            raise service.AccountingError("Late-cost account role or quantity tracking is inconsistent")
+        tracks_quantity = root in {"10", "41"}
+        if account.category != category or account.cash or account.quantity_tracking != tracks_quantity:
+            raise InvalidLateCostAccountRole(line.account, category, tracks_quantity)
 
 
 async def confirm(session, organization_id, expense_id, command: LateCostCommand, request_key: UUID,

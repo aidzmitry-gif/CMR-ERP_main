@@ -31,7 +31,7 @@ import logging
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.office.models import OfficeDoc
@@ -198,6 +198,33 @@ def _deal_id(payload: dict) -> int | None:
         return None
 
 
+def _canonical_auto_deal_id(payload: dict) -> int | None:
+    """Strict deal key for automatic win projection; None keeps the legacy ref path."""
+    raw = payload.get("deal_id")
+    if raw in (None, ""):
+        return None
+    if type(raw) is not int or not 1 <= raw <= 2_147_483_647:
+        raise ValueError("sales.deal.won requires a canonical positive 32-bit deal_id")
+    return raw
+
+
+async def _lock_auto_won_deal(session: AsyncSession, deal_id: int) -> None:
+    """Lock only cooperating auto-won projections for this deal identity."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        isolation = await session.scalar(text("SHOW transaction_isolation"))
+        if not isinstance(isolation, str) or isolation.lower() != "read committed":
+            raise RuntimeError("Automatic Office projection requires PostgreSQL READ COMMITTED")
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+            {"scope": f"office.sales-deal-won.v1:{deal_id}"},
+        )
+    elif dialect == "sqlite":
+        await session.execute(update(OfficeDoc).where(OfficeDoc.id == -1).values(id=OfficeDoc.id))
+    else:
+        raise RuntimeError("Automatic Office projection requires a verified transaction lock")
+
+
 def _outstanding(payload: dict) -> Decimal:
     """Остаток к оплате из события (``outstanding``, строка BYN). Нет/мусор → 0 (=полная оплата).
 
@@ -249,13 +276,47 @@ async def on_deal_won(payload: dict, ctx) -> None:
     session: AsyncSession = ctx.session
     sales_ref = _first(payload, "deal_ref", "number", "deal_id", "entity_ref")
 
-    existing = await _find_doc(session, allow_protected=True, sales_ref=sales_ref)
-    if existing is not None:
-        logger.info("office: deal %s уже заведён как %s", sales_ref, existing.number)
-        return
+    deal_id = _canonical_auto_deal_id(payload)
+    if deal_id is not None:
+        await _lock_auto_won_deal(session, deal_id)
+        matches = (
+            await session.execute(
+                select(OfficeDoc)
+                .where(OfficeDoc.deal_id == deal_id)
+                .order_by(OfficeDoc.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().all()
+        if matches:
+            # Any linked record (including multiple manual/legacy records) makes
+            # this a no-op. Never choose, merge or rewrite one of them here.
+            return
+
+        if sales_ref:
+            ref_matches = (
+                await session.execute(
+                    select(OfficeDoc.id, OfficeDoc.deal_id)
+                    .where(OfficeDoc.sales_ref == sales_ref)
+                    .order_by(OfficeDoc.id)
+                    .limit(2)
+                )
+            ).all()
+            if ref_matches:
+                if len(ref_matches) == 1 and ref_matches[0].deal_id is None:
+                    # One exact ref-only legacy doc is preserved but never rebound
+                    # from a string number to a numeric identity automatically.
+                    return
+                raise ValueError("Office sales_ref conflicts with a different or legacy deal document")
+    else:
+        # Keep legacy reference-only deliveries on their established behavior.
+        existing = await _find_doc(session, allow_protected=True, sales_ref=sales_ref)
+        if existing is not None:
+            logger.info("office: deal %s уже заведён как %s", sales_ref, existing.number)
+            return
 
     doc = OfficeDoc(
-        deal_id=_deal_id(payload),                       # целочисленная ручка для join с финансами
+        deal_id=deal_id if deal_id is not None else _deal_id(payload),  # целочисленная ручка для join с финансами
         company=_first(payload, "company", "client", "counterparty"),
         title=_first(payload, "title", "subject", "product"),
         amount=Decimal(str(payload.get("amount") or 0)),

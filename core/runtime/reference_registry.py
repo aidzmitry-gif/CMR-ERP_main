@@ -146,7 +146,7 @@ SYSTEM_REFERENCES: tuple[Reference, ...] = (
         title="Номенклатура",
         department="Общие",
         owner_schema="public",
-        endpoint="/refs/skus",
+        endpoint="/system/refs/skus",
         columns=(
             _CODE,
             _TITLE,
@@ -155,11 +155,11 @@ SYSTEM_REFERENCES: tuple[Reference, ...] = (
                 "category_id", "Группа", "number",
                 semantic="ссылка на группу номенклатуры (core.nomenclature_groups)",
             ),
-            ReferenceColumn("attributes", "Характеристики", "json", semantic="переменные атрибуты (JSONB)"),
+            _ACTIVE,
         ),
-        permissions=("refs.view", "refs.edit"),
+        permissions=("refs.view", "system.write"),
         ai_exposed=True,
-        description="Номенклатура (товарные позиции) + характеристики.",
+        description="Номенклатура: просмотр и создание товара; правка мастер-полей идёт через карточку SKU.",
     ),
     Reference(
         key="core.sku_history",

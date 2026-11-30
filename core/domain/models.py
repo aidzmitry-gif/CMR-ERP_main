@@ -11,6 +11,7 @@ from hashlib import blake2b
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -479,6 +480,8 @@ class OutboxEvent(Base):
     event_type: Mapped[str] = mapped_column(String(128))
     version: Mapped[int] = mapped_column(default=1, server_default="1")
     payload: Mapped[dict] = mapped_column(JSON)
+    # PG stamped only for a tagged win envelope; NULL for legacy and SQLite.
+    born_root_xid: Mapped[int | None] = mapped_column(BigInteger)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     processed_at: Mapped[datetime | None] = mapped_column(DateTime)
 

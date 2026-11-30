@@ -10,6 +10,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
+from core.services.sku_master import unit_physical_profile
 from modules.accounting import service
 
 DocumentKind = Literal["tn", "ttn"]
@@ -116,6 +117,106 @@ def _policy_blocker(status: str) -> str | None:
     return messages.get(status)
 
 
+def _mass(quantity, unit_mass):
+    if unit_mass is None:
+        return None
+    if type(unit_mass) is not int or unit_mass <= 0:
+        raise service.AccountingError("Shipment mass source is invalid")
+    total = Decimal(quantity) * unit_mass
+    if not total.is_finite() or total <= 0 or total != total.to_integral_value():
+        return None
+    return int(total) if total <= 2**53 - 1 else None
+
+
+def _item_batches(batches, line, profile):
+    result = []
+    for batch in batches:
+        metadata = batch["metadata"] or {}
+        if batch.get("unit") is not None and batch["unit"] != line["unit"]:
+            raise service.AccountingError("Shipment batch unit differs from the issued invoice")
+        measured = "measured_packed_unit_mass_g" in metadata
+        packed = metadata.get("measured_packed_unit_mass_g", profile.get("packed_mass_g"))
+        net = profile.get("net_mass_g")
+        if type(packed) is int and net is not None and packed < net:
+            raise service.AccountingError("Shipment packed mass is lower than its net mass")
+        item = {
+            **{field: batch[field] for field in ("source_movement_id", "receipt_line_id", "qty", "lot", "primary_source_line")},
+            "country_of_origin": metadata.get("country_of_origin"),
+            "is_imported": metadata.get("is_imported"),
+            "import_document_reference": metadata.get("import_document_reference"),
+            "tnved_code": metadata.get("tnved_code") or line.get("tnved_code"),
+            "packed_unit_mass_g": packed,
+            "packed_mass_total_g": _mass(batch["qty"], packed),
+            "packed_mass_source": None if packed is None else "purchase_batch" if measured else "issued_invoice",
+        }
+        if "measured_packed_unit_volume_mm3" in metadata:
+            volume = metadata["measured_packed_unit_volume_mm3"]
+            # Preserve exact values above the browser's safe integer range.
+            item["measured_packed_unit_volume_mm3"] = None if volume is None else str(volume)
+        if "actual_batch_duty" in metadata:
+            # The receipt records duty for the whole batch. It is not a shipment charge.
+            duty = metadata["actual_batch_duty"]
+            item["actual_batch_duty"] = None if duty is None else dict(duty)
+        return_origin = batch.get("customer_return_origin")
+        if return_origin is not None:
+            expected = {
+                "admission_id", "quality_line_id", "accounting_receipt_id", "accounting_line_id",
+                "original_lot", "restored_cost_byn", "unit",
+            }
+            if not isinstance(return_origin, dict):
+                raise service.AccountingError("Shipment customer return lineage is invalid")
+            try:
+                restored_cost = Decimal(str(return_origin.get("restored_cost_byn")))
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                raise service.AccountingError("Shipment customer return cost evidence is invalid") from exc
+            if (set(return_origin) != expected
+                    or any(type(return_origin.get(key)) is not int or return_origin[key] <= 0
+                           for key in ("admission_id", "quality_line_id", "accounting_receipt_id", "accounting_line_id"))
+                    or not isinstance(return_origin.get("original_lot"), str) or not return_origin["original_lot"].strip()
+                    or not isinstance(return_origin.get("unit"), str) or not return_origin["unit"].strip()
+                    or not isinstance(return_origin.get("restored_cost_byn"), str)
+                    or not restored_cost.is_finite() or restored_cost <= 0):
+                raise service.AccountingError("Shipment customer return lineage is invalid")
+            if return_origin["unit"] != line["unit"]:
+                raise service.AccountingError("Customer return origin unit differs from issued invoice")
+            item["customer_return_origin"] = dict(return_origin)
+        result.append(item)
+    return result
+
+
+def _product_fields(line: dict, quantity: str, batches: list) -> dict:
+    if not line:
+        return {}
+    gross = line.get("gross_unit")
+    net = line.get("price")
+    _, physical = unit_physical_profile({"unit_physical": line.get("unit_physical")}, line["unit"])
+    profile = physical or {}
+    batch_facts = _item_batches(batches, line, profile)
+    masses = [batch["packed_mass_total_g"] for batch in batch_facts]
+    packed_total = _mass(quantity, profile.get("packed_mass_g"))
+    if masses:
+        packed_total = sum(masses) if all(mass is not None for mass in masses) else None
+        if packed_total is not None and packed_total > 2**53 - 1:
+            packed_total = None
+    qty = Decimal(quantity)
+    per_pack = profile.get("units_per_package")
+    packages = (int(qty) + per_pack - 1) // per_pack if per_pack and qty == qty.to_integral_value() else None
+    return {
+        "name": line.get("name"),
+        "unit": line.get("unit"),
+        "unit_price": gross if gross is not None else net,
+        "unit_price_basis": "gross" if gross is not None else "net" if net is not None else None,
+        "currency": line.get("currency"),
+        "vat_rate": line.get("vat_rate"),
+        "vat_basis": line.get("vat_basis"),
+        "tnved_code": line.get("tnved_code"),
+        "net_mass_total_g": _mass(quantity, profile.get("net_mass_g")),
+        "packed_mass_total_g": packed_total,
+        "estimated_packages": packages,
+        "batches": batch_facts,
+    }
+
+
 def build(receipt: dict, kind: DocumentKind | None = None, policy: object | None = None) -> dict:
     """Return a stable, source-bound TN/TTN preparation package."""
     if not isinstance(receipt, dict) or not isinstance(receipt.get("snapshot"), dict):
@@ -128,6 +229,14 @@ def build(receipt: dict, kind: DocumentKind | None = None, policy: object | None
     label = {"tn": "ТН", "ttn": "ТТН"}.get(selected) if selected else None
     required = list(_COMMON_REQUIRED) + (list(_TTN_REQUIRED) if selected == "ttn" else [])
     source_recipient = receipt.get("source_recipient")
+    contract_basis = receipt.get("source_contract_basis") or {}
+    contract_identity = None
+    if contract_basis.get("status") == "verified":
+        contract_identity = {"reference": "sales.deal_document", "source": "sales",
+                             "id": contract_basis["contract_id"], "number": contract_basis["contract_number"],
+                             "version": contract_basis["contract_version"], "title": "Договор продажи"}
+    invoice_lines = receipt.get("source_invoice_lines", {})
+    source_batches = receipt.get("source_batches", {})
     prefilled = {
         "source_key": receipt.get("source_key"),
         "source_digest": receipt.get("digest"),
@@ -136,6 +245,8 @@ def build(receipt: dict, kind: DocumentKind | None = None, policy: object | None
         "sales_document_id": snapshot.get("document_id"),
         "sales_document_version": snapshot.get("document_version"),
         "recipient_identity": source_recipient,
+        "contract_identity": contract_identity,
+        "commercial": receipt.get("source_commercial"),
         "operation_date": snapshot.get("operation_date"),
         "items": [
             {
@@ -144,6 +255,8 @@ def build(receipt: dict, kind: DocumentKind | None = None, policy: object | None
                 "warehouse": row.get("warehouse"),
                 "quantity": row.get("qty"),
                 "source": row.get("source"),
+                **_product_fields(invoice_lines.get(row.get("line_no"), {}), row["qty"],
+                                  source_batches.get(row["source"], [])),
             }
             for row in lines
         ],

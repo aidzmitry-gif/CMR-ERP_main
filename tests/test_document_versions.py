@@ -135,20 +135,24 @@ async def test_revision_draft_issue_history_and_payment_identity(api, session):
     payload = {'reason': 'New agreed price', 'request_key': 'revision-key-1'}
     revision = await api.post(f"/sales/documents/{old['id']}/revision", json=payload)
     assert revision.status_code == 201, revision.text
+    assert revision.headers.get("cache-control") == "private, no-store"
     new = revision.json()
     assert new['status'] == 'draft' and new['supersedes_id'] == old['id']
     assert new['id'] != old['id'] and new['number'] != old['number']
     assert new['version'] == 2 and new['content_sha256'] is None
     duplicate = await api.post(f"/sales/documents/{old['id']}/revision", json=payload)
     assert duplicate.json()['id'] == new['id']
+    assert duplicate.headers.get("cache-control") == "private, no-store"
     changed_key = await api.post(f"/sales/documents/{old['id']}/revision", json={**payload, 'reason': 'Different reason'})
     assert changed_key.status_code == 409
+    assert changed_key.headers.get("cache-control") == "private, no-store"
     session.add(PriceQuote(sku_code=sku.code, counterparty=cp.name, price=Decimal('150')))
     await session.commit()
     assert (await api.patch(f"/sales/deal-items/{item['id']}", json={'unit_price': '150.00'})).status_code == 200
     issued = await api.post(f"/sales/documents/{new['id']}/issue")
     # New replacement issue requires ERP payload and an implemented exact release.
     assert issued.status_code == 422, issued.text
+    assert issued.headers.get("cache-control") == "private, no-store"
     assert (await api.get(f"/sales/documents/{old['id']}/render")).content == before
     assert (await session.get(DealDocument, old['id'])).superseded_by_id is None
     assert (await session.get(DealDocument, new['id'])).original_html is None
@@ -204,7 +208,7 @@ async def test_legacy_original_is_never_reconstructed(api, session):
 
 async def test_creation_retries_do_not_duplicate_document_or_events(api, session):
     from tests.test_invoice_issuance import command, create, seed
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     cmd, _ = await command(api, ids, base)
     first = await create(api, ids, cmd)
     assert first.status_code == 201, first.text
@@ -302,3 +306,38 @@ async def test_draft_preview_does_not_freeze_live_data(api, session):
     assert (await session.get(DealDocument, new['id'])).original_html is None
     issued = await api.post(f"/sales/documents/{new['id']}/issue")
     assert issued.status_code == 422
+
+
+async def test_contract_preview_shows_current_total_even_without_template_placeholder(api, session):
+    deal, _, _, _, _ = await make_invoice(api, session)
+    contract, template = await make_contract(api, session, deal)
+    approved = await api.post(f"/sales/documents/{contract['id']}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    original_path = f"/sales/documents/{contract['id']}/render"
+    original = await api.get(original_path)
+    response = await api.post(f"/sales/documents/{contract['id']}/revision", json={
+        "reason": "Check the current total", "request_key": "contract-current-preview",
+    })
+    assert response.status_code == 201, response.text
+    revision_id = response.json()["id"]
+    assert response.json()["amount"] == 200
+
+    template.body = "<p>{{number}}</p><p>Payment terms only</p>"
+    deal_row = await session.get(Deal, deal["id"])
+    draft = await session.get(DealDocument, revision_id)
+    for amount in ("250.75", "260.05"):
+        deal_row.amount = Decimal(amount)
+        await session.commit()
+        preview = await api.get(f"/sales/documents/{revision_id}/preview")
+        assert preview.status_code == 200, preview.text
+        assert preview.headers["cache-control"] == "private, no-store"
+        assert f"Сумма договора {amount} BYN" in preview.text
+        assert "Payment terms only" in preview.text
+        await session.refresh(draft)
+        assert draft.snapshot_json is None and draft.original_html is None
+        assert draft.amount == Decimal("200.00")
+
+    submitted = await api.post(f"/sales/documents/{revision_id}/issue")
+    assert submitted.status_code == 200, submitted.text
+    assert (submitted.json()["amount"], submitted.json()["currency"]) == (260.05, "BYN")
+    assert (await api.get(original_path)).content == original.content

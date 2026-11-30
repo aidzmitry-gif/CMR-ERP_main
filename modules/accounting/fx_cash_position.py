@@ -1,8 +1,4 @@
-"""Read-only foreign-currency cash position for a future bank-payment workflow.
-
-This helper deliberately has no payment, posting, rate selection, or valuation
-behaviour.  It reports only the immutable ledger position as of one date.
-"""
+"""Read foreign-currency cash and authenticated adjustments as of one date."""
 from datetime import date
 from decimal import Decimal
 
@@ -16,12 +12,9 @@ from modules.accounting.models import Entry, Line
 
 async def position(session, org_id: int, *, as_of: date, account_code: str,
                    dimensions: dict[str, str], currency: str) -> dict:
-    """Return a dated cash position without guessing rates or analytics.
+    """Return a dated position, attributing BYN adjustments to their receipt currency."""
+    from modules.accounting.fx_bank_posting import is_statement_byn_cash
 
-    A BYN line on the selected foreign-currency cash position cannot currently
-    be attributed to a documented cash valuation receipt.  Reject it rather
-    than silently mixing it into carrying value.
-    """
     if not isinstance(currency, str) or len(currency) != 3 or currency != currency.upper() or currency == "BYN":
         raise service.AccountingError("Cash position requires one explicit non-BYN currency")
     if await session.scalar(select(Currency.code).where(
@@ -45,13 +38,13 @@ async def position(session, org_id: int, *, as_of: date, account_code: str,
     original = Decimal("0")
     carrying = Decimal("0")
     source_lines = []
+    byn_lines = []
     for entry, line in rows:
         if line.dimensions != requested_dimensions:
             continue
         if line.currency == "BYN":
-            raise service.AccountingError(
-                "Cash position has an unsupported BYN movement; documented cash valuation-only records are required"
-            )
+            byn_lines.append((entry, line))
+            continue
         if line.currency != currency:
             continue
         if line.original_amount is None:
@@ -82,6 +75,17 @@ async def position(session, org_id: int, *, as_of: date, account_code: str,
         "input": {"account": account_code, "dimensions": requested_dimensions, "currency": currency},
         "account_versions": [account_version], "source_lines": source_lines,
     }
+    if byn_lines:
+        key = (account_code, fx._canonical(requested_dimensions), currency)
+        balances = {key: {"book": carrying, "line_ids": [row["line_id"] for row in source_lines]}}
+        attribution = {}
+        basis["prior_valuations"] = await fx._prior_valuations(
+            session, org_id, as_of, balances, {row["entry_id"] for row in source_lines}, attribution,
+        )
+        for entry, line in byn_lines:
+            if line.id not in attribution and not await is_statement_byn_cash(session, entry, line):
+                raise service.AccountingError("Cash position has an unsupported BYN movement")
+        carrying = balances[key]["book"]
     return {
         "status": "preview_only", "posting_available": False, "basis_digest": fx._digest(basis),
         "basis": basis, "original_balance": str(original), "book_balance": str(carrying),

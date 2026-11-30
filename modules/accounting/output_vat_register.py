@@ -14,7 +14,8 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select, text
+from sqlalchemy.orm import aliased
 
 from modules.accounting import service
 from modules.accounting.models import Entry, Line, OutputVatRegisterEntry, Period
@@ -34,6 +35,7 @@ class OutputVatRegisterInput(Input):
     treatment_basis: str = Field(min_length=10, max_length=2000)
     export_evidence: str | None = Field(default=None, max_length=2000)
     evidence: str = Field(min_length=10, max_length=2000)
+    finalizes_id: int | None = Field(default=None, gt=0, strict=True)
 
     @model_validator(mode="after")
     def validate_explicit_evidence(self):
@@ -52,6 +54,25 @@ class OutputVatRegisterConfirmInput(OutputVatRegisterInput):
     digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+PENDING_TREATMENTS = ("not_assessed", "pending")
+PENDING_ESCHF = ("not_provided", "pending")
+
+
+def current_evidence():
+    successor = aliased(OutputVatRegisterEntry)
+    return ~select(successor.id).where(
+        successor.finalizes_id == OutputVatRegisterEntry.id,
+    ).correlate(OutputVatRegisterEntry).exists()
+
+
+def _command(data, *, preview=False):
+    excluded = {"digest"} if preview else set()
+    if data.finalizes_id is None:
+        # Keep original request hashes and audited commands stable for retry.
+        excluded.add("finalizes_id")
+    return data.model_dump(mode="json", exclude=excluded)
+
+
 def _period(value: str) -> str:
     try:
         parsed = date.fromisoformat(value + "-01")
@@ -68,9 +89,21 @@ def _digest(value: dict) -> str:
     ).encode()).hexdigest()
 
 
+async def _return_origin(session, entry: Entry, line: Line) -> dict | None:
+    if entry.operation != "customer_return" or session.get_bind().dialect.name != "postgresql":
+        return None
+    if not await session.scalar(text(
+        "SELECT to_regprocedure('accounting.output_vat_return_origin(integer,integer,integer)') IS NOT NULL"
+    )):
+        return None
+    return await session.scalar(text("SELECT accounting.output_vat_return_origin(:org, :entry, :line)"),
+                                {"org": entry.organization_id, "entry": entry.id, "line": line.id})
+
+
 def serialize_row(row: OutputVatRegisterEntry) -> dict:
     return {
         "id": row.id,
+        **({"finalizes_id": row.finalizes_id} if row.finalizes_id is not None else {}),
         "organization_id": row.organization_id,
         "request_key": row.request_key,
         "entry_id": row.entry_id,
@@ -91,6 +124,7 @@ def serialize_row(row: OutputVatRegisterEntry) -> dict:
         "export_evidence": row.export_evidence,
         "evidence": row.evidence,
         "command": row.command,
+        **({"return_origin": row.command["return_origin"]} if "return_origin" in row.command else {}),
         "digest": row.digest,
         "actor": row.actor,
         "created_at": row.created_at,
@@ -98,36 +132,47 @@ def serialize_row(row: OutputVatRegisterEntry) -> dict:
     }
 
 
-async def worksheet(session, org_id: int, start: date, end: date) -> dict:
+def needs_evidence(treatment: str, eschf: str, export_evidence: str | None) -> bool:
+    return (
+        treatment in PENDING_TREATMENTS
+        or eschf in PENDING_ESCHF
+        or (treatment == "zero_export" and not export_evidence)
+    )
+
+
+async def worksheet(session, org_id: int, start: date, end: date, *, review=None) -> dict:
     """Return posted 90.2 lines with explicit register state for accountant review."""
     if end < start:
         raise service.AccountingError("End precedes start")
     await service.lock_organization(session, org_id)
-    records = (await session.execute(select(Entry, Line).join(
+    records = (await session.execute(select(Entry, Line, OutputVatRegisterEntry).join(
         Line, Line.entry_id == Entry.id,
-    ).where(
+    ).outerjoin(OutputVatRegisterEntry, and_(
+        OutputVatRegisterEntry.organization_id == Entry.organization_id,
+        OutputVatRegisterEntry.entry_id == Entry.id,
+        OutputVatRegisterEntry.line_id == Line.id,
+        current_evidence(),
+    )).where(
         Entry.organization_id == org_id,
         Entry.posting_date >= start,
         Entry.posting_date <= end,
+        Entry.operation.not_in(("period_close", "period_reopen")),
         or_(Line.account_code == "90.2", Line.account_code.like("90.2.%")),
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
-    line_ids = [line.id for _, line in records]
-    registered = {}
-    if line_ids:
-        register_rows = (await session.scalars(select(OutputVatRegisterEntry).where(
-            OutputVatRegisterEntry.organization_id == org_id,
-            OutputVatRegisterEntry.line_id.in_(line_ids),
-        ))).all()
-        registered = {row.line_id: row for row in register_rows}
     rows = []
     totals = {"debit": Decimal("0"), "credit": Decimal("0"),
               "opening_debit": Decimal("0"), "opening_credit": Decimal("0")}
-    for entry, line in records:
-        register = registered.get(line.id)
+    for entry, line, register in records:
+        incomplete = register is not None and needs_evidence(
+            register.tax_treatment, register.eschf_status, register.export_evidence,
+        )
+        if (review == "unregistered" and register is not None) or (review == "incomplete" and not incomplete):
+            continue
         dimensions = line.dimensions or {}
         issues = []
-        if line.side != "debit":
-            issues.append("output_vat_source_must_be_debit")
+        origin = await _return_origin(session, entry, line) if line.side == "credit" else None
+        if line.side == "credit" and origin is None:
+            issues.append("output_vat_credit_without_return")
         if line.amount <= Decimal("0"):
             issues.append("output_vat_source_must_be_positive")
         raw_rate = dimensions.get("vat_rate")
@@ -144,22 +189,27 @@ async def worksheet(session, org_id: int, start: date, end: date) -> dict:
         rows.append({
             "entry_id": entry.id, "line_id": line.id, "source": entry.source,
             "source_version": entry.source_version, "operation": entry.operation,
-            "posting_date": entry.posting_date, "document_date": entry.document_date,
-            "operation_date": entry.operation_date, "opening": entry.opening,
+            "posting_date": entry.posting_date.isoformat(), "document_date": entry.document_date.isoformat(),
+            "operation_date": entry.operation_date.isoformat(), "opening": entry.opening,
             "correction_of": entry.correction_of, "account_code": line.account_code,
             "account_title": line.account_title, "side": line.side,
             "amount": format(line.amount, ".2f"), "currency": line.currency,
             "dimensions": dimensions, "review_issues": issues,
+            **({"return_origin": origin} if origin is not None else {}),
             "tax_treatment": register.tax_treatment if register else "not_assessed",
             "register_id": register.id if register else None,
             "register_tax_period": register.tax_period if register else None,
+            "register_invoice_reference": register.invoice_reference if register else None,
+            "register_treatment_basis": register.treatment_basis if register else None,
+            "register_export_evidence": register.export_evidence if register else None,
             "register_eschf_status": register.eschf_status if register else None,
             "register_eschf_identifier": register.eschf_identifier if register else None,
             "register_digest": register.digest if register else None,
+            "register_needs_evidence": incomplete,
             "entry_digest": entry.digest, "registered": register is not None,
         })
     return {
-        "organization_id": org_id, "start": start, "end": end,
+        "organization_id": org_id, "start": start.isoformat(), "end": end.isoformat(),
         "status": "review_worksheet", "statutory_certified": False,
         "vat_treatment_verified": False, "rows": rows,
         "totals": {key: format(value, ".2f") for key, value in totals.items()},
@@ -183,19 +233,26 @@ async def _source(session, org_id: int, data: OutputVatRegisterInput):
         raise service.AccountingError("The source posting changed; read it again")
     if not line.account_code == "90.2" and not line.account_code.startswith("90.2."):
         raise service.AccountingError("The selected source line is not an accrued-output-VAT account")
-    if line.side != "debit" or line.amount <= Decimal("0"):
-        raise service.AccountingError("Output-VAT source must be a positive debit line")
+    if entry.operation in {"period_close", "period_reopen"} or line.amount <= Decimal("0"):
+        raise service.AccountingError("Для регистрации нужна положительная строка хозяйственной операции по НДС.")
+    origin = None
+    if line.side == "credit":
+        origin = await _return_origin(session, entry, line)
+        if origin is None:
+            raise service.AccountingError("Кредитовая строка НДС требует подтверждённой квитанции возврата.")
+        if data.tax_period != entry.posting_date.strftime("%Y-%m"):
+            raise service.AccountingError("Укажите месяц проведения корректировки НДС.")
     closed = await session.scalar(select(Period.id).where(
         Period.organization_id == org_id, Period.month == data.tax_period, Period.closed.is_(True),
     ))
     if closed is not None:
         raise service.AccountingError("Reopen the tax period before adding a register classification")
-    return entry, line
+    return entry, line, origin
 
 
 async def prepare_register(session, org_id: int, data: OutputVatRegisterInput) -> dict:
-    entry, line = await _source(session, org_id, data)
-    command = data.model_dump(mode="json", exclude={"digest"})
+    entry, line, origin = await _source(session, org_id, data)
+    command = _command(data, preview=True)
     source = {
         "entry_id": entry.id,
         "line_id": line.id,
@@ -209,13 +266,18 @@ async def prepare_register(session, org_id: int, data: OutputVatRegisterInput) -
         "amount": format(line.amount, ".2f"),
         "currency": line.currency,
         "account_code": line.account_code,
+        **({"return_origin": origin} if origin is not None else {}),
     }
     digest = _digest({"command": command, "source": source})
     existing = await session.scalar(select(OutputVatRegisterEntry).where(
         OutputVatRegisterEntry.organization_id == org_id,
         OutputVatRegisterEntry.entry_id == entry.id,
         OutputVatRegisterEntry.line_id == line.id,
+        current_evidence(),
     ))
+    if data.finalizes_id is not None:
+        await _validate_finalization(session, org_id, data, existing)
+    available = existing is None or data.finalizes_id is not None
     return {
         "organization_id": org_id,
         "source": source,
@@ -231,42 +293,66 @@ async def prepare_register(session, org_id: int, data: OutputVatRegisterInput) -
         },
         "command": command,
         "digest": digest,
-        "status": "already_registered" if existing else "reviewed_output_vat",
-        "register_available": existing is None,
+        "status": "reviewed_output_vat" if available else "already_registered",
+        "register_available": available,
         "registered_id": existing.id if existing else None,
         "statutory_certified": False,
         "vat_treatment_verified": False,
     }
 
 
+async def _validate_finalization(session, org_id, data, existing):
+    if existing is None or existing.id != data.finalizes_id:
+        raise service.AccountingError("Открытая сверка исходящего НДС изменилась. Обновите строки реестра.")
+    treatment_pending = existing.tax_treatment in PENDING_TREATMENTS
+    eschf_pending = existing.eschf_status in PENDING_ESCHF
+    if not (treatment_pending or eschf_pending):
+        raise service.AccountingError("Сверка по этой строке исходящего НДС уже завершена.")
+    if data.tax_treatment in PENDING_TREATMENTS or data.eschf_status in PENDING_ESCHF:
+        raise service.AccountingError("Для завершения нужны налоговое решение и статус ЭСЧФ.")
+    if (data.tax_period, data.invoice_reference) != (existing.tax_period, existing.invoice_reference):
+        raise service.AccountingError("При завершении сохраните документ и налоговый период исходной сверки.")
+    if not treatment_pending and (
+        data.tax_treatment, data.treatment_basis, data.export_evidence
+    ) != (existing.tax_treatment, existing.treatment_basis, existing.export_evidence):
+        raise service.AccountingError("Ранее принятое налоговое решение менять нельзя.")
+    if not eschf_pending and (data.eschf_status, data.eschf_identifier) != (
+        existing.eschf_status, existing.eschf_identifier
+    ):
+        raise service.AccountingError("Ранее принятое основание ЭСЧФ менять нельзя.")
+    closed_posting_month = await session.scalar(select(Period.id).where(
+        Period.organization_id == org_id,
+        Period.month == existing.posting_date.strftime("%Y-%m"), Period.closed.is_(True),
+    ))
+    if closed_posting_month is not None:
+        raise service.AccountingError("Переоткройте месяц бухгалтерской проводки для завершения сверки.")
+
+
 async def confirm_register(session, org_id: int, data: OutputVatRegisterConfirmInput, actor) -> OutputVatRegisterEntry:
     # Serialize request-key and source-line replay with the immutable insert.
     # Concurrent confirmations must return one receipt, not a unique-key error.
     await service.lock_organization(session, org_id)
+    submitted = _command(data)
     existing_request = await session.scalar(select(OutputVatRegisterEntry).where(
         OutputVatRegisterEntry.organization_id == org_id,
         OutputVatRegisterEntry.request_key == str(data.request_key),
     ))
     if existing_request is not None:
-        if (existing_request.digest != data.digest or existing_request.entry_id != data.entry_id
-                or existing_request.line_id != data.line_id):
+        stored = {key: value for key, value in existing_request.command.items() if key != "return_origin"}
+        if existing_request.digest != data.digest or stored != submitted:
             raise service.AccountingError("Register request key was reused with different content")
         return existing_request
-    existing_line = await session.scalar(select(OutputVatRegisterEntry).where(
-        OutputVatRegisterEntry.organization_id == org_id,
-        OutputVatRegisterEntry.entry_id == data.entry_id,
-        OutputVatRegisterEntry.line_id == data.line_id,
-    ))
-    if existing_line is not None:
-        if existing_line.digest != data.digest:
-            raise service.AccountingError("The source VAT line is already registered with different content")
-        return existing_line
     prepared = await prepare_register(session, org_id, data)
+    if not prepared["register_available"]:
+        raise service.AccountingError("The source VAT line is already registered with different content")
     if prepared["digest"] != data.digest:
         raise service.AccountingError("Output-VAT register package changed; review it again")
     source = prepared["source"]
+    if "return_origin" in source:
+        submitted["return_origin"] = source["return_origin"]
     row = OutputVatRegisterEntry(
         organization_id=org_id, request_key=str(data.request_key), entry_id=data.entry_id,
+        finalizes_id=data.finalizes_id,
         line_id=data.line_id, source=source["source"], source_version=source["source_version"],
         entry_digest=source["entry_digest"], posting_date=date.fromisoformat(source["posting_date"]),
         tax_period=data.tax_period, amount=Decimal(source["amount"]), currency=source["currency"],
@@ -274,7 +360,7 @@ async def confirm_register(session, org_id: int, data: OutputVatRegisterConfirmI
         eschf_identifier=data.eschf_identifier, tax_treatment=data.tax_treatment,
         eschf_status=data.eschf_status, treatment_basis=data.treatment_basis,
         export_evidence=data.export_evidence, evidence=data.evidence,
-        command=data.model_dump(mode="json"), digest=data.digest, actor=actor,
+        command=submitted, digest=data.digest, actor=actor,
     )
     session.add(row)
     await session.flush()
@@ -295,10 +381,12 @@ async def register_rows(session, org_id: int, start: date, end: date) -> dict:
         OutputVatRegisterEntry.organization_id == org_id,
         OutputVatRegisterEntry.posting_date >= start,
         OutputVatRegisterEntry.posting_date <= end,
+        current_evidence(),
     ).order_by(OutputVatRegisterEntry.posting_date, OutputVatRegisterEntry.id))).all()
     totals: dict[str, Decimal] = {}
     for row in rows:
-        totals[row.tax_treatment] = totals.get(row.tax_treatment, Decimal("0")) + row.amount
+        amount = -row.amount if row.side == "credit" else row.amount
+        totals[row.tax_treatment] = totals.get(row.tax_treatment, Decimal("0")) + amount
     return {
         "organization_id": org_id,
         "start": start,

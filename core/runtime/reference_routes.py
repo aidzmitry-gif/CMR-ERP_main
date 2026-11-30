@@ -11,13 +11,24 @@
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import date
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from sqlalchemy import Date, select
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+)
+from sqlalchemy import Date, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.domain.models import Sku
 from core.domain.reference import (
     Account,
     Bank,
@@ -32,12 +43,77 @@ from core.domain.reference import (
     VatRate,
 )
 from core.runtime.deps import get_session
-from core.services import scd2, sku_history
+from core.services import scd2, sku_history, sku_master
 from core.services.auth import CurrentUser, require_permission
 
 # Мутации справочников живут под открытым /system/refs/* — защищаем пообъектно на роуте.
 # Право `system.write` есть только у супер-ролей (см. has_permission). SECURITY.md P0-2.
 SYSTEM_WRITE = "system.write"
+
+
+def _sku_lock_key(code: str) -> int:
+    """Stable signed int64 namespace for SKU create/manual-history transactions."""
+    raw = hashlib.sha256(b"core.sku-create-history\0" + code.encode("utf-8")).digest()[:8]
+    return int.from_bytes(raw, "big", signed=True)
+
+
+async def _sku_code_lock(session: AsyncSession, code: str) -> None:
+    if session.bind.dialect.name == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _sku_lock_key(code)})
+
+
+class SkuPhysicalProfileIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    unit: StrictStr = Field(min_length=1, max_length=16)
+    net_mass_g: StrictInt | None = Field(gt=0, le=2147483647)
+    packed_mass_g: StrictInt | None = Field(gt=0, le=2147483647)
+    units_per_package: StrictInt | None = Field(gt=0, le=2147483647)
+
+
+class SkuEdiGtinIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    gtin: StrictStr = Field(min_length=8, max_length=14)
+    unit: StrictStr = Field(min_length=1, max_length=16)
+    evidence: StrictStr = Field(min_length=1, max_length=120)
+
+
+class SkuCreateAttributesIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    unit_physical: SkuPhysicalProfileIn | None = None
+    edi_gtin: SkuEdiGtinIn | None = None
+    voltage_v: FiniteFloat | None = Field(default=None, gt=0, strict=True)
+    capacity_ah: FiniteFloat | None = Field(default=None, gt=0, strict=True)
+
+    @field_validator("voltage_v", "capacity_ah", mode="before")
+    @classmethod
+    def preserve_integer_precision(cls, value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            try:
+                converted = int(float(value))
+            except (OverflowError, ValueError) as exc:
+                raise ValueError("Значение нельзя сохранить без потери точности") from exc
+            if converted != value:
+                raise ValueError("Значение нельзя сохранить без потери точности")
+        return value
+
+
+class SkuCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    code: StrictStr = Field(min_length=1, max_length=64)
+    title: StrictStr = Field(min_length=1, max_length=255)
+    unit: StrictStr = Field(min_length=1, max_length=16)
+    category_id: StrictInt | None = Field(default=None, gt=0, le=2147483647)
+    attributes: SkuCreateAttributesIn | None = None
+
+
+class SkuRefOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    code: str
+    title: str
+    unit: str
+    category_id: int | None
+    is_active: bool
 
 
 def _row(obj, fields: tuple[str, ...]) -> dict:
@@ -354,6 +430,8 @@ def build_versioned_ref_router(
         moderated = await _moderate_version(request, session, model, key, payload, user.username)
         if moderated is not None:
             return moderated
+        if model is SkuVersion:
+            await _sku_code_lock(session, str(key))
         values = {f: payload[f] for f in value_fields if f in payload}
         try:
             obj = await scd2.add_version(session, model, key_field, key, start, **values)
@@ -379,6 +457,70 @@ def build_versioned_ref_router(
 def build_reference_router() -> APIRouter:
     """Собрать системный CRUD-роутер справочников ядра под ``/system/refs/*`` (см. каталог)."""
     router = APIRouter(prefix="/system/refs", tags=["references"])
+
+    @router.get("/skus", response_model=list[SkuRefOut], dependencies=[Depends(require_permission("refs.view"))])
+    async def list_skus(archived: bool = False, session: AsyncSession = Depends(get_session)):
+        stmt = select(Sku).order_by(Sku.code)
+        if not archived:
+            stmt = stmt.where(Sku.is_active.is_(True))
+        return (await session.scalars(stmt)).all()
+
+    @router.post("/skus", response_model=SkuRefOut, status_code=201)
+    async def create_sku(
+        payload: SkuCreateIn,
+        request: Request,
+        session: AsyncSession = Depends(get_session),
+        user: CurrentUser = Depends(require_permission(SYSTEM_WRITE)),
+    ):
+        try:
+            await _sku_code_lock(session, payload.code)
+            if await session.scalar(select(Sku.id).where(Sku.code == payload.code)) is not None:
+                raise HTTPException(409, "Номенклатура с таким кодом уже существует")
+            if await session.scalar(select(SkuVersion.id).where(SkuVersion.sku_code == payload.code)) is not None:
+                raise HTTPException(422, "Для кода уже есть история без товарной записи")
+            unit = await session.scalar(select(Unit).where(Unit.code == payload.unit)
+                                        .with_for_update(read=True).execution_options(populate_existing=True))
+            if unit is None or not unit.is_active:
+                raise HTTPException(422, "Выберите действующую единицу измерения")
+            if payload.category_id is not None:
+                category = await session.scalar(select(NomenclatureCategory).where(
+                    NomenclatureCategory.id == payload.category_id,
+                ).with_for_update(read=True).execution_options(populate_existing=True))
+                if category is None or not category.is_active:
+                    raise HTTPException(422, "Выберите действующую категорию")
+            attributes_payload = payload.attributes.model_dump(exclude_unset=True) if payload.attributes is not None else {}
+            try:
+                _, physical_profile = sku_master.unit_physical_profile(attributes_payload, payload.unit)
+                sku_master.confirmed_edi_gtin(attributes_payload, payload.unit)
+            except ValueError as exc:
+                raise HTTPException(422, detail=str(exc)) from exc
+            attributes = dict(attributes_payload)
+            if "unit_physical" in attributes:
+                attributes["unit_physical"] = physical_profile
+            sku = Sku(code=payload.code, title=payload.title, unit=payload.unit,
+                      category_id=payload.category_id, attributes=attributes, is_active=True)
+            session.add(sku)
+            try:
+                await session.flush()
+            except IntegrityError as exc:
+                await session.rollback()
+                constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+                sqlite_unique = "UNIQUE constraint failed: sku.code" in str(exc.orig)
+                if constraint == "uq_sku_code" or sqlite_unique:
+                    raise HTTPException(409, "Номенклатура с таким кодом уже существует") from exc
+                raise
+            await sku_history.record_sku_version(session, sku, date.today())
+            request.app.state.core.event_bus.emit(
+                session, "reference.sku.changed",
+                {"action": "create", "ref_key": "core.skus", "entity_ref": f"sku:{sku.code}",
+                 "value_hint": "create", "actor": user.username},
+            )
+            await session.commit()
+            return sku
+        except Exception:
+            await session.rollback()
+            raise
+
     simple = (
         ("/units", Unit, ("code", "title", "is_active"), ("code", "title")),
         ("/currencies", Currency, ("code", "title", "is_active"), ("code", "title")),

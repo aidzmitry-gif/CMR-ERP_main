@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 from calendar import monthrange
+from collections import defaultdict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import Field, model_validator
 from sqlalchemy import select
@@ -300,7 +301,7 @@ async def asset_result(session, org_id: int, asset_id: int) -> FixedAssetRegiste
     ))
 
 
-async def _depreciation_context(session, org_id: int, data: FixedAssetDepreciationInput):
+async def _depreciation_context(session, org_id: int, data: FixedAssetDepreciationInput, *, prior_plan=None):
     asset = await asset_result(session, org_id, data.asset_id)
     if asset is None:
         raise service.AccountingError("Fixed asset was not found in this organization")
@@ -314,11 +315,39 @@ async def _depreciation_context(session, org_id: int, data: FixedAssetDepreciati
     ))
     if policy is None or policy.effective_from > last:
         raise service.AccountingError("Select an applicable policy for the depreciation month")
+    receipts = (await session.scalars(select(FixedAssetDepreciationReceipt).where(
+        FixedAssetDepreciationReceipt.organization_id == org_id,
+        FixedAssetDepreciationReceipt.asset_id == asset.id,
+    ).order_by(FixedAssetDepreciationReceipt.month))).all()
+    existing = next((row for row in receipts if row.month == data.month), None)
+    if existing is not None:
+        return asset, policy, existing, None
+    later = next((row for row in receipts if row.month > data.month), None)
+    if later is not None:
+        raise service.AccountingError("Cannot add depreciation before an already posted later month")
+    monthly_amounts = {row.month: Decimal(row.calculation["amount"]) for row in receipts}
+    if prior_plan:
+        if monthly_amounts.keys() & prior_plan.keys() or any(month >= data.month for month in prior_plan):
+            raise service.AccountingError("Depreciation plan overlaps recorded or later months")
+        monthly_amounts.update(prior_plan)
+    depreciable = (asset.cost - asset.residual_value).quantize(CENT, rounding=ROUND_HALF_UP)
+    accumulated_before = sum(monthly_amounts.values(), Decimal("0")).quantize(CENT)
+    remaining = (depreciable - accumulated_before).quantize(CENT)
+    if remaining <= 0:
+        return asset, policy, None, {"status": "fully_depreciated", "amount": "0.00",
+                                     "accumulated_before": format(accumulated_before, ".2f"),
+                                     "remaining_value": format(asset.cost - accumulated_before, ".2f")}
+    start_index = _month_index(asset.depreciation_start)
+    current_index = _month_index(first)
+    expected_months = [f"{(start_index + offset) // 12:04d}-{(start_index + offset) % 12 + 1:02d}"
+                       for offset in range(current_index - start_index)]
+    missing = [month for month in expected_months if month not in monthly_amounts]
+    if missing:
+        raise service.AccountingError(f"Process earlier depreciation months first: {missing[0]}")
     if policy.depreciation_method != asset.depreciation_method:
         raise service.AccountingError("Depreciation method does not match the registered asset policy")
     if asset.depreciation_method != "straight_line":
         raise service.AccountingError("Only explicit straight-line depreciation is implemented in this pilot")
-    accounts = await service.accounts_on(session, org_id, data.posting_date)
     register_input = FixedAssetRegisterInput(
         request_key=UUID(asset.request_key), asset_key=asset.asset_key,
         source_entry_id=asset.source_entry_id, source_line_id=asset.source_line_id,
@@ -331,36 +360,6 @@ async def _depreciation_context(session, org_id: int, data: FixedAssetDepreciati
         dimensions=asset.dimensions, evidence=asset.evidence,
     )
     await _validate_accounts(session, org_id, data.posting_date, register_input)
-    expense = accounts.get(asset.expense_account)
-    accumulated = accounts.get(asset.accumulated_account)
-    if expense is None or accumulated is None:
-        raise service.AccountingError("Depreciation accounts are not effective for the posting date")
-    receipts = (await session.scalars(select(FixedAssetDepreciationReceipt).where(
-        FixedAssetDepreciationReceipt.organization_id == org_id,
-        FixedAssetDepreciationReceipt.asset_id == asset.id,
-    ).order_by(FixedAssetDepreciationReceipt.month))).all()
-    existing = next((row for row in receipts if row.month == data.month), None)
-    if existing is not None:
-        return asset, policy, existing, None
-    later = next((row for row in receipts if row.month > data.month), None)
-    if later is not None:
-        raise service.AccountingError("Cannot add depreciation before an already posted later month")
-    start_index = _month_index(asset.depreciation_start)
-    current_index = _month_index(first)
-    expected_months = [f"{(start_index + offset) // 12:04d}-{(start_index + offset) % 12 + 1:02d}"
-                       for offset in range(current_index - start_index)]
-    present = {row.month for row in receipts}
-    missing = [month for month in expected_months if month not in present]
-    if missing:
-        raise service.AccountingError(f"Process earlier depreciation months first: {missing[0]}")
-    depreciable = (asset.cost - asset.residual_value).quantize(CENT, rounding=ROUND_HALF_UP)
-    accumulated_before = sum((Decimal(str(row.calculation.get("amount", "0"))) for row in receipts), Decimal("0"))
-    accumulated_before = accumulated_before.quantize(CENT)
-    remaining = (depreciable - accumulated_before).quantize(CENT)
-    if remaining <= 0:
-        return asset, policy, None, {"status": "fully_depreciated", "amount": "0.00",
-                                     "accumulated_before": format(accumulated_before, ".2f"),
-                                     "remaining_value": "0.00"}
     monthly = (depreciable / asset.useful_life_months).quantize(CENT, rounding=ROUND_HALF_UP)
     amount = min(monthly, remaining)
     dimensions = {**asset.dimensions, **data.dimensions, "asset": asset.asset_key}
@@ -388,6 +387,71 @@ async def _depreciation_context(session, org_id: int, data: FixedAssetDepreciati
                                  "posting": posting, "digest": service.digest(posting)}
 
 
+async def depreciation_coverage(session, org_id, month):
+    _, last = _month_bounds(month)
+    asset_bases = dict((await session.execute(select(
+        FixedAssetRegisterEntry.id, FixedAssetRegisterEntry.cost - FixedAssetRegisterEntry.residual_value,
+    ).where(
+        FixedAssetRegisterEntry.organization_id == org_id,
+        FixedAssetRegisterEntry.depreciation_start <= last,
+    ))).all())
+    receipt = FixedAssetDepreciationReceipt
+    depreciation_assets = set()
+    accumulated = defaultdict(Decimal)
+    if asset_bases:
+        depreciation_rows = await session.execute(select(
+            receipt.asset_id, receipt.month, receipt.calculation["amount"].as_string(),
+        ).join(FixedAssetRegisterEntry, FixedAssetRegisterEntry.id == receipt.asset_id).where(
+            receipt.organization_id == org_id, FixedAssetRegisterEntry.organization_id == org_id,
+            FixedAssetRegisterEntry.depreciation_start <= last, receipt.month <= month,
+        ))
+        for asset_id, receipt_month, amount in depreciation_rows:
+            if receipt_month == month:
+                depreciation_assets.add(asset_id)
+            else:
+                accumulated[asset_id] += Decimal(amount)
+    asset_without_receipt = [
+        asset_id for asset_id, base in asset_bases.items()
+        if asset_id not in depreciation_assets and base > accumulated[asset_id]
+    ]
+    return len(asset_bases), len(depreciation_assets), asset_without_receipt
+
+
+async def plan_depreciation_for_close(session, org_id, month, policy_id, prior_plan, *, month_only=False):
+    """Project only the missing charges. The caller holds the organization lock."""
+    _, last = _month_bounds(month)
+    _, _, asset_ids = await depreciation_coverage(session, org_id, month)
+    assets = (await session.scalars(select(FixedAssetRegisterEntry).where(
+        FixedAssetRegisterEntry.organization_id == org_id,
+        FixedAssetRegisterEntry.id.in_(asset_ids),
+    ).order_by(FixedAssetRegisterEntry.id))).all()
+    if {asset.id for asset in assets} != set(asset_ids):
+        raise service.AccountingError("Состав основных средств изменился. Повторите сверку.")
+    packages = []
+    for asset in assets:
+        command = FixedAssetDepreciationInput(
+            request_key=uuid5(NAMESPACE_URL, f"erp:quarter-depreciation:{org_id}:{asset.id}:{month}"),
+            asset_id=asset.id, month=month, expected_asset_digest=asset.digest,
+            policy_id=policy_id, posting_date=last, evidence=("Автоматический расчёт при закрытии месяца"
+                if month_only else "Автоматический расчёт при закрытии квартала"),
+        )
+        try:
+            _, _, existing, review = await _depreciation_context(
+                session, org_id, command, prior_plan=prior_plan.get(asset.id),
+            )
+        except service.AccountingError as exc:
+            raise service.AccountingError(f"ОС {asset.inventory_number}, {month}: {exc}") from exc
+        if existing is not None:
+            raise service.AccountingError("Квитанция амортизации появилась. Повторите сверку.")
+        if review["status"] != "fully_depreciated":
+            packages.append({
+                "command": command.model_dump(mode="json"),
+                "digest": review["digest"],
+                "calculation": review["calculation"],
+            })
+    return packages
+
+
 def serialize_depreciation(row: FixedAssetDepreciationReceipt) -> dict:
     return {
         "entry_id": row.entry_id, "organization_id": row.organization_id, "asset_id": row.asset_id,
@@ -395,6 +459,33 @@ def serialize_depreciation(row: FixedAssetDepreciationReceipt) -> dict:
         "posting": row.posting, "digest": row.digest, "actor": row.actor,
         "created_at": row.created_at, "posted": True, "statutory_certified": False,
         "final_cost_certified": False,
+    }
+
+
+async def quarter_depreciation_register(session, org_id, months):
+    receipt = FixedAssetDepreciationReceipt
+    asset = FixedAssetRegisterEntry
+    entries = (await session.execute(select(receipt, asset).join(
+        asset, (asset.id == receipt.asset_id) & (asset.organization_id == receipt.organization_id),
+    ).where(
+        receipt.organization_id == org_id, receipt.month.in_(months),
+    ).order_by(receipt.month, receipt.asset_id))).all()
+    totals = {month: Decimal("0") for month in months}
+    rows = []
+    for charge, original in entries:
+        totals[charge.month] += Decimal(charge.calculation["amount"])
+        rows.append({
+            **serialize_depreciation(charge),
+            "asset": {
+                "id": original.id, "name": original.name, "inventory_number": original.inventory_number,
+                "digest": original.digest, "source_entry_id": original.source_entry_id,
+                "source_line_id": original.source_line_id, "source_digest": original.source_digest,
+            },
+        })
+    return {
+        "rows": rows,
+        "amount_by_month": {month: format(amount, ".2f") for month, amount in totals.items()},
+        "amount": format(sum(totals.values(), Decimal("0")), ".2f"),
     }
 
 

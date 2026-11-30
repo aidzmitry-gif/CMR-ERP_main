@@ -4,15 +4,16 @@ from __future__ import annotations
 import csv
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from sqlalchemy import inspect, or_, select
-from sqlalchemy.exc import IntegrityError
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
+from sqlalchemy import inspect, or_, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse
 
+from core.db.errors import TRANSACTION_RETRY_DETAIL, is_retryable_transaction_error
 from core.domain.models import Counterparty, Sku
 from core.runtime.deps import get_core, get_session
 from core.services.auth import (
@@ -35,12 +36,15 @@ from modules.accounting import (
     bank_import,
     bank_statement,
     bank_statement_csv,
+    byn_invoice_bank_receipt,
     closing_controls,
     contract_snapshot,
     employee_snapshot,
     fixed_assets,
     foreign_trade_register,
     fx_bank_settlement_preview,
+    fx_receipt_auto_post,
+    fx_return_settlement,
     fx_revaluation,
     fx_settlement_preview,
     inbound_vat_evidence,
@@ -63,6 +67,7 @@ from modules.accounting import (
     payroll_rule_set,
     payroll_workpaper,
     payroll_workpaper_review,
+    period_expense_correction,
     reconciliation,
     repair_accounting,
     reports,
@@ -73,8 +78,13 @@ from modules.accounting import (
     settlement_offsets,
     shipment_document_drafts,
     shipment_drafts,
+    shipment_return_basis,
+    shipment_return_reconciliation,
+    shipment_source_cost,
+    shipment_source_valuation,
     specific_zero_value_issue,
     statutory_requirements,
+    supplier_expense_calendar,
     trade_settlement_report,
 )
 from modules.accounting.assembly_estimate import AssemblyEstimateInput
@@ -102,7 +112,11 @@ from modules.accounting.input_vat_register import (
     InputVatRegisterInput,
 )
 from modules.accounting.late_cost_commands import LateCostConfirmation
-from modules.accounting.late_cost_receipts import LateCostCommand, PoolLateCostCommand
+from modules.accounting.late_cost_receipts import (
+    LateCostCommand,
+    PoolLateCostCommand,
+    physical_fifo_available,
+)
 from modules.accounting.late_material_cost import MaterialLateCostConfirmation
 from modules.accounting.late_pool_cost import PoolLateCostConfirmation
 from modules.accounting.models import (
@@ -142,6 +156,8 @@ from modules.accounting.payroll_statutory import (
 )
 from modules.accounting.payroll_workpaper import PayrollWorkpaperInput
 from modules.accounting.payroll_workpaper_review import PayrollWorkpaperReviewInput
+from modules.accounting.period_expense_correction import CorrectionConfirmInput, CorrectionInput
+from modules.accounting.period_expense_reversal import ReversalConfirmInput, ReversalInput
 from modules.accounting.production_cost_correction import (
     ProductionOverheadCorrectionConfirm,
     ProductionOverheadCorrectionPreview,
@@ -181,6 +197,8 @@ from modules.accounting.schemas import (
     CatalogAdoptionInput,
     CloseInput,
     FinancialCloseInput,
+    FinancialMonthAutoCloseInput,
+    FinancialQuarterCloseInput,
     FinancialReopenConfirmInput,
     FxRevaluationConfirmInput,
     FxRevaluationInput,
@@ -207,7 +225,12 @@ from modules.accounting.settlement_offsets import (
     SettlementOffsetInput,
 )
 from modules.accounting.shipment_document_draft import build as build_shipment_document_draft
-from modules.accounting.shipment_preview import ShipmentConfirmInput, ShipmentPlanInput
+from modules.accounting.shipment_preview import (
+    ShipmentBasisConfirm,
+    ShipmentConfirmInput,
+    ShipmentPlanInput,
+)
+from modules.sales.accounting_ownership import invoice_receipt_context
 from modules.wms.models import WarehouseDirectory
 
 router = APIRouter(tags=["Бухгалтерия"])
@@ -248,12 +271,16 @@ async def transaction(session=Depends(get_session)):
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
+        if is_retryable_transaction_error(exc):
+            raise HTTPException(409, TRANSACTION_RETRY_DETAIL.copy()) from exc
         raise HTTPException(409, "Conflicting accounting record") from exc
     except ValueError as exc:
         await session.rollback()
         raise HTTPException(422, str(exc)) from exc
-    except Exception:
+    except Exception as exc:
         await session.rollback()
+        if is_retryable_transaction_error(exc):
+            raise HTTPException(409, TRANSACTION_RETRY_DETAIL.copy()) from exc
         raise
 
 
@@ -403,6 +430,12 @@ async def seller_profile_versions(org_id: int, ctx=Depends(member)):
     return [seller_profiles.result(row) for row in rows]
 
 
+@router.get("/organizations/{org_id}/seller-profile-access")
+async def seller_profile_access(org_id: int, response: Response, ctx=Depends(member)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"organization_id": org_id, "can_confirm": ctx[2] == "chief"}
+
+
 @router.get("/organizations/{org_id}/seller-profile")
 async def seller_profile_on(org_id: int, on: date, currency: str, ctx=Depends(member)):
     return await seller_profiles.current(ctx[0], org_id, on, currency)
@@ -425,7 +458,9 @@ async def ensure_future_version(session, org_id, effective):
 
 
 @router.post("/organizations/{org_id}/accounts", status_code=201)
-async def create_account(org_id: int, data: AccountInput, ctx=Depends(member)):
+async def create_account(org_id: int, data: AccountInput, ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.additional_expense_auto_post import ACCOUNT_EVENT
+
     chief(ctx)
     await ensure_future_version(ctx[0], org_id, data.valid_from)
     adoption = await service.catalog_adoption_on(ctx[0], org_id, data.valid_from)
@@ -435,6 +470,8 @@ async def create_account(org_id: int, data: AccountInput, ctx=Depends(member)):
     ctx[0].add(row)
     service.audit(ctx[0], org_id, ctx[1], "account_version_created", data.model_dump(mode="json"))
     await ctx[0].flush()
+    if ctx[0].get_bind().dialect.name == "postgresql":
+        core.services.event_bus.emit(ctx[0], ACCOUNT_EVENT, {"organization_id": org_id, "account_id": row.id})
     return serialize(row)
 
 
@@ -459,7 +496,9 @@ async def purchase_posting_selector(org_id: int, kind: Literal["sku", "category"
 
 
 @router.post("/organizations/{org_id}/policies", status_code=201)
-async def create_policy(org_id: int, data: PolicyInput, ctx=Depends(member)):
+async def create_policy(org_id: int, data: PolicyInput, ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting import additional_expense_auto_post
+
     chief(ctx)
     await ensure_future_version(ctx[0], org_id, data.effective_from)
     if data.financial_closing is not None:
@@ -473,15 +512,48 @@ async def create_policy(org_id: int, data: PolicyInput, ctx=Depends(member)):
     if data.currency_revaluation is not None:
         await fx_revaluation.validate_policy(ctx[0], org_id, data.effective_from, data.currency_revaluation)
     if data.document_posting is not None:
+        if data.document_posting.auto_post_shipments and (
+            data.inventory_method not in {"specific", "fifo"} or data.document_posting.sales is None
+        ):
+            raise HTTPException(422, "Для автопроведения нужны счета реализации и метод FIFO или учёт по конкретным партиям.")
+        if data.document_posting.auto_post_shipments and data.inventory_method == "fifo":
+            if not await physical_fifo_available(ctx[0]):
+                raise HTTPException(422, "Для автопроведения FIFO требуется обновление схемы учёта отгрузок.")
         await automatic_receipts.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting)
+        try:
+            await additional_expense_auto_post.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting)
+        except service.AccountingError as exc:
+            raise HTTPException(422, str(exc)) from exc
         if data.document_posting.bank is not None:
             await automatic_bank_import.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting.bank)
         if data.document_posting.sales is not None:
             await automatic_shipments.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting.sales)
+        trusted_fx = data.document_posting.trusted_fx_statement_mapping_ids
+        if trusted_fx:
+            if not data.normative_verified or data.currency_revaluation is None:
+                raise HTTPException(422, "Автопроведение валютных оплат требует утверждённой валютной политики.")
+            try:
+                await fx_receipt_auto_post.validate_setting(ctx[0], org_id, data.effective_from, trusted_fx)
+            except service.AccountingError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        trusted_byn = data.document_posting.trusted_byn_statement_mapping_ids
+        if trusted_byn:
+            bank = data.document_posting.bank
+            buyer = bank.rules.get("buyer_receipt") if bank else None
+            if (not data.normative_verified or buyer is None or buyer.direction != "receipt"
+                    or buyer.cash_activity != "operating" or buyer.settlement_account.split(".", 1)[0] != "62"):
+                raise HTTPException(422, "Для автоматического разнесения BYN утвердите правило поступления на счёт 62.")
+            try:
+                await fx_receipt_auto_post.validate_setting(ctx[0], org_id, data.effective_from, trusted_byn, currencies=("BYN",))
+            except service.AccountingError as exc:
+                raise HTTPException(422, str(exc)) from exc
     row = Policy(organization_id=org_id, approved_by=ctx[1], **data.model_dump(exclude_none=True))
     ctx[0].add(row)
     service.audit(ctx[0], org_id, ctx[1], "policy_approved", data.model_dump(mode="json"))
     await ctx[0].flush()
+    if data.normative_verified and data.document_posting and data.document_posting.auto_post_additional_expenses:
+        core.services.event_bus.emit(ctx[0], additional_expense_auto_post.POLICY_EVENT,
+                                     {"organization_id": org_id, "policy_id": row.id})
     return serialize(row)
 
 
@@ -645,8 +717,11 @@ async def manual_document_list(org_id: int, before_id: int | None = Query(defaul
 
 
 @router.get("/organizations/{org_id}/manual-documents/{document_id}")
-async def manual_document_detail(org_id: int, document_id: int, ctx=Depends(member)):
-    return await manual_documents.detail(ctx[0], org_id, document_id)
+async def manual_document_detail(org_id: int, document_id: int, response: Response,
+                                 expected_version: int | None = Query(default=None, ge=1), ctx=Depends(member)):
+    result = await manual_documents.detail(ctx[0], org_id, document_id, expected_version=expected_version)
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
 
 
 @router.post("/organizations/{org_id}/manual-documents", status_code=201)
@@ -716,13 +791,22 @@ async def bank_confirm(org_id: int, data: BankDocument, ctx=Depends(member), cor
 
 
 @router.post("/organizations/{org_id}/bank-statement/sources", status_code=201)
-async def import_statement_source(org_id: int, data: bank_statement.StatementImportInput, ctx=Depends(member)):
+async def import_statement_source(org_id: int, data: bank_statement.StatementImportInput,
+                                  ctx=Depends(member), core=Depends(get_core), user=Depends(get_current_user)):
     chief(ctx)
     try:
         row = await bank_statement.ingest(ctx[0], org_id, data.line, evidence=data.evidence, actor=ctx[1])
         snapshot = bank_import.source_snapshot(row)
+        source_digest = bank_import._digest(snapshot)
+        if row.currency == "BYN" and row.direction == "receipt":
+            automatic_result = await byn_invoice_bank_receipt.at_attested_intake(ctx[0], core, user, org_id, row.id, ctx[1])
+        else:
+            automatic_result = await fx_receipt_auto_post.at_attested_intake(
+                ctx[0], org_id, row, source_digest, ctx[1], core.services.event_bus,
+            )
         return {"organization_id": org_id, "source_transaction_id": row.id,
-                "source_snapshot": snapshot, "source_digest": bank_import._digest(snapshot)}
+                "source_snapshot": snapshot, "source_digest": source_digest,
+                **({"automatic_result": automatic_result} if automatic_result is not None else {})}
     except service.AccountingError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -754,12 +838,41 @@ async def preview_statement_csv(org_id: int, data: bank_statement_csv.CsvInput, 
 
 
 @router.post("/organizations/{org_id}/bank-statement/csv/confirm")
-async def confirm_statement_csv(org_id: int, data: bank_statement_csv.CsvConfirmInput, ctx=Depends(member)):
+async def confirm_statement_csv(org_id: int, data: bank_statement_csv.CsvConfirmInput, ctx=Depends(member),
+                                core=Depends(get_core), user=Depends(get_current_user)):
     chief(ctx)
+    async def match_receipt(source_id):
+        return await byn_invoice_bank_receipt.at_attested_intake(ctx[0], core, user, org_id, source_id, ctx[1])
+
     try:
-        return await bank_statement_csv.confirm(ctx[0], org_id, data, ctx[1])
+        return await bank_statement_csv.confirm(ctx[0], org_id, data, ctx[1], on_receipt=match_receipt)
     except service.AccountingError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/organizations/{org_id}/bank-import/byn-invoice/{source_id}")
+async def byn_bank_invoice_options(org_id: int, source_id: int, response: Response,
+                                  after_id: int = Query(0, ge=0), ctx=Depends(invoice_receipt_context),
+                                  core=Depends(get_core), user=Depends(get_current_user)):
+    session, _, access = ctx
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await byn_invoice_bank_receipt.options(session, core, user, org_id, source_id,
+                                                     access=access, after_id=after_id)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/organizations/{org_id}/bank-import/byn-invoice/{source_id}", status_code=201)
+async def byn_bank_invoice_confirm(org_id: int, source_id: int, data: byn_invoice_bank_receipt.AllocationCommand,
+                                  response: Response, ctx=Depends(invoice_receipt_context), core=Depends(get_core),
+                                  user=Depends(get_current_user)):
+    session, actor, access = ctx
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return await byn_invoice_bank_receipt.confirm(session, core, user, org_id, source_id, actor, data, access=access)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/organizations/{org_id}/bank-import/preview")
@@ -812,8 +925,10 @@ async def bank_import_register(org_id: int, ctx=Depends(member)):
 
 
 @router.get("/organizations/{org_id}/bank-import/candidates")
-async def bank_import_candidates(org_id: int, ctx=Depends(member)):
-    return await bank_import.list_candidates(ctx[0], org_id, include_unbound=ctx[2] == "chief")
+async def bank_import_candidates(org_id: int, pending_through: date | None = None, ctx=Depends(member)):
+    return await bank_import.list_candidates(
+        ctx[0], org_id, include_unbound=ctx[2] == "chief", pending_through=pending_through,
+    )
 
 
 @router.post("/organizations/{org_id}/settlement-offsets/preview")
@@ -920,7 +1035,7 @@ async def entries(org_id: int, start: date, end: date, ctx=Depends(member)):
 
 
 @router.get("/organizations/{org_id}/entries/{entry_id}")
-async def entry_detail(org_id: int, entry_id: int, ctx=Depends(member)):
+async def entry_detail(org_id: int, entry_id: int, response: Response, ctx=Depends(member)):
     row = await ctx[0].scalar(select(Entry).where(
         Entry.organization_id == org_id, Entry.id == entry_id,
     ))
@@ -955,11 +1070,13 @@ async def entry_detail(org_id: int, entry_id: int, ctx=Depends(member)):
                        "before_lines": old_posting if old_posting != new_posting else [],
                        "after_lines": new_posting if old_posting != new_posting else []}
     # Explicit decimal string serialization is applied at the HTTP boundary below.
+    statement = await bank_import.entry_statement(ctx[0], row)
+    response.headers["Cache-Control"] = "private, no-store"
     return {**serialize(row), "lines": [serialize(line) for line in lines],
             "corrections": [{"id": item.id, "source_version": item.source_version,
                              "actor": item.actor, "created_at": item.created_at,
                              "posting_date": item.posting_date} for item in corrections],
-            "changes": changes}
+            "changes": changes, **({"bank_statement": statement} if statement is not None else {})}
 
 
 @router.get("/organizations/{org_id}/entries/{entry_id}/shipment-package")
@@ -987,14 +1104,125 @@ async def shipment_package(org_id: int, entry_id: int, response: Response, ctx=D
             "statutory_certified": False, "vat_treatment_verified": False}
 
 
+@router.get("/organizations/{org_id}/entries/{entry_id}/additional-expense-source")
+async def additional_expense_source_for_entry(
+    org_id: int, entry_id: int, response: Response, position_on: date | None = None,
+    include_reversal_basis: bool = False,
+    ctx=Depends(member), core=Depends(get_core),
+):
+    """Follow a cost posting to the exact verified source revision."""
+    from modules.accounting.late_cost_receipts import verify_receipt
+    from modules.accounting.late_pool_cost import load_package
+    from modules.accounting.models import LateCostReceipt
+
+    session = ctx[0]
+    if include_reversal_basis and position_on is None:
+        raise HTTPException(422, "Для расчёта сторно укажите дату.")
+    entry = await session.scalar(select(Entry).where(
+        Entry.organization_id == org_id, Entry.id == entry_id, Entry.operation == "inventory_late_cost",
+    ))
+    if entry is None or not entry.source.startswith("procurement:additional-expense:"):
+        raise HTTPException(404, "Additional expense posting not found")
+    problem = "Stored additional expense source could not be verified"
+    try:
+        if entry.rule_version == "late-cost-pool-v3":
+            package = await load_package(session, org_id, entry_id)
+            expense_id, version = package["expense_id"], package["source_version"]
+            calculation = package["preview"]["calculation"]
+            document = calculation["document"]
+            attribution = "valuation_pool"
+            allocation = {key: calculation[key] for key in ("source_apportionment", "destinations")}
+            if "row_apportionment" in calculation:
+                allocation["row_apportionment"] = calculation["row_apportionment"]
+            if position_on is not None:
+                from modules.accounting.late_pool_position import position
+
+                gateway = getattr(core.services, "procurement_source", None)
+                if gateway is None:
+                    raise HTTPException(503, "Procurement source service is unavailable")
+                try:
+                    split_basis = None
+                    if include_reversal_basis:
+                        from modules.accounting.late_pool_split_basis import SplitReversalBasis
+
+                        split_basis = SplitReversalBasis()
+                    allocation["position"] = await position(
+                        session, org_id, entry, package, position_on, gateway, split_basis=split_basis)
+                    if include_reversal_basis and "reversal_entry_id" not in allocation["position"]:
+                        from modules.accounting.late_pool_reversal import reversal_basis
+
+                        allocation["reversal_basis"] = await reversal_basis(
+                            session, org_id, entry, package, allocation["position"], split_basis=split_basis)
+                except service.AccountingError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+        else:
+            if position_on is not None:
+                raise HTTPException(422, "Расчёт на дату доступен для расходов по FIFO.")
+            gateway = getattr(core.services, "procurement_source", None)
+            if gateway is None:
+                raise HTTPException(503, "Procurement source service is unavailable")
+            await verify_receipt(session, org_id, entry_id, gateway)
+            receipt = await session.get(LateCostReceipt, entry_id)
+            expense_id, version = receipt.expense_id, receipt.source_version
+            document = receipt.calculation["history"]["document"]
+            attribution = "period_expense" if document.get("expense_scope") == "period" else "receipt_line"
+            allocation = {"shares": receipt.calculation["shares"]}
+        if entry.source != f"procurement:additional-expense:{expense_id}" or entry.source_version != version:
+            raise service.AccountingError(problem)
+        from modules.accounting.shipment_return_posting import returns_linked_to_expense
+
+        returns = await returns_linked_to_expense(session, org_id, entry.id, on=position_on)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(409, problem) from exc
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "P0001":
+            raise
+        raise HTTPException(409, problem) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "organization_id": org_id, "entry_id": entry_id, "expense_id": expense_id, "source_version": version,
+        "attribution": attribution, "document": document, "allocation": allocation,
+        **({"recorded_returns": returns} if returns else {}),
+    }
+
+
 @router.get("/organizations/{org_id}/reports")
 async def get_report(org_id: int, start: date, end: date, ctx=Depends(member)):
     return await reports.report(ctx[0], org_id, start, end)
 
 
 @router.get("/organizations/{org_id}/reports/trade-settlements")
-async def get_trade_settlements(org_id: int, start: date, end: date, ctx=Depends(member)):
-    return await trade_settlement_report.report(ctx[0], org_id, start, end)
+async def get_trade_settlements(
+    org_id: int, start: date, end: date, response: Response,
+    include_customer_terms: bool = False, ctx=Depends(member),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    report = await trade_settlement_report.report(ctx[0], org_id, start, end)
+    if include_customer_terms:
+        from modules.finance.customer_debts import open_invoice_terms
+
+        rows = [row for row in report["rows"] if row["account"].split(".", 1)[0] == "62"]
+        cutoff = supplier_expense_calendar.day_cutoff(min(end, supplier_expense_calendar.today()))
+        report["customer_terms"] = await open_invoice_terms(ctx[0], org_id, rows, end, cutoff)
+    return report
+
+
+@router.get("/organizations/{org_id}/supplier-expense-calendar")
+async def get_supplier_expense_calendar(org_id: int, response: Response, as_of: date | None = None, ctx=Depends(member)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await supplier_expense_calendar.calendar(
+        ctx[0], org_id, as_of or supplier_expense_calendar.today(), include_uncovered=True,
+    )
+
+
+@router.post("/organizations/{org_id}/supplier-expense-calendar/{entry_id}/payment-terms", status_code=201)
+async def record_supplier_expense_term(
+    org_id: int, entry_id: int, data: supplier_expense_calendar.PaymentTermInput,
+    response: Response, ctx=Depends(member),
+):
+    row = await supplier_expense_calendar.record_term(ctx[0], org_id, entry_id, data, ctx[1])
+    response.headers["Cache-Control"] = "private, no-store"
+    return supplier_expense_calendar.term_snapshot(row)
 
 
 @router.get("/organizations/{org_id}/reconciliation/erp-osv.csv")
@@ -1065,13 +1293,52 @@ async def assembly_estimate(org_id: int, data: AssemblyEstimateInput, response: 
 
 @router.get("/organizations/{org_id}/reports/shipment-profit")
 async def shipment_profit_report(org_id: int, start: date, end: date, response: Response,
+                                 request: Request,
                                  offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
-                                 ctx=Depends(member)):
+                                 deal_id: int | None = Query(default=None, ge=1),
+                                 include_late_costs: bool = False,
+                                 include_coverage: bool = False,
+                                 ctx=Depends(member), user=Depends(get_current_user)):
     from modules.accounting.shipment_profit import report
 
     response.headers["Cache-Control"] = "private, no-store"
     try:
-        return await report(ctx[0], org_id, start, end, offset=offset, limit=limit)
+        core = None
+        if deal_id is not None:
+            # The book-membership dependency locks the organization before this
+            # second identity check. Re-resolve CRM permissions after that wait,
+            # rather than trusting a role captured before the lock.
+            from config.access import is_package_allowed
+            from core.services.auth import has_permission
+            from modules.sales.access import get_deal_access_for_user, visible_deal_or_404
+            from modules.sales.accounting_ownership import DealOwnership
+
+            try:
+                if user.keycloak_user_id:
+                    effective = await resolve_effective_oidc_user(user, ctx[0])
+                elif get_settings().auth_mode == "dev":
+                    effective = await resolve_effective_dev_user(user, ctx[0])
+                else:
+                    effective = user
+            except EffectiveIdentityLookupError as exc:
+                raise HTTPException(403, "Current CRM access could not be verified") from exc
+            core = getattr(request.app.state, "core", None)
+            if core is None:
+                raise HTTPException(503, "Application services are unavailable")
+            if (subject(effective) != ctx[1] or effective.local_status not in {None, "active"}
+                    or effective.crm_restricted or not is_package_allowed("sales", effective.roles)
+                    or not has_permission(core, effective, "sales.deal.read")):
+                raise HTTPException(403, "Current CRM access denied")
+            access = await get_deal_access_for_user(ctx[0], effective)
+            await visible_deal_or_404(ctx[0], deal_id, access)
+            ownership = await ctx[0].get(DealOwnership, deal_id, populate_existing=True)
+            if (ownership is None or type(ownership.deal_id) is not int
+                    or ownership.deal_id != deal_id or type(ownership.organization_id) is not int
+                    or ownership.organization_id != org_id):
+                raise HTTPException(404, "Сделка не найдена")
+        return await report(ctx[0], org_id, start, end, offset=offset, limit=limit,
+                            deal_id=deal_id, core=core, include_late_costs=include_late_costs,
+                            include_coverage=include_coverage)
     except service.AccountingError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1107,6 +1374,50 @@ async def confirm_reconciliation(org_id: int, data: ReconciliationConfirmInput, 
         raise HTTPException(422, str(exc)) from exc
 
 
+@router.get("/organizations/{org_id}/additional-expenses/{expense_id}/source/{version}")
+async def additional_expense_closing_source(
+    org_id: int, expense_id: Annotated[int, Path(gt=0, le=2_147_483_647)],
+    version: Annotated[int, Path(gt=0, le=2_147_483_647)],
+    response: Response, ctx=Depends(member), core=Depends(get_core),
+):
+    """Read the exact source cited by closing readiness under the same book authority."""
+    from modules.accounting.additional_expense_auto_post import registration_status
+
+    chief(ctx)
+    session = ctx[0]
+    await service.lock_organization(session, org_id)
+    control = await session.scalar(select(SourceControl).where(
+        SourceControl.organization_id == org_id,
+        SourceControl.source == f"procurement:additional-expense:{expense_id}",
+    ))
+    if control is None:
+        raise HTTPException(404, "Дополнительный расход не найден.")
+    if control.version != version:
+        raise HTTPException(409, "Версия расхода изменилась. Обновите проверку закрытия.")
+
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None:
+        raise HTTPException(503, "Источник документов закупок недоступен.")
+    try:
+        source = await gateway.additional_expense_source(session, org_id, expense_id, version)
+    except ValueError as exc:
+        raise HTTPException(409, "Не удалось сверить версию расхода. Обновите проверку закрытия.") from exc
+
+    document = {key: value for key, value in source["document"].items() if key != "onec_origin"}
+    if control.entry_id is not None:
+        automation = {"state": "posted", "reason": None}
+    elif document.get("registration"):
+        automation = await registration_status(session, org_id, expense_id, version, source=source)
+    else:
+        automation = {"state": "draft", "reason": None}
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "organization_id": org_id, "expense_id": expense_id, "version": version, "month": control.month,
+        "document": document, "receipt_sources": source["receipt_sources"],
+        "automation": automation, "entry_id": control.entry_id,
+    }
+
+
 @router.post("/organizations/{org_id}/additional-expenses/{expense_id}/preview")
 async def additional_expense_preview(org_id: int, expense_id: int, data: LateCostPreviewInput,
                                      response: Response, ctx=Depends(member), core=Depends(get_core)):
@@ -1139,7 +1450,9 @@ async def additional_expense_posting_preview(org_id: int, expense_id: int, data:
 
 @router.get("/organizations/{org_id}/additional-expenses/{expense_id}/posting")
 async def additional_expense_posting(org_id: int, expense_id: int, response: Response,
-                                     ctx=Depends(member), core=Depends(get_core)):
+                                     include_analytics: bool = False, ctx=Depends(member),
+                                     core=Depends(get_core), user=Depends(get_current_user)):
+    from modules.accounting import expense_posting_labels
     from modules.accounting.late_cost_receipts import verify_receipt
     from modules.accounting.models import LateCostReceipt
 
@@ -1151,11 +1464,17 @@ async def additional_expense_posting(org_id: int, expense_id: int, response: Res
     if gateway is None:
         raise HTTPException(503, "Procurement source service is unavailable")
     posting = await verify_receipt(ctx[0], org_id, saved.entry_id, gateway)
+    data = posting.model_dump(mode="json")
     response.headers["Cache-Control"] = "private, no-store"
-    return {"organization_id": org_id, "expense_id": expense_id, "source_version": saved.source_version,
+    result = {"organization_id": org_id, "expense_id": expense_id, "source_version": saved.source_version,
             "entry_id": saved.entry_id, "request_key": saved.request_key, "digest": saved.digest,
             "basis_digest": saved.calculation["basis_digest"], "posted": True,
-            "posting": posting.model_dump(mode="json"), "calculation": saved.calculation}
+            "posting": data, "calculation": saved.calculation}
+    if include_analytics:
+        result["analytics_labels"] = await expense_posting_labels.labels(
+            ctx[0], org_id, ctx[1], user, core, data, entry_id=saved.entry_id,
+        )
+    return result
 
 
 @router.post("/organizations/{org_id}/additional-expenses/{expense_id}/confirm", status_code=201)
@@ -1179,6 +1498,125 @@ async def additional_expense_confirm(org_id: int, expense_id: int, data: LateCos
     return {"organization_id": org_id, "expense_id": expense_id, "source_version": saved.source_version,
             "entry_id": saved.entry_id, "request_key": saved.request_key, "digest": saved.digest,
             "basis_digest": saved.calculation["basis_digest"], "posted": True}
+
+
+@router.post("/organizations/{org_id}/additional-expenses/{expense_id}/reversal-preview")
+async def expense_reversal_preview(org_id: int, expense_id: int, data: ReversalInput,
+                                    response: Response, ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting import late_pool_reversal, period_expense_reversal
+
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None or not await period_expense_reversal.schema_ready(ctx[0]):
+        raise HTTPException(503, "Expense reversal requires the accounting and procurement schema")
+    original = await late_pool_reversal.original_entry_id(ctx[0], org_id, expense_id)
+    if original is None:
+        basis, posting, digest = await period_expense_reversal.preview(ctx[0], org_id, expense_id, data, gateway)
+    else:
+        basis, posting, digest = await late_pool_reversal.preview(ctx[0], org_id, original, data, gateway)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"principal": ctx[1], "basis": basis, "basis_digest": digest,
+            "posting": posting.model_dump(mode="json"), "posted": False}
+
+
+@router.post("/organizations/{org_id}/additional-expenses/{expense_id}/reversal-confirm", status_code=201)
+async def expense_reversal_confirm(org_id: int, expense_id: int, data: ReversalConfirmInput,
+                                    response: Response, expected_principal: str = Header(alias="X-Expected-Principal"),
+                                    ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting import late_pool_reversal, period_expense_reversal
+
+    chief(ctx)
+    if expected_principal != ctx[1]:
+        raise HTTPException(409, "Accounting principal changed; review the command again")
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None or not await period_expense_reversal.schema_ready(ctx[0]):
+        raise HTTPException(503, "Expense reversal requires the accounting and procurement schema")
+    try:
+        original = await late_pool_reversal.original_entry_id(ctx[0], org_id, expense_id)
+        if original is None:
+            saved = await period_expense_reversal.confirm(ctx[0], org_id, expense_id, data, ctx[1],
+                                                         gateway, core.services.event_bus)
+        else:
+            saved = await late_pool_reversal.confirm(ctx[0], org_id, original, data, ctx[1],
+                                                    gateway, core.services.event_bus)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return saved
+
+
+@router.get("/organizations/{org_id}/additional-expenses/{expense_id}/reversal")
+async def expense_reversal_status(org_id: int, expense_id: int, response: Response, ctx=Depends(member)):
+    from modules.accounting import late_pool_reversal, period_expense_reversal
+    from modules.accounting.models import LateCostReceipt, PeriodExpenseReversal
+
+    session = ctx[0]
+    if not await period_expense_reversal.schema_ready(session):
+        raise HTTPException(503, "Expense reversal requires the accounting schema")
+    original = await late_pool_reversal.original_entry_id(session, org_id, expense_id)
+    saved = None
+    if original is None:
+        saved = await session.scalar(select(PeriodExpenseReversal).join(
+            LateCostReceipt, LateCostReceipt.entry_id == PeriodExpenseReversal.original_entry_id).where(
+            PeriodExpenseReversal.organization_id == org_id, LateCostReceipt.expense_id == expense_id))
+        if saved is None:
+            raise HTTPException(404, "Expense reversal was not found")
+    try:
+        if saved is not None:
+            status = await period_expense_reversal.result(session, saved)
+        else:
+            status = await late_pool_reversal.status(session, org_id, original)
+    except (service.AccountingError, DBAPIError) as exc:
+        if isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", None) != "P0001":
+            raise
+        raise HTTPException(409, "Не удалось сверить сохранённую квитанцию сторно.",
+                            headers={"Cache-Control": "private, no-store"}) from exc
+    if status is None:
+        raise HTTPException(404, "Expense reversal was not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return status
+
+
+@router.post("/organizations/{org_id}/additional-expenses/{expense_id}/correction-preview")
+async def expense_correction_preview(org_id: int, expense_id: int, data: CorrectionInput, response: Response,
+                                     ctx=Depends(member), core=Depends(get_core)):
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None or not await period_expense_correction.schema_ready(ctx[0]):
+        raise HTTPException(503, "Expense correction requires the accounting and procurement schema")
+    candidate = await period_expense_correction.preview(ctx[0], org_id, expense_id, data, gateway)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"principal": ctx[1], **period_expense_correction.preview_output(*candidate)}
+
+
+@router.post("/organizations/{org_id}/additional-expenses/{expense_id}/correction-confirm", status_code=201)
+async def expense_correction_confirm(org_id: int, expense_id: int, data: CorrectionConfirmInput,
+                                     response: Response, expected_principal: str = Header(alias="X-Expected-Principal"),
+                                     ctx=Depends(member), core=Depends(get_core)):
+    chief(ctx)
+    if expected_principal != ctx[1]:
+        raise HTTPException(409, "Accounting principal changed; review the command again")
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None or not await period_expense_correction.schema_ready(ctx[0]):
+        raise HTTPException(503, "Expense correction requires the accounting and procurement schema")
+    try:
+        saved = await period_expense_correction.confirm(ctx[0], org_id, expense_id, data, ctx[1],
+                                                        gateway, core.services.event_bus)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return saved
+
+
+@router.get("/organizations/{org_id}/additional-expenses/{expense_id}/correction")
+async def expense_correction_status(org_id: int, expense_id: int, response: Response, ctx=Depends(member),
+                                    core=Depends(get_core)):
+    gateway = getattr(core.services, "procurement_source", None)
+    if gateway is None or not await period_expense_correction.schema_ready(ctx[0]):
+        raise HTTPException(503, "Expense correction requires the accounting and procurement schema")
+    saved = await period_expense_correction.by_expense(ctx[0], org_id, expense_id)
+    if saved is None:
+        raise HTTPException(404, "Expense correction was not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return await period_expense_correction.result(ctx[0], saved, gateway)
 
 
 @router.post("/organizations/{org_id}/additional-expenses/{expense_id}/material/posting-preview")
@@ -1228,7 +1666,9 @@ async def additional_expense_material_confirm(org_id: int, expense_id: int, data
 
 @router.get("/organizations/{org_id}/additional-expenses/{expense_id}/material/posting")
 async def additional_expense_material_posting(org_id: int, expense_id: int, response: Response,
-                                              ctx=Depends(member), core=Depends(get_core)):
+                                              include_analytics: bool = False, ctx=Depends(member),
+                                              core=Depends(get_core), user=Depends(get_current_user)):
+    from modules.accounting import expense_posting_labels
     from modules.accounting.late_material_cost import load_package
     from modules.accounting.models import LateCostReceipt
 
@@ -1244,6 +1684,10 @@ async def additional_expense_material_posting(org_id: int, expense_id: int, resp
     except (ValueError, service.AccountingError) as exc:
         raise HTTPException(409, str(exc)) from exc
     response.headers["Cache-Control"] = "private, no-store"
+    if include_analytics:
+        result["analytics_labels"] = await expense_posting_labels.labels(
+            ctx[0], org_id, ctx[1], user, core, result["preview"]["posting"], entry_id=result["entry_id"],
+        )
     return result
 
 
@@ -1265,7 +1709,8 @@ async def additional_expense_pool_preview(org_id: int, expense_id: int, data: Po
     except (ValueError, service.AccountingError) as exc:
         raise HTTPException(422, str(exc)) from exc
     response.headers["Cache-Control"] = "private, no-store"
-    return {**result, "principal": ctx[1], "digest": result["posting_digest"], "confirmation_available": True}
+    return {**result, "principal": ctx[1], "digest": result["posting_digest"],
+            "confirmation_available": not result.get("posting_hold")}
 
 
 @router.post("/organizations/{org_id}/additional-expenses/{expense_id}/pool/confirm", status_code=201)
@@ -1297,10 +1742,12 @@ async def additional_expense_pool_confirm(org_id: int, expense_id: int, data: Po
 
 @router.get("/organizations/{org_id}/additional-expenses/{expense_id}/pool/posting")
 async def additional_expense_pool_posting(org_id: int, expense_id: int, response: Response,
-                                          ctx=Depends(member)):
+                                          include_analytics: bool = False, ctx=Depends(member),
+                                          core=Depends(get_core), user=Depends(get_current_user)):
     """Return the immutable V3 package without recomputing current history."""
     from sqlalchemy import text
 
+    from modules.accounting import expense_posting_labels
     from modules.accounting.late_pool_cost import load_package
 
     exists = await ctx[0].scalar(text(
@@ -1323,17 +1770,25 @@ async def additional_expense_pool_posting(org_id: int, expense_id: int, response
     except service.AccountingError as exc:
         raise HTTPException(409, str(exc)) from exc
     response.headers["Cache-Control"] = "private, no-store"
+    if include_analytics:
+        result["analytics_labels"] = await expense_posting_labels.labels(
+            ctx[0], org_id, ctx[1], user, core, result["preview"]["posting"], entry_id=result["entry_id"],
+        )
     return result
 
 
 @router.get("/organizations/{org_id}/receipts/{receipt_id}/source")
 async def accounting_receipt_source(org_id: int, receipt_id: int, response: Response,
+                                    expected_version: int | None = Query(default=None, ge=1),
                                     ctx=Depends(member), core=Depends(get_core)):
     gateway = getattr(core.services, "procurement_source", None)
     if gateway is None:
         raise HTTPException(503, "Procurement source service is unavailable")
     try:
-        result = await gateway.receipt_source(ctx[0], org_id, receipt_id)
+        if expected_version is None:
+            result = await gateway.receipt_source(ctx[0], org_id, receipt_id)
+        else:
+            result = await automatic_receipts.scoped_source(ctx[0], org_id, receipt_id, expected_version, gateway)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if result is None:
@@ -1433,14 +1888,32 @@ async def verified_shipment_source(session, org_id, key, core):
     return result
 
 
-async def verified_shipment_document_source(session, org_id, key, core):
-    """Add the exact CRM invoice buyer to the read-only TN/TTN preparation source."""
+async def verified_shipment_document_source(session, org_id, key, core, *, include_batches=False):
+    """Connect the verified shipment with its issued invoice for preparation."""
     result = await verified_shipment_source(session, org_id, key, core)
-    recipient = await shipment_document_drafts.verified_shipment_recipient(
-        session, org_id, result["receipt"])
+    invoice = await shipment_document_drafts.verified_shipment_invoice(
+        session, org_id, result["receipt"], include_contract=include_batches,
+    )
+    batches = {}
+    commercial = None
+    if include_batches:
+        wms = getattr(core.services, "wms_reservations", None)
+        source_batches = getattr(wms, "accounting_shipment_document_batches", None)
+        if callable(source_batches):
+            batches = await source_batches(session, org_id, result["receipt"])
+        prior_lines = getattr(wms, "accounting_shipment_prior_lines", None)
+        if callable(prior_lines) and invoice.get("source_invoice_amount") is not None:
+            try:
+                earlier = await prior_lines(session, org_id, result["receipt"])
+                commercial = shipment_source_valuation.calculate({
+                    "lines": invoice["source_invoice_lines"].values(),
+                    "amount": invoice["source_invoice_amount"], "currency": invoice["source_invoice_currency"],
+                }, result["receipt"]["snapshot"]["lines"], earlier)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
     return {
         **result,
-        "receipt": {**result["receipt"], "source_recipient": recipient},
+        "receipt": {**result["receipt"], **invoice, "source_batches": batches, "source_commercial": commercial},
     }
 
 
@@ -1449,6 +1922,135 @@ async def accounting_shipment_source(org_id: int, key: UUID, response: Response,
     result = await verified_shipment_source(ctx[0], org_id, key, core)
     response.headers["Cache-Control"] = "private, no-store"
     return result["receipt"]
+
+
+async def _shipment_return_context(org_id, key, ctx, core, cost_as_of=None):
+    session, _, role = ctx
+    if role == "reader":
+        raise HTTPException(403, "Accounting editor access required")
+    document = await verified_shipment_document_source(session, org_id, key, core, include_batches=True)
+    try:
+        basis = await shipment_return_basis.original_basis(
+            session, org_id, document["receipt"], cost_as_of=cost_as_of, core=core,
+        )
+        return document, basis
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, service.AccountingError)
+                            else "Не удалось подтвердить исходный акт и его проводки.") from exc
+
+
+async def _shipment_return_basis(org_id, key, ctx, core, cost_as_of=None):
+    _, basis = await _shipment_return_context(org_id, key, ctx, core, cost_as_of)
+    return basis
+
+
+@router.get("/organizations/{org_id}/shipments/{key}/return-basis")
+async def shipment_return_source(org_id: int, key: UUID, response: Response, cost_as_of: date | None = None,
+                                 ctx=Depends(member), core=Depends(get_core)):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await _shipment_return_basis(org_id, key, ctx, core, cost_as_of)
+
+
+@router.post("/organizations/{org_id}/shipments/{key}/return-preview")
+async def shipment_return_preview(org_id: int, key: UUID, data: shipment_return_basis.Selection, response: Response,
+                                  ctx=Depends(member), core=Depends(get_core)):
+    response.headers["Cache-Control"] = "private, no-store"
+    basis = await _shipment_return_basis(org_id, key, ctx, core, data.cost_as_of)
+    try:
+        result = shipment_return_basis.preview(basis, data)
+        if data.settlement_on is not None:
+            result["settlement"] = await fx_return_settlement.preview(
+                ctx[0], org_id, basis, result["totals"], data.settlement_on,
+            )
+        return result
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise HTTPException(409, "Не удалось сверить валютные расчёты по исходному счёту.") from exc
+
+
+@router.get("/organizations/{org_id}/shipments/{key}/return-reconciliation")
+async def shipment_return_reconciliation_history(
+    org_id: int, key: UUID, response: Response, as_of: date | None = None,
+    before_id: int | None = Query(default=None, gt=0), limit: int = Query(default=10, ge=1, le=25),
+    ctx=Depends(member), core=Depends(get_core),
+):
+    """Read documentary return history beside return-basis; never implies live availability."""
+    response.headers["Cache-Control"] = "private, no-store"
+    document, basis = await _shipment_return_context(org_id, key, ctx, core)
+    try:
+        return await shipment_return_reconciliation.read_history(
+            ctx[0], org_id, document["receipt"], basis, as_of=as_of, before_id=before_id, limit=limit,
+        )
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/organizations/{org_id}/shipments/{key}/return-reconciliation", status_code=201)
+async def attest_shipment_return_reconciliation(
+    org_id: int, key: UUID, data: shipment_return_reconciliation.ReconciliationCommand,
+    response: Response, ctx=Depends(member), core=Depends(get_core),
+):
+    """Append a complete documentary snapshot; approval grants no stock or posting action."""
+    chief(ctx)
+    response.headers["Cache-Control"] = "private, no-store"
+    document = None
+    try:
+        document, basis = await _shipment_return_context(org_id, key, ctx, core)
+        result = await shipment_return_reconciliation.append(
+            ctx[0], org_id, document["receipt"], basis, data, ctx[1],
+        )
+        return {"status": "attested", **result,
+                "posting_enabled": False, "stock_effect": False, "refund_effect": False}
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, service.AccountingError)
+                            else "Не удалось подтвердить исходный акт, ledger anchor и партии.") from exc
+
+
+@router.get("/organizations/{org_id}/shipments/{key}/source-valuation")
+async def accounting_shipment_source_valuation(
+    org_id: int, key: UUID, response: Response, ctx=Depends(member), core=Depends(get_core),
+):
+    """Calculate source amounts and resolve actual lots without posting."""
+    session, _, role = ctx
+    if role == "reader":
+        raise HTTPException(403, "Accounting editor access required")
+    wms = getattr(core.services, "wms_reservations", None)
+    sales_source = getattr(core.services, "sales_source", None)
+    if (not callable(getattr(wms, "accounting_shipment_valuation_facts", None))
+            or not callable(getattr(sales_source, "invoice_shipment_valuation_source", None))):
+        raise HTTPException(503, "Shipment valuation source service unavailable")
+    receipt = (await verified_shipment_source(session, org_id, key, core))["receipt"]
+    snapshot = receipt["snapshot"]
+    try:
+        invoice = await sales_source.invoice_shipment_valuation_source(
+            session, snapshot["document_id"], organization_id=org_id,
+            expected_version=snapshot["document_version"], expected_content_sha256=snapshot["content_sha256"],
+        )
+        facts = await wms.accounting_shipment_valuation_facts(session, org_id, receipt)
+        valuation = shipment_source_valuation.calculate(invoice, snapshot["lines"], facts["previous_lines"])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    try:
+        cost_basis = await shipment_source_cost.calculate(
+            session, org_id, receipt, facts["allocations"], getattr(core.services, "procurement_source", None),
+            allow_fifo=invoice["currency"] == "BYN",
+        )
+    except shipment_source_cost.CostBasisBlocked as exc:
+        cost_basis = {"status": "blocked", "code": str(exc)}
+        if exc.zero_cost_lot is not None:
+            cost_basis["zero_cost_lot"] = exc.zero_cost_lot
+    except (ValueError, HTTPException):
+        cost_basis = {"status": "blocked", "code": "book_cost_not_verified"}
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "algorithm": "frozen_invoice_cumulative_gross_v1",
+        "act_id": receipt["act_id"], "source_key": receipt["source_key"], "act_digest": receipt["digest"],
+        "operation_date": snapshot["operation_date"], "document_id": invoice["document_id"],
+        "document_version": invoice["version"], "document_sha256": invoice["content_sha256"],
+        "transaction_basis": invoice["transaction_basis"], "allocations": facts["allocations"],
+        "cost_basis": cost_basis, **valuation,
+    }
 
 
 @router.get("/organizations/{org_id}/shipments/{key}/document", response_class=HTMLResponse)
@@ -1469,7 +2071,7 @@ async def accounting_shipment_tn_ttn_draft(
     """Prepare a source-bound TN/TTN form without issuing a statutory document."""
     if kind not in {None, "tn", "ttn"}:
         raise HTTPException(422, "kind must be tn or ttn")
-    result = await verified_shipment_document_source(ctx[0], org_id, key, core)
+    result = await verified_shipment_document_source(ctx[0], org_id, key, core, include_batches=True)
     try:
         operation_date = date.fromisoformat(str(result["receipt"]["snapshot"]["operation_date"]))
         policy = await ctx[0].scalar(select(Policy).where(
@@ -1538,7 +2140,7 @@ async def save_accounting_shipment_tn_ttn_draft(
 ):
     """Save a versioned preparation draft; never issue a statutory document."""
     await service.lock_organization(ctx[0], org_id)
-    result = await verified_shipment_document_source(ctx[0], org_id, key, core)
+    result = await verified_shipment_document_source(ctx[0], org_id, key, core, include_batches=True)
     try:
         operation_date = date.fromisoformat(str(result["receipt"]["snapshot"]["operation_date"]))
         policy = await ctx[0].scalar(select(Policy).where(
@@ -1564,6 +2166,50 @@ async def accounting_shipment_preview(org_id: int, key: UUID, data: ShipmentPlan
 
     result = await verified_shipment_source(ctx[0], org_id, key, core)
     return await prepare(ctx[0], org_id, result["receipt"], data, procurement=getattr(core.services, "procurement_source", None))
+
+
+@router.get("/organizations/{org_id}/shipments/{key}/fx-valuation")
+async def foreign_shipment_valuation(org_id: int, key: UUID, response: Response,
+                                     ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.fx_shipment_valuation import prepare
+
+    result = await verified_shipment_source(ctx[0], org_id, key, core)
+    try:
+        plan = await prepare(ctx[0], org_id, result["receipt"], core.services)
+    except (ValueError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return plan
+
+
+@router.get("/organizations/{org_id}/shipments/{key}/fx-posting-preview")
+async def foreign_shipment_posting_preview(org_id: int, key: UUID, response: Response,
+                                           ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.fx_shipment_posting import prepare
+
+    result = await verified_shipment_source(ctx[0], org_id, key, core)
+    try:
+        plan = await prepare(ctx[0], org_id, result["receipt"], core.services)
+    except (ValueError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return plan
+
+
+@router.post("/organizations/{org_id}/shipments/{key}/fx-confirm", status_code=201)
+async def confirm_foreign_shipment(org_id: int, key: UUID, data: ShipmentBasisConfirm, response: Response,
+                                   ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.fx_shipment_commands import confirm
+
+    result = await verified_shipment_source(ctx[0], org_id, key, core)
+    try:
+        saved = await confirm(ctx[0], org_id, result["receipt"], data.expected_basis_digest, ctx[1], core.services)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"organization_id": org_id, "source": saved.source, "receipt_id": saved.id,
+            "basis_digest": saved.basis_digest, "anchor_entry_id": saved.anchor_entry_id,
+            "entry_ids": [page["entry_id"] for page in saved.snapshot["pages"]], "posted": True}
 
 
 @router.get("/organizations/{org_id}/shipments/auto-rules")
@@ -1819,13 +2465,214 @@ async def close(org_id: int, month: str, data: CloseInput, ctx=Depends(member)):
 
 
 @router.get("/organizations/{org_id}/periods/{month}/financial-closing-preview")
-async def financial_closing_preview(org_id: int, month: str, ctx=Depends(member)):
-    from modules.accounting.financial_closing import preview
+async def financial_closing_preview(org_id: int, month: str, response: Response, include_late_cost_review: bool = False,
+                                    automatic_evidence: bool = False, ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.financial_closing import confirmation_issue, preview
 
     chief(ctx)
     valid_month(month)
-    result = await preview(ctx[0], org_id, month)
-    return {**result, "confirmation_available": result["normative_verified"] is True}
+    session = ctx[0]
+    sales_source = getattr(core.services, "sales_source", None)
+    response.headers["Cache-Control"] = "private, no-store"
+    if automatic_evidence:
+        from modules.accounting.monthly_closing import readiness
+
+        return await readiness(session, org_id, month, procurement=getattr(core.services, "procurement_source", None),
+                               sales_source=sales_source)
+    result = await preview(session, org_id, month)
+    issue = await confirmation_issue(session, org_id, result, accounting_source_links=True, sales_source=sales_source,
+                                     procurement=getattr(core.services, "procurement_source", None),
+                                     include_automation_state=True) or {}
+    blocker = issue.pop("blocker", None)
+    if include_late_cost_review:
+        from modules.accounting.late_cost_receipts import review_for_close
+
+        result["late_cost_review"] = await review_for_close(
+            session, org_id, month, getattr(core.services, "procurement_source", None),
+        )
+    return {**result, **issue, "confirmation_available": blocker is None, "confirmation_blocker": blocker}
+
+
+@router.post("/organizations/{org_id}/periods/{month}/financial-closing-fx-requests")
+async def financial_closing_fx_requests(org_id: int, month: str, response: Response,
+                                       ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.monthly_closing import request_fx_quotes
+
+    chief(ctx)
+    valid_month(month)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await request_fx_quotes(ctx[0], org_id, month,
+                                   procurement=getattr(core.services, "procurement_source", None),
+                                   sales_source=getattr(core.services, "sales_source", None))
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-readiness")
+async def quarter_closing_readiness(org_id: int, quarter: str, response: Response, automatic_evidence: bool = False,
+                                    include_cost_review: bool = False,
+                                    ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import readiness
+
+    chief(ctx)
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await readiness(ctx[0], org_id, quarter, automatic_evidence=automatic_evidence,
+                             procurement=getattr(core.services, "procurement_source", None),
+                             sales_source=getattr(core.services, "sales_source", None))
+    result["principal"] = ctx[1]
+    if include_cost_review:
+        from modules.accounting.cost_review_schedule import status_for_quarter
+
+        result["shipment_cost_review"] = await status_for_quarter(
+            ctx[0], org_id, [row["month"] for row in result["months"]],
+            schedule=core.services.config.accounting_cost_review_time,
+        )
+        if automatic_evidence and core.services.config.accounting_onec_cost_intake and result["status"] == "blocked":
+            first_blocked = next((row for row in result["months"] if row["status"] == "blocked"), None)
+            source = result.get("source_document") or (first_blocked or {}).get("source_document")
+            if source and source["kind"] == "onec_sale_cost":
+                # Presentation hint for the approved screen's existing refresh loop.
+                from modules.accounting.onec_cost_intake import is_fixture
+
+                if await is_fixture(ctx[0]):
+                    result["automation_pending"] = True
+    return result
+
+
+async def require_quarter_closing_schema(session):
+    if session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("""
+        SELECT EXISTS(SELECT 1 FROM pg_trigger
+            WHERE tgrelid=to_regclass('accounting.financial_quarter_close_receipt')
+              AND tgname='verify_quarter_close_receipt' AND tgdeferrable AND tgenabled IN ('O','A'))
+    """)):
+        raise HTTPException(503, "Для закрытия квартала обновите схему бухгалтерии.")
+
+
+@router.post("/organizations/{org_id}/quarters/{quarter}/financial-closing-fx-requests")
+async def quarter_closing_fx_requests(org_id: int, quarter: str, response: Response,
+                                     ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import request_fx_quotes
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    response.headers["Cache-Control"] = "private, no-store"
+    return await request_fx_quotes(ctx[0], org_id, quarter,
+                                   procurement=getattr(core.services, "procurement_source", None),
+                                   sales_source=getattr(core.services, "sales_source", None))
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history")
+async def quarter_closing_history(org_id: int, quarter: str, response: Response, ctx=Depends(member)):
+    from modules.accounting.quarter_closing import QuarterReceiptIntegrityError, history
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        saved = await history(ctx[0], org_id, quarter)
+    except QuarterReceiptIntegrityError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    response.headers.update(headers)
+    return saved
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history/{receipt_id}/report")
+async def quarter_closing_saved_report(org_id: int, quarter: str, receipt_id: int, response: Response,
+                                       ctx=Depends(member)):
+    from modules.accounting.quarter_closing import saved_report
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    try:
+        report = await saved_report(ctx[0], org_id, quarter, receipt_id)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if report is None:
+        raise HTTPException(404, "Протокол закрытия квартала не найден.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return report
+
+
+@router.get("/organizations/{org_id}/onec-sale-cost/{document}/source/{month}/{version}")
+async def onec_sale_cost_source(org_id: int, document: UUID, month: str, version: int, response: Response,
+                               ctx=Depends(member)):
+    from modules.accounting.onec_sale_cost import source_evidence
+
+    chief(ctx)
+    valid_month(month)
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        source = await source_evidence(ctx[0], org_id, document, month=month, version=version)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    if source is None:
+        raise HTTPException(404, "Реализация 1С для этой редакции не найдена.", headers=headers)
+    response.headers.update(headers)
+    return source
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history/{receipt_id}/report/onec-sale-cost/{document}/{entry_id}")
+async def quarter_onec_sale_cost_source(org_id: int, quarter: str, receipt_id: int, document: UUID, entry_id: int,
+                                       digest: str, response: Response, ctx=Depends(member)):
+    from modules.accounting.onec_sale_cost import PREFIX, source_evidence
+    from modules.accounting.quarter_closing import saved_report
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        report = await saved_report(ctx[0], org_id, quarter, receipt_id)
+        if report is None:
+            raise HTTPException(404, "Протокол закрытия квартала не найден.", headers=headers)
+        if report["digest"] != digest:
+            raise service.AccountingError("Изменилась контрольная сумма сохранённого отчёта.")
+        rows = [row for row in report["report"].get("onec_sales", [])
+                if row["source"] == PREFIX + str(document) and row["entry_id"] == entry_id]
+        if len(rows) != 1:
+            raise HTTPException(404, "Реализация 1С в этом протоколе не найдена.", headers=headers)
+        source = await source_evidence(ctx[0], org_id, document, archived=rows[0])
+        if source is None:
+            raise service.AccountingError("Основание реализации 1С для сохранённого отчёта недоступно.")
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    response.headers.update(headers)
+    return {**source, "quarter": report["quarter"], "receipt_id": report["receipt_id"], "digest": report["digest"]}
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-status/{request_key}")
+async def quarter_closing_status(org_id: int, quarter: str, request_key: UUID, response: Response, ctx=Depends(member)):
+    from modules.accounting.quarter_closing import QuarterReceiptIntegrityError, receipt_by_request
+
+    chief(ctx)
+    session, actor, _ = ctx
+    await require_quarter_closing_schema(session)
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        saved = await receipt_by_request(session, org_id, quarter, str(request_key), actor)
+    except QuarterReceiptIntegrityError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    if saved is None:
+        raise HTTPException(404, "Результат команды закрытия квартала не найден.", headers=headers)
+    response.headers.update(headers)
+    return saved
+
+
+@router.post("/organizations/{org_id}/quarters/{quarter}/financial-closing-confirm", status_code=201)
+async def quarter_closing_confirm(org_id: int, quarter: str, data: FinancialQuarterCloseInput,
+                                  response: Response,
+                                  expected_principal: Annotated[str | None, Header(alias="X-Expected-Principal", min_length=1)] = None,
+                                  ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import confirm, receipt_is_active, result
+
+    chief(ctx)
+    session, actor, _ = ctx
+    headers = {"Cache-Control": "private, no-store"}
+    if expected_principal is not None and expected_principal != actor:
+        raise HTTPException(409, "Пользователь изменился. Проверьте готовность квартала заново.", headers=headers)
+    await require_quarter_closing_schema(session)
+    receipt = await confirm(session, org_id, quarter, data, actor, core.services.event_bus,
+                            procurement=getattr(core.services, "procurement_source", None),
+                            sales_source=getattr(core.services, "sales_source", None))
+    response.headers.update(headers)
+    return {**result(receipt), "active": await receipt_is_active(session, receipt)}
 
 
 @router.post("/organizations/{org_id}/periods/{month}/fx-revaluation-preview")
@@ -2974,13 +3821,23 @@ async def closing_controls_snapshot(org_id: int, month: str, response: Response,
 
 
 @router.post("/organizations/{org_id}/periods/{month}/financial-closing-confirm", status_code=201)
-async def financial_closing_confirm(org_id: int, month: str, data: FinancialCloseInput,
+async def financial_closing_confirm(org_id: int, month: str, data: FinancialCloseInput | FinancialMonthAutoCloseInput,
                                     response: Response, ctx=Depends(member), core=Depends(get_core)):
-    from modules.accounting.closing_commands import confirm
+    from modules.accounting import closing_commands, monthly_closing
 
     chief(ctx)
     valid_month(month)
-    receipt = await confirm(ctx[0], org_id, month, data, ctx[1], core.services.event_bus)
+    session, actor, _ = ctx
+    procurement = getattr(core.services, "procurement_source", None)
+    if isinstance(data, FinancialMonthAutoCloseInput):
+        receipt = await monthly_closing.confirm(
+            session, org_id, month, data, actor, core.services.event_bus,
+            procurement=procurement, sales_source=getattr(core.services, "sales_source", None),
+        )
+    else:
+        receipt = await closing_commands.confirm(
+            session, org_id, month, data, actor, core.services.event_bus, procurement=procurement,
+        )
     period = await service.period_for(ctx[0], org_id, month)
     response.headers["Cache-Control"] = "private, no-store"
     return {"organization_id": org_id, "month": month, "receipt_id": receipt.id,
@@ -3026,10 +3883,13 @@ async def financial_reopening_preview(org_id: int, month: str, response: Respons
 
 
 @router.get("/organizations/{org_id}/inbox")
-async def inbox(org_id: int, ctx=Depends(member)):
-    rows = (await ctx[0].scalars(select(Inbox).where(
+async def inbox(org_id: int, inbox_id: int | None = Query(default=None, ge=1), ctx=Depends(member)):
+    query = select(Inbox).where(
         Inbox.organization_id == org_id, Inbox.entry_id.is_(None)
-    ))).all()
+    )
+    if inbox_id is not None:
+        query = query.where(Inbox.id == inbox_id)
+    rows = (await ctx[0].scalars(query)).all()
     return [serialize(row) for row in rows]
 
 
@@ -3066,6 +3926,15 @@ async def opening_imports(org_id: int, ctx=Depends(member)):
     return await opening_import.list_receipts(ctx[0], org_id)
 
 
+@router.get("/organizations/{org_id}/imports/{receipt_id}")
+async def opening_import_receipt(org_id: int, receipt_id: int, response: Response, ctx=Depends(member)):
+    receipt = await opening_import.read_receipt(ctx[0], org_id, receipt_id)
+    if receipt is None:
+        raise HTTPException(404, "Квитанция импорта начальных остатков не найдена.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return receipt
+
+
 @router.get("/organizations/{org_id}/opening-stock/context")
 async def opening_stock_context(org_id: int, on: date, response: Response, ctx=Depends(member)):
     chief(ctx)
@@ -3090,8 +3959,11 @@ async def opening_stock_confirm(org_id: int, data: opening_stock.StockConfirm,
 
 
 @router.get("/organizations/{org_id}/input-vat-lines")
-async def input_vat_lines(org_id: int, start: date, end: date, ctx=Depends(member)):
-    return await input_vat.worksheet(ctx[0], org_id, start, end)
+async def input_vat_lines(org_id: int, start: date, end: date,
+                          review: Literal["unregistered", "incomplete"] | None = None,
+                          ctx=Depends(member), core=Depends(get_core)):
+    return await input_vat.worksheet(ctx[0], org_id, start, end,
+                                     getattr(core.services, "procurement_source", None), review=review)
 
 
 @router.get("/organizations/{org_id}/fixed-assets")
@@ -3245,11 +4117,7 @@ async def repair_status(org_id: int, request_key: UUID,
     if row is None:
         raise HTTPException(404, "Repair accounting outcome not found")
     entry = await ctx[0].get(Entry, row.entry_id)
-    if (entry is None or entry.organization_id != org_id
-            or entry.operation != "repair_service"
-            or entry.digest != row.digest
-            or entry.source != f"service:repair:{org_id}:{row.service_request_id}"
-            or entry.source_version != row.source_version):
+    if not repair_accounting.receipt_matches_entry(row, entry):
         raise HTTPException(409, "Repair accounting receipt is inconsistent")
     response.headers["Cache-Control"] = "private, no-store"
     return {**repair_accounting.serialize_receipt(row), "posted": True,
@@ -3257,9 +4125,11 @@ async def repair_status(org_id: int, request_key: UUID,
 
 
 @router.get("/organizations/{org_id}/output-vat-lines")
-async def output_vat_lines(org_id: int, start: date, end: date, ctx=Depends(member)):
+async def output_vat_lines(org_id: int, start: date, end: date,
+                           review: Literal["unregistered", "incomplete"] | None = None,
+                           ctx=Depends(member)):
     try:
-        return await output_vat_register.worksheet(ctx[0], org_id, start, end)
+        return await output_vat_register.worksheet(ctx[0], org_id, start, end, review=review)
     except service.AccountingError as exc:
         raise HTTPException(422, str(exc)) from exc
 

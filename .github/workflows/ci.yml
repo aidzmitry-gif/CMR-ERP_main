@@ -13,7 +13,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  accounting-quarter-close:
+    name: Accounting quarter close (PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      POSTGRES_BIN: /usr/lib/postgresql/16/bin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Validate quarter fixture dates
+        shell: bash
+        run: |
+          python -B scripts/erp_quarter_close.py --erp-root . 2>&1 | tee "$RUNNER_TEMP/accounting-quarter-dates.log"
+      - name: Install deps
+        run: pip install --require-hashes -r requirements-dev.lock.txt
+      - name: Native dependencies for immutable document PDFs
+        run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+      - name: Run quarter close on isolated PostgreSQL
+        shell: bash
+        run: |
+          python -B scripts/run_accounting_quarter_close.py --postgres-bin "$POSTGRES_BIN" 2>&1 | tee "$RUNNER_TEMP/accounting-quarter-postgres.log"
+      - name: Upload quarter-close logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: accounting-quarter-close-logs
+          path: ${{ runner.temp }}/accounting-quarter-*.log
+          if-no-files-found: warn
+
   backend:
+    needs: accounting-quarter-close
     name: Backend (unit + api + integration)
     runs-on: ubuntu-latest
 

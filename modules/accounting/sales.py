@@ -78,8 +78,8 @@ def require_manual_origin(document):
             raise service.AccountingError("CRM invoice sales must be posted from their physical shipment act")
 
 
-def commercial_lines(document):
-    if document.net_amount <= 0 or not document.vat_basis.strip():
+def commercial_lines(document, *, frozen_vat: Decimal | None = None):
+    if (document.net_amount <= 0 and frozen_vat is None) or not document.vat_basis.strip():
         raise service.AccountingError("Positive sale amount and an explicit VAT basis are required")
     for key in ("counterparty", "contract", "settlement_document"):
         if not document.buyer_dimensions.get(key, "").strip():
@@ -90,8 +90,12 @@ def commercial_lines(document):
         raise service.AccountingError("Pilot sale requires goods 41, buyer 62, revenue 90.1, VAT 90.2/68 and cost 90.4")
     with localcontext() as context:
         context.prec = 64
-        vat = (document.net_amount * document.vat_rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        vat = frozen_vat if frozen_vat is not None else (document.net_amount * document.vat_rate / 100).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
         gross = document.net_amount + vat
+    if gross == 0:
+        return [], vat, gross
     vat_dimensions = dict(document.vat_dimensions)
     revenue_dimensions = dict(document.revenue_dimensions)
     for key, value in {"vat_rate": format(document.vat_rate, "f"), "vat_basis": document.vat_basis}.items():

@@ -1,10 +1,12 @@
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 
 from config.access import is_package_allowed
 from modules.accounting.models import AccessGrant, Organization, Period, SourceControl
 from modules.accounting.routes import current_member, organization_role, serialize, subject
 from modules.accounting.service import lock_organization
+
+_WAREHOUSE_CURSOR_ABSENT = object()
 
 
 class AccountingService:
@@ -13,13 +15,32 @@ class AccountingService:
         self.services = services
 
     async def additional_expense_status(self, session, organization_id, user, expense_id):
-        from modules.accounting.models import Entry, LateCostReceipt
+        from modules.accounting import late_pool_cost
+        from modules.accounting.models import Entry, LateCostReceipt, SourceControl
 
         await self.source_member(session, organization_id, user)
         saved = await session.scalar(select(LateCostReceipt).where(LateCostReceipt.organization_id == organization_id,
             LateCostReceipt.expense_id == expense_id))
         if saved is None:
-            return None
+            control = await session.scalar(select(SourceControl).where(
+                SourceControl.organization_id == organization_id,
+                SourceControl.source == f"procurement:additional-expense:{expense_id}",
+            ))
+            if control is None or control.entry_id is None:
+                return None
+            entry = await session.get(Entry, control.entry_id)
+            if (entry is None or entry.organization_id != organization_id or entry.source != control.source
+                    or entry.source_version != control.version or entry.rule_version != "late-cost-pool-v3"):
+                raise HTTPException(409, "Additional expense posting identity is inconsistent")
+            try:
+                package = await late_pool_cost.load_package(session, organization_id, entry.id)
+            except ValueError as exc:
+                raise HTTPException(409, "Additional expense posting evidence is inconsistent") from exc
+            if (package["expense_id"], package["source_version"], package["digest"]) != (
+                expense_id, control.version, entry.digest,
+            ):
+                raise HTTPException(409, "Additional expense posting identity is inconsistent")
+            return {"entry_id": entry.id, "version": control.version, "digest": entry.digest, "command_version": 3}
         entry = await session.get(Entry, saved.entry_id)
         if (entry is None or entry.organization_id != organization_id or entry.digest != saved.digest
             or entry.source != f"procurement:additional-expense:{expense_id}" or entry.source_version != saved.source_version):
@@ -53,6 +74,12 @@ class AccountingService:
         await self.source_member(session, organization_id, user)
         return await snapshot(session, organization_id, document_id)
 
+    async def work_contact_invoice_digest(self, session, organization_id, document_ids):
+        from modules.accounting.invoice_fulfillment import work_contact_invoice_digest
+
+        await self.lock_event_organization(session, organization_id)
+        return await work_contact_invoice_digest(session, organization_id, document_ids)
+
     async def invoice_seller(self, session, organization_id, user, on, currency):
         from modules.accounting import seller_profiles
         await self.source_member(session, organization_id, user)
@@ -62,6 +89,36 @@ class AccountingService:
         if type(organization_id) is not int or organization_id <= 0:
             raise ValueError("An exact positive source organization is required")
         await lock_organization(session, organization_id)
+
+    async def invoice_receivables(self, session, organization_id, user, invoices, as_of, *, exact_dimensions=None):
+        from modules.accounting.trade_settlement_report import invoice_receivables
+
+        await self.source_member(session, organization_id, user)
+        return await invoice_receivables(session, organization_id, invoices, as_of, exact_dimensions=exact_dimensions)
+
+    async def invoice_receivable(self, session, organization_id, user, document_id, currency, as_of, *,
+                                 include_evidence=False, expected_dimensions=None):
+        from modules.accounting.trade_settlement_report import invoice_receivable
+
+        await self.source_member(session, organization_id, user)
+        return await invoice_receivable(
+            session, organization_id, document_id, currency, as_of, include_evidence=include_evidence,
+            expected_dimensions=expected_dimensions,
+        )
+
+    async def foreign_invoice_cash(self, session, organization_id, user, invoice, buyer_unp, as_of):
+        from modules.accounting.fx_invoice_cash import summarize
+
+        await self.source_member(session, organization_id, user)
+        if invoice["organization_id"] != organization_id or invoice["currency"] not in ("USD", "EUR"):
+            raise HTTPException(409, "The issued invoice does not match the selected book and currency")
+        return await summarize(session, invoice, buyer_unp, as_of)
+
+    async def byn_invoice_returns(self, session, organization_id, user, document_id, version, acts, as_of):
+        from modules.accounting.return_credit_bank import invoice_return_summary
+
+        await self.source_member(session, organization_id, user)
+        return await invoice_return_summary(session, organization_id, document_id, version, acts, as_of)
 
     async def invoice_bank_basis(self, session, organization_id, user, document_id):
         """Discover exact-invoice bank evidence, including unallocated/corrected entries.
@@ -112,6 +169,7 @@ class AccountingService:
         return {"organization_id": organization_id, "document_id": document_id, "entries": result}
 
     async def bank_settlement(self, session, organization_id, user, entry_id):
+        from modules.accounting.documents import bank_settlement_fact
         from modules.accounting.models import Entry, Line
 
         await self.source_member(session, organization_id, user)
@@ -124,21 +182,19 @@ class AccountingService:
         if entry.operation != "bank_settlement" or entry.rule_version != "bank-byn-v1" or entry.opening or entry.correction_of or corrected:
             raise HTTPException(409, "An uncorrected posted bank settlement is required")
         lines = (await session.scalars(select(Line).where(Line.entry_id == entry.id))).all()
-        cash = [line for line in lines if line.cash]
-        other = [line for line in lines if not line.cash]
-        if (len(lines) != 2 or len(cash) != 1 or len(other) != 1
-                or cash[0].currency != "BYN" or other[0].currency != "BYN"
-                or cash[0].amount <= 0 or cash[0].amount != other[0].amount
-                or cash[0].side == other[0].side or not cash[0].dimensions.get("bank_statement")
-                or other[0].category not in {"asset", "liability"}):
+        fact = bank_settlement_fact(entry, lines)
+        if fact is None:
             raise HTTPException(409, "Bank entry does not contain supported settlement evidence")
-        return {"entry_id": entry.id, "digest": entry.digest, "amount": str(cash[0].amount),
-                "direction": "receipt" if cash[0].side == "debit" else "refund",
-                "operation_date": entry.operation_date.isoformat(),
-                "statement_reference": cash[0].dimensions["bank_statement"],
-                "settlement_account": other[0].account_code,
-                "settlement_category": other[0].category,
-                "settlement_dimensions": other[0].dimensions, "currency": "BYN"}
+        return fact
+
+    async def return_payout_used(self, session, organization_id, invoice_id, entry_id):
+        from modules.accounting.return_credit_bank import used_payment_amount
+        from modules.accounting.service import AccountingError
+
+        try:
+            return await used_payment_amount(session, organization_id, invoice_id, entry_id)
+        except AccountingError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     async def source_owner_authority(self, session, organization_id, user):
         actor = await self.source_member(session, organization_id, user)
@@ -158,12 +214,21 @@ class AccountingService:
             raise HTTPException(403, "Accounting source write access required")
         return actor
 
+    async def post_at_confirmed_stock_issue(self, session, organization_id, receipt, *, quantity_return=False):
+        from modules.accounting.shipment_auto_post import post_at_confirmed_issue
+
+        await post_at_confirmed_issue(session, organization_id, receipt, self.services, quantity_return=quantity_return)
+
     async def source_changed(self, session, organization_id, user, source, version, operation_date):
+        actor = await self.source_member(session, organization_id, user)
+        await self.record_source_change(session, organization_id, actor, source, version, operation_date)
+
+    async def record_source_change(self, session, organization_id, actor, source, version, operation_date):
+        """Record a verified source change under the caller's book lock."""
         from datetime import date
 
         from modules.accounting import service
 
-        actor = await self.source_member(session, organization_id, user)
         month = date.fromisoformat(operation_date).strftime("%Y-%m")
         current = await session.scalar(select(SourceControl).where(
             SourceControl.organization_id == organization_id, SourceControl.source == source,
@@ -195,6 +260,17 @@ class AccountingService:
             "source": source, "version": version, "month": month,
         })
         await session.flush()
+
+    async def additional_expense_registered(self, session, organization_id, expense_id, version):
+        from modules.accounting.additional_expense_auto_post import enqueue_registration
+
+        await enqueue_registration(session, self.services, organization_id, expense_id, version)
+
+    async def additional_expense_registration_status(self, session, organization_id, expense_id, version):
+        from modules.accounting.additional_expense_auto_post import registration_status
+
+        return await registration_status(session, organization_id, expense_id, version,
+                                         procurement=getattr(self.services, "procurement_source", None))
 
     async def receipt_posting(self, session, organization_id, user, document, *,
                               confirm_digest, event_bus=None, verified_counterparty_id=None):
@@ -292,6 +368,26 @@ class AccountingService:
         await organization_role(session, organization_id, actor)
         return actor
 
+    async def sales_shipment_draft_summaries(self, session, organization_id, verified_keys):
+        """Project draft identity for acts already scoped by the CRM document register."""
+        from modules.accounting.shipment_document_drafts import registry_summaries
+
+        summaries = {}
+        for offset in range(0, len(verified_keys), 100):
+            keys = verified_keys[offset:offset + 100]
+            try:
+                batch = await registry_summaries(session, organization_id, keys)
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                summaries.update(dict.fromkeys(keys))
+                continue
+            summaries.update({
+                key: [{field: item[field] for field in ("kind", "number", "revision")} for item in documents]
+                for key, documents in batch.items()
+            })
+        return summaries
+
     async def document_shipment_member(self, session, organization_id, user):
         """Authorize document-driven stock issues under the book's write lock."""
         actor, role = await current_member(session, organization_id, user)
@@ -306,30 +402,63 @@ class AccountingService:
             raise HTTPException(403, "Chief accounting access required")
         return actor
 
-    async def source_warehouse_options(self, session, organization_id, user, query=""):
-        """Expose the active legal-entity warehouse directory to an authorized source module."""
-        from modules.wms.models import WarehouseDirectory
+    async def source_warehouse_options(
+        self, session, organization_id, user, query="", cursor=_WAREHOUSE_CURSOR_ABSENT,
+        scope=None,
+    ):
+        """Expose active warehouse pages; omitted cursor preserves the legacy response shape."""
+        from modules.wms.models import WarehouseDirectory, WarehouseEmployeeAccess
 
-        await self.source_member(session, organization_id, user)
+        if scope is None:
+            # Procurement's existing unscoped caller remains an explicit legacy HOLD.
+            await self.source_member(session, organization_id, user)
+        else:
+            from modules.wms.warehouse_access import validate_warehouse_access_scope
+
+            validate_warehouse_access_scope(session, organization_id, scope)
+        paged = cursor is not _WAREHOUSE_CURSOR_ABSENT
         statement = select(WarehouseDirectory).where(
             WarehouseDirectory.organization_id == organization_id,
             WarehouseDirectory.is_active.is_(True),
         )
+        if scope is not None:
+            statement = statement.join(
+                WarehouseEmployeeAccess,
+                WarehouseEmployeeAccess.warehouse_id == WarehouseDirectory.id,
+            ).where(
+                WarehouseEmployeeAccess.employee_id == scope.employee_id,
+                WarehouseEmployeeAccess.can_read.is_(True),
+            )
+            if scope.warehouse_ids is not None:
+                statement = statement.where(WarehouseDirectory.id.in_(scope.warehouse_ids))
         term = query.strip()
         if term:
             statement = statement.where(or_(
                 WarehouseDirectory.name.icontains(term, autoescape=True),
                 WarehouseDirectory.title.icontains(term, autoescape=True),
             ))
+        if paged and cursor is not None:
+            name, warehouse_id = cursor
+            statement = statement.where(or_(
+                WarehouseDirectory.name > name,
+                and_(WarehouseDirectory.name == name, WarehouseDirectory.id > warehouse_id),
+            ))
         rows = (await session.scalars(statement.order_by(
             WarehouseDirectory.name, WarehouseDirectory.id,
         ).limit(51))).all()
-        return {
+        items = rows[:50]
+        result = {
             "organization_id": organization_id,
             "items": [{"id": row.id, "name": row.name, "title": row.title,
-                       "is_active": row.is_active} for row in rows[:50]],
+                       "is_active": row.is_active} for row in items],
             "truncated": len(rows) > 50,
         }
+        if paged:
+            result["next_cursor"] = (
+                {"name": items[-1].name, "id": items[-1].id}
+                if len(rows) > 50 else None
+            )
+        return result
 
     async def verify_warehouse_snapshot(self, session, organization_id, document):
         """Validate the exact active physical warehouse snapshot at a source boundary."""

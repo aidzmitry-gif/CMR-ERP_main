@@ -27,6 +27,15 @@ for _mod in ENABLED_MODULES:
     except ModuleNotFoundError:
         pass
 
+if "accounting" in ENABLED_MODULES:
+    importlib.import_module("modules.accounting.shipment_return_reconciliation")
+    importlib.import_module("modules.accounting.shipment_return_posting")
+
+if "wms" in ENABLED_MODULES:
+    importlib.import_module("modules.wms.return_intake")
+    importlib.import_module("modules.wms.return_quality")
+    importlib.import_module("modules.wms.return_admission")
+
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

@@ -2,13 +2,14 @@
 from fastapi import HTTPException
 from sqlalchemy import select
 
+from config.access import is_package_allowed
 from core.domain.models import User
 from core.services.auth import has_permission, resolve_effective_oidc_user
 from modules.office.models import OfficeDoc
 from modules.office.shipping_associations import OfficeInvoiceAssociation, ShippingReviewAssignment
 
 
-async def current_actor(core, session, user, permission):
+async def current_actor(core, session, user, permission, *, invoice_review_org=None):
     if user is None or (not user.keycloak_user_id and (
         core.services.config.auth_mode != "dev" or user.username in {"", "anonymous"}
     )):
@@ -19,7 +20,9 @@ async def current_actor(core, session, user, permission):
         raise HTTPException(403, "Inactive actor")
     effective = await resolve_effective_oidc_user(user, session)
     if not has_permission(core, effective, permission):
-        raise HTTPException(403, f"Permission required: {permission}")
+        if invoice_review_org is None or not is_package_allowed("accounting", effective.roles):
+            raise HTTPException(403, f"Permission required: {permission}")
+        await core.services.accounting.source_owner_authority(session, invoice_review_org, effective)
     return effective, effective.keycloak_user_id or effective.username
 
 

@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 
 from modules.accounting import service
 from modules.accounting.closing_commands import checksum
+from modules.accounting.expenses import validate_late_cost_articles
 from modules.accounting.late_cost_posting import material_candidate
 from modules.accounting.late_cost_preview import preview
 from modules.accounting.late_cost_receipts import MaterialLateCostCommand
@@ -34,10 +35,10 @@ async def prepare(session, organization_id, expense_id, command, procurement):
     if calculated["inventory_method"] != "specific":
         raise service.AccountingError("Late material package requires authenticated specific source layers")
     posting = material_candidate(calculated, command.accounts)
-    from modules.accounting.late_cost_commands import validate_account_roles
-
-    accounts, _ = await service.validate_posting(session, organization_id, posting, late_cost=True)
-    validate_account_roles(posting, accounts, material=True)
+    await service.validate_posting(
+        session, organization_id, posting, late_cost=True, late_cost_account_roles="material",
+    )
+    await validate_late_cost_articles(session, organization_id, command.accounts.excluded_costs)
     origins = [origin for share in calculated["shares"] if share["destination"] == "production"
                for origin in share.get("production_origins", []) if Decimal(origin["amount_byn"]) > 0]
     if not origins:

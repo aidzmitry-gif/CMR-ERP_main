@@ -31,6 +31,7 @@ from core.domain.models import (
     lock_counterparty_unps,
 )
 from core.services import survivorship
+from core.services.gs1 import is_gln
 from core.services.registry import RegistryError
 
 #: порог похожести имён по умолчанию для fuzzy-кандидатов (0..1); ниже — не предлагаем.
@@ -64,6 +65,19 @@ class CounterpartyWriteError(ValueError):
         self.code, self.status = code, status
 
 
+class PartyGlnInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    gln: str
+    evidence: str = Field(min_length=1, max_length=120)
+
+    @field_validator("gln")
+    @classmethod
+    def valid_gln(cls, value):
+        if not is_gln(value):
+            raise ValueError("GLN должен содержать 13 цифр и корректную контрольную цифру")
+        return value
+
+
 class ManualCounterpartyFields(BaseModel):
     """Поддержка: null/пусто очищает optional; IBAN checksum, BIC syntax, без bank lookup."""
 
@@ -77,6 +91,7 @@ class ManualCounterpartyFields(BaseModel):
     bank_name: str | None = Field(default=None, max_length=255)
     bank_account: str | None = Field(default=None, max_length=64)
     bank_bic: str | None = Field(default=None, max_length=32)
+    edi_gln: PartyGlnInput | None = None
 
     @field_validator("*", mode="before")
     @classmethod
@@ -291,6 +306,10 @@ async def save_counterparty(
     provenance = dict(cp.provenance or {})
     requisites = dict(cp.requisites or {})
     now = datetime.now(UTC).isoformat()
+    if manual.get("edi_gln") is not None:
+        manual["edi_gln"] = {**manual["edi_gln"], "unp": effective_unp}
+    elif cp.unp != effective_unp and "edi_gln" in requisites:
+        manual["edi_gln"] = None
     for field, value in manual.items():
         current = getattr(cp, field) if field in {"name", "unp", "display_name", "legal_name"} else requisites.get(field)
         if current != value or provenance.get(field, {}).get("source") != "manual":

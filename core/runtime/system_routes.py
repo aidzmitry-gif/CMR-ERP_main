@@ -1,10 +1,15 @@
 """Системные роуты ядра: health-check и интроспекция реестра подключённых модулей."""
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import re
 from datetime import date
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from pydantic import ValidationError
+from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -29,6 +34,7 @@ from core.domain.models import (
 from core.domain.reference import NomenclatureCategory, SkuVersion, VatRate
 from core.runtime.access import roles_from_request
 from core.runtime.deps import get_core, get_session
+from core.runtime.reference_routes import SkuCreateAttributesIn
 from core.services import (
     counterparty_branches,
     mdm,
@@ -39,7 +45,9 @@ from core.services import (
     sku_master,
     tnved,
 )
-from core.services.auth import CurrentUser, get_current_user, has_permission, require_permission
+from core.services.auth import (
+    CurrentUser, can_edit_global_sales_stages, get_current_user, has_permission, require_permission,
+)
 from core.services.installation_settings import (
     InstallationOrganizationUpdate,
     current_instance,
@@ -57,6 +65,14 @@ _INHERITABLE_ATTR_KEYS = (
     "Производитель", "Марка", "Бренд", "Импортёр",
     "Кол-во в коробке", "Габариты", "Объём",
 )
+
+
+def _sku_attributes_digest(sku: Sku) -> str:
+    """Version the exact own attributes and their unit/category context, not dynamic stock."""
+    snapshot = [sku.id, sku.code, sku.unit, sku.category_id, sku.attributes]
+    raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                     allow_nan=False).encode("utf-8")
+    return "v1-" + hashlib.sha256(raw).hexdigest()
 
 router = APIRouter(tags=["system"])
 
@@ -131,6 +147,7 @@ async def system_access(request: Request) -> dict:
         "matrix": ACCESS_MATRIX,
         "roles": [{"slug": s, "title": ROLE_TITLES.get(s, s)} for s in ROLE_ORDER],
         "current_roles": current_roles,
+        "can_edit_global_sales_stages": can_edit_global_sales_stages(get_current_user(request)),
     }
 
 
@@ -621,6 +638,7 @@ async def mdm_counterparty_card(
 async def sku_card(
     code: str,
     request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     _: CurrentUser = Depends(require_permission("sales.deal.read")),
 ) -> dict:
@@ -636,6 +654,11 @@ async def sku_card(
     ).scalars().first()
     if sku is None:
         raise HTTPException(status_code=404, detail="номенклатура не найдена")
+    try:
+        response.headers["X-SKU-Attributes-Digest"] = _sku_attributes_digest(sku)
+    except (TypeError, ValueError):
+        # Malformed legacy data remains readable, but cannot be silently patched.
+        pass
 
     landed = None
     gateway = request.app.state.core.services.landed_cost
@@ -796,9 +819,52 @@ async def update_sku(
     None (а не «нули»). Сам факт смены аудируется ``reference.sku.changed``; живой расчёт маржи
     читает поля из ``Sku`` напрямую (``sku_master``), а не из истории, и от этого не страдает.
     """
-    sku = (await session.execute(select(Sku).where(Sku.code == code))).scalars().first()
+    partial = "attributes_patch" in payload or "expected_attributes_digest" in payload
+    if partial:
+        if set(payload) != {"attributes_patch", "expected_attributes_digest"}:
+            raise HTTPException(status_code=422, detail="Укажите только характеристики и версию карточки")
+        patch = payload["attributes_patch"]
+        digest = payload["expected_attributes_digest"]
+        if (not isinstance(patch, dict) or not patch or
+                not set(patch).issubset({"voltage_v", "capacity_ah", "edi_gtin"}) or
+                not isinstance(digest, str) or not re.fullmatch(r"v1-[0-9a-f]{64}", digest)):
+            raise HTTPException(status_code=422, detail="Некорректные характеристики или версия карточки")
+        try:
+            patch = SkuCreateAttributesIn.model_validate(patch).model_dump(exclude_unset=True)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail="Некорректные характеристики товара") from exc
+        if session.get_bind().dialect.name == "sqlite":
+            # SQLite ignores FOR UPDATE. Acquire its write lock without touching a row or firing triggers.
+            await session.execute(update(Sku).where(false()).values(id=Sku.id))
+    sku = (await session.execute(select(Sku).where(Sku.code == code)
+                                 .with_for_update().execution_options(populate_existing=True))).scalars().first()
     if sku is None:
         raise HTTPException(status_code=404, detail="номенклатура не найдена")
+    if partial:
+        if not isinstance(sku.attributes, dict):
+            raise HTTPException(status_code=409, detail="Некорректные данные карточки; требуется проверка")
+        try:
+            current_digest = _sku_attributes_digest(sku)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="Некорректные данные карточки; требуется проверка") from exc
+        if not hmac.compare_digest(digest, current_digest):
+            raise HTTPException(status_code=409, detail="Карточка изменилась; обновите данные")
+        payload = {"attributes": {**sku.attributes, **patch}}
+    if "unit" in payload:
+        unit = payload["unit"]
+        if (not isinstance(unit, str) or not 1 <= len(unit) <= 16
+                or not sku_master.has_explicit_unit(unit)):
+            raise HTTPException(
+                status_code=422,
+                detail="Единица измерения должна содержать от 1 до 16 символов и не быть пустой",
+            )
+    try:
+        attributes = payload.get("attributes", sku.attributes)
+        unit = payload.get("unit", sku.unit)
+        sku_master.unit_physical_profile(attributes, unit)
+        sku_master.confirmed_edi_gtin(attributes, unit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     # реально изменившиеся мастер-поля (значение отличается). no-op PATCH — те же значения ИЛИ без
     # мастер-полей в payload — не эмитит событие и не плодит версию: downstream без ложного пересчёта.
     changed = [f for f in _SKU_EDITABLE if f in payload and getattr(sku, f) != payload[f]]
@@ -807,10 +873,12 @@ async def update_sku(
     if changed:
         try:
             await sku_history.record_sku_version(session, sku, date.today())
-        except ValueError:
+        except ValueError as exc:
             # повторная правка в тот же день: SCD2 не открывает вторую версию с той же даты —
             # обновляем снимок текущей открытой версии на месте (today-версия = последнее состояние дня).
             current = await scd2.current_version(session, SkuVersion, "sku_code", sku.code)
+            if partial and (current is None or current.start_date != date.today()):
+                raise HTTPException(status_code=409, detail="История товара не допускает изменение на эту дату") from exc
             if current is not None:
                 for field in sku_history.SNAPSHOT_FIELDS:
                     setattr(current, field, getattr(sku, field))

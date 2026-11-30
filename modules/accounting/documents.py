@@ -12,6 +12,25 @@ from pydantic import Field, model_validator
 from modules.accounting.schemas import Code, Input, LineInput, Money, PostingInput
 
 
+def bank_settlement_fact(entry, lines):
+    cash = [line for line in lines if line.cash]
+    other = [line for line in lines if not line.cash]
+    if (entry.operation != "bank_settlement" or entry.rule_version != "bank-byn-v1"
+            or entry.opening or entry.correction_of or len(lines) != 2 or len(cash) != 1 or len(other) != 1
+            or cash[0].currency != "BYN" or other[0].currency != "BYN"
+            or cash[0].amount <= 0 or cash[0].amount != other[0].amount
+            or cash[0].side == other[0].side or not cash[0].dimensions.get("bank_statement")
+            or other[0].category not in {"asset", "liability"}):
+        return None
+    return {"entry_id": entry.id, "digest": entry.digest, "amount": str(cash[0].amount),
+            "direction": "receipt" if cash[0].side == "debit" else "refund",
+            "operation_date": entry.operation_date.isoformat(),
+            "statement_reference": cash[0].dimensions["bank_statement"],
+            "settlement_account": other[0].account_code,
+            "settlement_category": other[0].category,
+            "settlement_dimensions": other[0].dimensions, "currency": "BYN"}
+
+
 class BankDocument(Input):
     source: str = Field(min_length=1, max_length=160)
     source_version: int = Field(ge=1)
@@ -57,11 +76,12 @@ class BankDocument(Input):
         )
 
 
-async def preview_bank(session, org_id, document: BankDocument):
+async def preview_bank(session, org_id, document: BankDocument, *, return_credit_payout=False, supplier_claim_refund=False):
     from modules.accounting import service
 
     posting = document.posting()
-    accounts, policy = await service.preview_posting(session, org_id, posting)
+    accounts, policy = await service.preview_posting(session, org_id, posting,
+        return_credit_payout=return_credit_payout, supplier_claim_refund=supplier_claim_refund)
     if not accounts[document.bank_account].cash:
         raise service.AccountingError("Select an actual cash account for the bank side")
     if accounts[document.settlement_account].cash:

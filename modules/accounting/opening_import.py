@@ -5,6 +5,7 @@ import hashlib
 import json
 from datetime import date
 from decimal import Decimal
+from itertools import batched
 from uuid import UUID
 
 from sqlalchemy import select
@@ -213,3 +214,60 @@ async def list_receipts(session, org_id: int) -> list[dict]:
         OpeningImportReceipt.organization_id == org_id,
     ).order_by(OpeningImportReceipt.id.desc()).limit(100))).all()
     return [_result(row) for row in rows]
+
+
+async def read_receipt(session, org_id: int, receipt_id: int) -> dict | None:
+    await service.lock_organization(session, org_id)
+    receipt = await session.scalar(select(OpeningImportReceipt).where(
+        OpeningImportReceipt.organization_id == org_id,
+        OpeningImportReceipt.id == receipt_id,
+    ))
+    if receipt is None or not receipt.entry_ids:
+        return None
+    sources = await sources_for_entries(session, org_id, set(receipt.entry_ids))
+    if len(sources) != receipt.entry_count or any(
+        source["receipt_id"] != receipt.id or source["digest"] != receipt.digest for source in sources.values()
+    ):
+        return None
+    return _result(receipt)
+
+
+def _receipt_entries(receipt: OpeningImportReceipt) -> dict[int, dict]:
+    snapshot = receipt.snapshot
+    if (not isinstance(snapshot, dict) or snapshot.get("organization_id") != receipt.organization_id
+            or snapshot.get("source_system") != receipt.source_system
+            or snapshot.get("source_digest") != receipt.source_digest
+            or snapshot.get("cutover_date") != receipt.cutover_date.isoformat()
+            or receipt.digest != _digest(snapshot)):
+        return {}
+    entries = snapshot.get("entries")
+    if (not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries)
+            or len(entries) != receipt.entry_count or [item.get("entry_id") for item in entries] != receipt.entry_ids):
+        return {}
+    return {item["entry_id"]: item for item in entries if isinstance(item.get("entry_id"), int)}
+
+
+async def sources_for_entries(session, org_id: int, entry_ids: set[int], *, known_before=None) -> dict[int, dict]:
+    """Read the accepted import of each exact opening entry visible at the cutoff."""
+    sources = {}
+    snapshots = {}
+    for batch in batched(sorted(entry_ids), 400):
+        query = select(Entry, OpeningImportReceipt).join(
+            OpeningImportReceipt, OpeningImportReceipt.cutover_date == Entry.posting_date,
+        ).where(
+            Entry.organization_id == org_id, Entry.id.in_(batch), Entry.opening.is_(True),
+            OpeningImportReceipt.organization_id == org_id,
+        )
+        if known_before is not None:
+            query = query.where(OpeningImportReceipt.created_at < known_before)
+        for entry, receipt in (await session.execute(query)).all():
+            if receipt.id not in snapshots:
+                snapshots[receipt.id] = _receipt_entries(receipt)
+            exact_entry = {
+                "entry_id": entry.id, "source": entry.source, "source_version": entry.source_version,
+                "operation": entry.operation, "posting_date": entry.posting_date.isoformat(), "digest": entry.digest,
+            }
+            if snapshots[receipt.id].get(entry.id) == exact_entry:
+                sources[entry.id] = {"receipt_id": receipt.id, "digest": receipt.digest,
+                                     "cutover_date": receipt.cutover_date.isoformat(), "source_system": receipt.source_system}
+    return sources

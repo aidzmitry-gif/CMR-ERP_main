@@ -25,8 +25,20 @@ PLAN_SCHEMA = "onec-purchase-draft-plan-v1"
 STAGED_PURCHASE_PREFIX = "onec:staged-purchase:"
 
 
+def purchase_source_key(entity: str, ref: str) -> str:
+    identity = f"{entity}\0{ref}".encode("utf-8")
+    return "onec:purchase:" + hashlib.sha256(identity).hexdigest()
+
+
 class PurchaseImportError(ValueError):
     """A source package or explicit mapping is incomplete or inconsistent."""
+
+
+def staged_purchase_key(entity, guid, namespace):
+    from core.services.native_catalog_import import digest
+
+    legacy_hash = purchase_source_key(entity, guid).removeprefix("onec:purchase:")
+    return STAGED_PURCHASE_PREFIX + legacy_hash + ":" + digest(namespace)
 
 
 class UnmappedPurchaseDocuments(PurchaseImportError):
@@ -409,8 +421,7 @@ def build_staged_receipt_draft(source, profile, *, organization_id, source_organ
         date_from=source.period_start.isoformat(), date_to=source.period_end.isoformat()), mapping)[0]
     if not source.period_start.date() <= date.fromisoformat(draft["document"]["operation_date"]) < source.period_end.date():
         raise PurchaseImportError("SOURCE_OPERATION_PERIOD")
-    legacy_hash = draft["key"].removeprefix("onec:purchase:")
-    draft["key"] = STAGED_PURCHASE_PREFIX + legacy_hash + ":" + digest(source.namespace)
+    draft["key"] = staged_purchase_key(source.entity, row["Ref_Key"], source.namespace)
     lot_identity = digest(source.namespace + "\0" + source.entity + "\0" + source.source_guid)
     for index, item in enumerate(draft["document"]["items"], start=1):
         item["lot"] = f"onec:{lot_identity}:{index}"
@@ -581,10 +592,8 @@ def _map_document(
                                 for field in ("net_amount", "vat_amount"))
         _validate_fx_amount(byn_gross, foreign_gross, exchange)
 
-    identity = f"{entity}\0{ref}".encode("utf-8")
-    key = "onec:purchase:" + hashlib.sha256(identity).hexdigest()
     request = {
-        "key": key,
+        "key": purchase_source_key(entity, ref),
         "document": {
             "currency": "BYN",
             "invoice_reference": number,

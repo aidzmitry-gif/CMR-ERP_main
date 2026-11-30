@@ -195,6 +195,9 @@ def _source_snapshot(entry: Entry, line: Line) -> dict:
 
 
 async def prepare_register(session, org_id: int, data: ForeignTradeRegisterInput) -> dict:
+    # Defaults still decode older commands for exact replay of saved receipts.
+    if data.trade_mode != "export" and not {"customs_duty", "import_vat"} <= data.model_fields_set:
+        raise service.AccountingError("Укажите пошлину и ввозной НДС отдельно. Если сумма равна нулю, введите 0.")
     entry, line = await _source(session, org_id, data)
     command = data.model_dump(mode="json", exclude={"digest"})
     source = _source_snapshot(entry, line)

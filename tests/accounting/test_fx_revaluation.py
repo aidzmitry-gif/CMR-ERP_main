@@ -20,7 +20,7 @@ from modules.accounting.schemas import (
 )
 
 
-async def _policy(db, org_id):
+async def _policy(db, org_id, *, monetary_accounts=("62", "60")):
     db.add_all([
         Account(organization_id=org_id, code="91.1", title="Synthetic FX gain", category="income",
                 valid_from=date(2026, 1, 1), required_dimensions=[], currency_tracking=False,
@@ -35,7 +35,7 @@ async def _policy(db, org_id):
         allocation_basis="direct_cost", depreciation_method="straight_line",
         normative_reference="Synthetic only", normative_verified=True,
         currency_revaluation={
-            "monetary_accounts": ["62", "60"], "gain_account": "91.1", "loss_account": "91.2",
+            "monetary_accounts": list(monetary_accounts), "gain_account": "91.1", "loss_account": "91.2",
             "gain_dimensions": {}, "loss_dimensions": {}, "reference": "Synthetic reviewed FX instruction",
         }, approved_by="tester",
     )

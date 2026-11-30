@@ -25,22 +25,32 @@ class ShipmentAutomaticInput(shipment_preview.ShipmentPlanInput):
     commercial_lines: list[AutomaticCommercialLine] = Field(min_length=1, max_length=1000)
 
 
-async def validate_settings(session, org_id, on, settings):
+class ShipmentAccountError(service.AccountingError):
+    def __init__(self, code, role):
+        super().__init__(f"Счёт {code} несовместим с правилом реализации: {role}")
+        self.account_code = code
+        self.role = role
+
+
+async def validate_settings(session, org_id, on, settings, *, inventory=True):
     accounts = await service.accounts_on(session, org_id, on)
     roles = {
         "buyer_account": ("62", "asset"), "revenue_account": ("90.1", "income"),
         "vat_revenue_account": ("90.2", "income"), "vat_payable_account": ("68", "liability"),
-        "expense_account": ("90.4", "expense"),
     }
+    if inventory:
+        roles["expense_account"] = ("90.4", "expense")
+        if settings.return_credit_account is not None:
+            roles["return_credit_account"] = ("62", "liability")
     for field, (root, category) in roles.items():
         code = getattr(settings, field)
         account = accounts.get(code)
         if (account is None or not sales.belongs(code, root) or account.category != category
                 or account.cash or account.quantity_tracking):
-            raise service.AccountingError(f"Счёт {code} несовместим с правилом реализации: {field}")
+            raise ShipmentAccountError(code, field)
 
 
-async def effective_settings(session, org_id, on):
+async def effective_settings(session, org_id, on, *, inventory=True):
     policy = await session.scalar(select(Policy).where(
         Policy.organization_id == org_id, Policy.effective_from <= on,
     ).order_by(Policy.effective_from.desc()).limit(1))
@@ -49,13 +59,13 @@ async def effective_settings(session, org_id, on):
     settings = DocumentPostingPolicyInput.model_validate(policy.document_posting).sales
     if settings is None:
         raise service.AccountingError("На выбранную дату не настроены автоматические счета реализации")
-    await validate_settings(session, org_id, on, settings)
+    await validate_settings(session, org_id, on, settings, inventory=inventory)
     return policy, settings
 
 
 async def options(session, org_id, on):
     policy, settings = await effective_settings(session, org_id, on)
-    return {"organization_id": org_id, "policy_id": policy.id, "accounts": settings.model_dump(),
+    return {"organization_id": org_id, "policy_id": policy.id, "accounts": settings.model_dump(exclude={"return_credit_account"}),
             "inventory_accounts": await inventory_accounts(session, org_id, policy, on)}
 
 
@@ -114,7 +124,7 @@ async def resolve_command(session, org_id, data, receipt):
         allocation["account"] = account
         allocation["expense_account"] = settings.expense_account
     for line in raw["commercial_lines"]:
-        line.update(settings.model_dump(exclude={"expense_account"}))
+        line.update(settings.commercial_accounts())
     return shipment_preview.ShipmentPlanInput.model_validate(raw)
 
 

@@ -1,6 +1,7 @@
 """Actual issuance against the frozen proposal in a fresh test-owned PostgreSQL DB."""
 
 import asyncio
+from copy import deepcopy
 from uuid import uuid4
 
 import pytest
@@ -9,18 +10,22 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
-from core.domain.models import Sku
+from core.domain.models import OutboxEvent, Sku
 from core.runtime.app import create_app
 from core.runtime.deps import get_session
 from modules.accounting.models import AccessGrant
+from modules.sales import documents
 from modules.sales.accounting_ownership import DealOwnership
 from modules.sales.client_document_register import DealClientBinding, preview_snapshot
-from modules.sales.invoice_issuance import InvoiceIssuanceReceipt
+from modules.sales.document_branding import DocumentBrandingRevision
+from modules.sales.invoice_issuance import InvoiceIssuanceReceipt, verified_receipt
 from modules.sales.mail_models import OutgoingEmail
 from modules.sales.models import Deal, DealDocument, DealItem
 from modules.wms.models import ReservationVersion, StockMovement, Task
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
-from tests.test_invoice_issuance import command, create, erp_money_flow, seed
+from tests.test_document_failure_paths import exercise_legacy_package_invoice_selection
+from tests.test_invoice_issuance import command, create, erp_money_flow, physical_profile, seed
+from tests.test_sales_contract import exercise_contract_invoice_selection
 
 
 @pytest_asyncio.fixture
@@ -28,7 +33,7 @@ async def issuance_pg(pg_factory):  # noqa: F811
     factory = pg_factory
     async with factory() as session:
         conn = await session.connection()
-        tables = {Sku.__table__, DealItem.__table__, OutgoingEmail.__table__}
+        tables = {Sku.__table__, DealItem.__table__, OutgoingEmail.__table__, DocumentBrandingRevision.__table__}
         pending = list(tables)
         while pending:
             for fk in pending.pop().foreign_keys:
@@ -52,6 +57,116 @@ async def issuance_pg(pg_factory):  # noqa: F811
         headers={"X-User": "issuer", "X-User-Roles": "director"},
     ) as client:
         yield client, factory
+
+
+async def test_pg_contract_invoice_selection_and_cancelled_approval(issuance_pg):
+    api, factory = issuance_pg
+    async with factory() as session:
+        await exercise_contract_invoice_selection(api, session, cancel=True)
+
+
+async def test_pg_selected_contract_invoice_keeps_original_quantity(issuance_pg):
+    api, factory = issuance_pg
+    async with factory() as session:
+        await exercise_contract_invoice_selection(api, session, changed_quantity=True)
+
+
+async def test_pg_legacy_contract_package_requires_exact_invoice(issuance_pg):
+    api, factory = issuance_pg
+    async with factory() as session:
+        await exercise_legacy_package_invoice_selection(api, session)
+
+
+async def test_pg_physical_profile_patch_stale_issue_and_frozen_replay(issuance_pg):
+    client, factory = issuance_pg
+    async with factory() as session:
+        ids, base = await seed(client, session, qty="3", suffix=uuid4().hex[:8])
+    path = f"/system/sku/{ids['code']}"
+    first = await client.patch(path, json={"attributes": {"unit_physical": physical_profile()}})
+    assert first.status_code == 200, first.text
+    stale_command, stale_preview = await command(client, ids, base, key=uuid4().hex)
+    line = stale_preview["lines"][0]
+    assert (line["net_mass_total_g"], line["packed_mass_total_g"],
+            line["estimated_packages"], line["total"]) == (1500, 1650, 2, "360.00")
+    changed = await client.patch(path, json={
+        "attributes": {"unit_physical": physical_profile(net=600, packed=650)}})
+    assert changed.status_code == 200, changed.text
+    stale = await create(client, ids, stale_command)
+    assert stale.status_code == 409, stale.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(InvoiceIssuanceReceipt)) == 0
+    restored = await client.patch(path, json={"attributes": {"unit_physical": physical_profile()}})
+    assert restored.status_code == 200, restored.text
+    current_command, current_preview = await command(client, ids, base, key=uuid4().hex)
+    assert current_preview["lines"][0]["net_mass_total_g"] == 1500
+    issued = await create(client, ids, current_command)
+    assert issued.status_code == 201, issued.text
+    async with factory() as session:
+        doc = await session.get(DealDocument, issued.json()["document"]["id"])
+        receipt = await verified_receipt(session, doc, ids["org"])
+        frozen, original = deepcopy(doc.snapshot_json), doc.original_html
+        content_sha, receipt_digest = doc.content_sha256, receipt.snapshot_digest
+    assert receipt_digest == documents.digest(frozen)
+    edited = await client.patch(path, json={
+        "attributes": {"unit_physical": physical_profile(net=None, packed=None, package=None)}})
+    assert edited.status_code == 200, edited.text
+    replay = await create(client, ids, current_command)
+    assert replay.status_code == 200 and replay.json()["replayed"], replay.text
+    async with factory() as session:
+        doc = await session.get(DealDocument, issued.json()["document"]["id"])
+        receipt = await verified_receipt(session, doc, ids["org"])
+        assert doc.snapshot_json == frozen and doc.original_html == original
+        assert doc.content_sha256 == content_sha and receipt.snapshot_digest == receipt_digest
+
+
+async def test_pg_concurrent_unit_and_profile_patches_serialize_coherent_sku(issuance_pg):
+    client, factory = issuance_pg
+    async with factory() as session:
+        ids, _ = await seed(client, session, suffix=uuid4().hex[:8])
+    async with factory() as holder:
+        await holder.scalar(select(Sku).where(Sku.id == ids["sku"]).with_for_update())
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        path = f"/system/sku/{ids['code']}"
+        unit_task = asyncio.create_task(client.patch(path, json={"unit": "компл"}))
+        profile_task = asyncio.create_task(client.patch(path, json={
+            "attributes": {"unit_physical": physical_profile()}}))
+        try:
+            for _ in range(500):
+                async with factory() as observer:
+                    blocked = await observer.scalar(text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND pid <> :holder "
+                        "AND wait_event_type = 'Lock' AND query ILIKE '%FROM sku%' "
+                        "AND query ILIKE '%FOR UPDATE%'"
+                    ), {"holder": holder_pid})
+                if blocked == 2:
+                    break
+                if unit_task.done() or profile_task.done():
+                    pytest.fail("A SKU PATCH finished before the held row lock was released")
+                await asyncio.sleep(0.02)
+            else:
+                pytest.fail("Both SKU PATCH requests did not wait on the PostgreSQL row lock")
+        finally:
+            await holder.commit()
+            try:
+                unit_result, profile_result = await asyncio.wait_for(
+                    asyncio.gather(unit_task, profile_task, return_exceptions=True), timeout=20)
+            except TimeoutError:
+                unit_task.cancel()
+                profile_task.cancel()
+                await asyncio.gather(unit_task, profile_task, return_exceptions=True)
+                raise
+    assert not isinstance(unit_result, BaseException) and not isinstance(profile_result, BaseException)
+    assert sorted([unit_result.status_code, profile_result.status_code]) == [200, 422], (
+        unit_result.text, profile_result.text)
+    async with factory() as session:
+        sku = await session.get(Sku, ids["sku"])
+        if sku.unit == "компл":
+            assert "unit_physical" not in sku.attributes
+        else:
+            assert sku.unit == "шт" and sku.attributes["unit_physical"] == physical_profile()
+        assert await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.event_type == "reference.sku.changed")) == 1
 
 
 async def test_pg_long_author_issue_reserve_delivery_and_truncate_guard(issuance_pg):
@@ -124,7 +239,7 @@ async def test_pg_stored_reservation_rejects_nan_at_database_boundary(issuance_p
 async def test_pg_concurrent_same_key_produces_one_receipt_and_sql_immutability(issuance_pg):
     client, factory = issuance_pg
     async with factory() as session:
-        ids, base = await seed(client, session, suffix=uuid4().hex[:8])
+        ids, base = await seed(client, session, suffix=uuid4().hex[:8], reserve_access=True)
     cmd, _ = await command(client, ids, base, key=uuid4().hex)
     first, second = await asyncio.gather(create(client, ids, cmd), create(client, ids, cmd))
     assert sorted([first.status_code, second.status_code]) == [200, 201], (first.text, second.text)
@@ -150,7 +265,7 @@ async def test_pg_concurrent_same_key_produces_one_receipt_and_sql_immutability(
 async def test_pg_parallel_invoices_cannot_overissue_same_org_stock(issuance_pg):
     client, factory = issuance_pg
     async with factory() as session:
-        ids, base = await seed(client, session, physical="3", suffix=uuid4().hex[:8])
+        ids, base = await seed(client, session, physical="3", suffix=uuid4().hex[:8], reserve_access=True)
         other = Deal(
             number=uuid4().hex, title="Competing invoice", counterparty="Ignored", amount=0
         )

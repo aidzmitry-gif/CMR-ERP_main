@@ -14,6 +14,7 @@ from sqlalchemy import or_, select
 from starlette.concurrency import run_in_threadpool
 
 from modules.accounting import inbound_vat_evidence
+from modules.accounting.input_vat_register import current_evidence
 from modules.accounting.models import (
     Entry,
     InboundVatCorrectionWorkpaper,
@@ -349,6 +350,7 @@ async def _with_input_vat_register_links(session, result: dict, basis: dict) -> 
         InputVatRegisterEntry.organization_id == organization_id,
         InputVatRegisterEntry.entry_id == entry_id,
         InputVatRegisterEntry.line_id.in_(line_ids),
+        current_evidence(),
     ).order_by(InputVatRegisterEntry.line_id, InputVatRegisterEntry.id))).all()
     links = []
     linked_line_ids = set()
@@ -382,6 +384,7 @@ async def _with_input_vat_register_links(session, result: dict, basis: dict) -> 
                 or command_digest != row.digest or command.get("request_key") != row.request_key
                 or command.get("entry_id") != entry.id or command.get("line_id") != row.line_id
                 or command.get("expected_entry_digest") != entry_digest
+                or command.get("finalizes_id") != row.finalizes_id
                 or command.get("tax_period") != row.tax_period
                 or command.get("invoice_reference") != row.invoice_reference
                 or command.get("eschf_identifier") != row.eschf_identifier

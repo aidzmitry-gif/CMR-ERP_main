@@ -182,6 +182,7 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
     """Reconstruct original inventory cost; caller must verify its receipt/package."""
     _guard_production_material_source(document, allow_production_material)
     from modules.accounting.late_cost_receipts import verified_value_lines
+    from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
 
     policy = await session.get(Policy, document.policy_id)
     if policy is None or policy.organization_id != organization_id or policy.inventory_method not in {"specific", "fifo", "weighted_average"}:
@@ -190,6 +191,7 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
         Entry.organization_id == organization_id, Entry.id < entry_id, Line.account_code == document.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
     request = InventoryIssuePreviewInput(**document.model_dump(include=set(InventoryIssuePreviewInput.model_fields)))
+    rows, _ = await separate_return_freight_lines(session, organization_id, rows)
     verified = await verified_value_lines(session, organization_id, rows, procurement)
     from modules.accounting.production_output_inventory import (
         is_finished_goods_account,
@@ -213,10 +215,12 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
         raise service.AccountingError("Explicit allocation version must be integer 1")
     allocations = await load_authenticated_inventory_dispositions(session, organization_id, before_entry_id=entry_id,
         procurement=procurement, inventory_account=document.account)
+    shipment_credits = await inventory_cost.load_shipment_quantity_credits(session, organization_id, document.account)
     cost = inventory_cost.issue_result(policy, rows, organization_id, request, verified_value_lines=verified,
                                        verified_output_lines=output_lines, finished_goods=finished_goods,
                                        zero_value_disposals=receipts, before_registration_token=entry_id,
-                                       authenticated_dispositions=allocations, include_source_identity=allocation_version == 1)
+                                       authenticated_dispositions=allocations, include_source_identity=allocation_version == 1,
+                                       shipment_quantity_credits=shipment_credits)
     if allocation_version == 1:
         cost["source_allocation_version"] = 1
     return cost

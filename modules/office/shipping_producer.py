@@ -85,13 +85,58 @@ def request_result(row):
             "source_sha256": row.source_sha256}
 
 
+async def document_delivery_statuses(session, logistics, documents):
+    """Read exact shipment evidence for an already authorized Office list."""
+    lookup = getattr(logistics, "execution_delivery_statuses", None)
+    if not documents or not callable(lookup):
+        return {}
+    by_id = {doc.id: doc for doc in documents}
+    rows = (await session.execute(
+        select(OfficeInvoiceAssociation, ShippingRequest)
+        .join(ShippingRequest, ShippingRequest.id == OfficeInvoiceAssociation.request_id)
+        .where(OfficeInvoiceAssociation.office_doc_id.in_(by_id),
+               OfficeInvoiceAssociation.office_doc_id == ShippingRequest.office_doc_id)
+    )).all()
+    statuses = await lookup(session, list({assoc.execution_id for assoc, _ in rows}))
+    result = {}
+    for assoc, request in rows:
+        observed = statuses.get(assoc.execution_id)
+        if observed is None:
+            continue
+        doc = by_id[assoc.office_doc_id]
+        try:
+            exact = ExactInvoiceIdentity.model_validate(assoc.exact_invoice)
+            model, payload_hash = canonical_shipping_payload(request.payload)
+            evidence = Evidence.model_validate(assoc.evidence_refs)
+            intent_digest = shipping_intent_digest(exact, model.intent)
+        except ValueError:
+            continue
+        if (assoc.organization_id != exact.organization_id or observed["exact_invoice"] != exact
+                or (doc.deal_id is not None and doc.deal_id != observed["deal_id"])
+                or source_hash(doc) != request.source_sha256
+                or canonical_hash(request.source_snapshot) != request.source_sha256
+                or evidence.source_sha256 != request.source_sha256
+                or evidence.invoice_sha256 != exact.expected_content_sha256
+                or model.source.kind != "office" or model.source.key != f"office:shipping-request:{request.id}"
+                or model.source.revision != "1" or model.source_refs.document_id != doc.id
+                or model.source_refs.document_number != doc.number or payload_hash != request.payload_sha256
+                or intent_digest != assoc.intent_digest or intent_digest != observed["intent_digest"]):
+            continue
+        result[doc.id] = {"verified_delivery_status": observed["status"],
+                          "verified_delivery_carrier": observed["carrier"] or None,
+                          "verified_delivery_on": observed.get("delivered_on")}
+    return result
+
+
 class OfficeShippingProducer:
     def __init__(self, core):
         self.core, self.services = core, core.services
 
     async def _invoice_snapshot_records(self, session, exact, user):
         try:
-            await current_actor(self.core, session, user, "office.doc.read")
+            user, _ = await current_actor(
+                self.core, session, user, "office.doc.read", invoice_review_org=exact["organization_id"],
+            )
             associations = list(await session.scalars(select(OfficeInvoiceAssociation).where(
                 OfficeInvoiceAssociation.organization_id == exact["organization_id"],
                 OfficeInvoiceAssociation.exact_invoice["document_id"].as_integer() == exact["document_id"],

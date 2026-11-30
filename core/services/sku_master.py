@@ -23,6 +23,62 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.domain.models import Sku
 from core.domain.reference import VatRate
 from core.services import scd2, tnved
+from core.services.gs1 import valid_mod10
+
+_PHYSICAL_KEYS = frozenset({"unit", "net_mass_g", "packed_mass_g", "units_per_package"})
+_PHYSICAL_MAX_INT = 2_147_483_647
+
+
+def has_explicit_unit(value: object) -> bool:
+    """Return whether a SKU unit contains a character outside Python/JS whitespace."""
+    return isinstance(value, str) and any(not char.isspace() and char != "\ufeff" for char in value)
+
+
+def normalize_gtin(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) not in {8, 12, 13, 14}:
+        return None
+    return value.zfill(14) if valid_mod10(value) else None
+
+
+def confirmed_edi_gtin(attributes: dict, sku_unit: str) -> str | None:
+    value = attributes.get("edi_gtin")
+    if value is None:
+        return None
+    if not isinstance(value, dict) or value.keys() != {"gtin", "unit", "evidence"}:
+        raise ValueError("Для GTIN укажите код, единицу и основание проверки")
+    evidence = value["evidence"]
+    if not isinstance(evidence, str) or not 1 <= len(evidence.strip()) <= 120:
+        raise ValueError("Укажите ссылку или номер основания проверки GTIN")
+    if value["unit"] != sku_unit or not has_explicit_unit(sku_unit):
+        raise ValueError("Единица GTIN должна совпадать с единицей товара")
+    gtin = normalize_gtin(value["gtin"])
+    if gtin is None:
+        raise ValueError("GTIN должен содержать 8, 12, 13 или 14 цифр и корректную контрольную цифру")
+    return gtin
+
+
+def unit_physical_profile(attributes: dict, sku_unit: str) -> tuple[bool, dict | None]:
+    """Validate an own SKU unit profile without inferring missing physical facts."""
+    if not isinstance(attributes, dict):
+        raise ValueError("SKU attributes must be an object")
+    if "unit_physical" not in attributes:
+        return False, None
+    profile = attributes["unit_physical"]
+    if profile is None:
+        return True, None
+    if not isinstance(profile, dict) or profile.keys() != _PHYSICAL_KEYS:
+        raise ValueError("unit_physical requires exactly its four typed fields")
+    if (not isinstance(profile["unit"], str) or not profile["unit"].strip()
+            or profile["unit"] != sku_unit):
+        raise ValueError("unit_physical unit must match SKU unit")
+    for field in ("net_mass_g", "packed_mass_g", "units_per_package"):
+        value = profile[field]
+        if value is not None and (type(value) is not int or not 0 < value <= _PHYSICAL_MAX_INT):
+            raise ValueError(f"unit_physical {field} must be a positive integer or null")
+    net, packed = profile["net_mass_g"], profile["packed_mass_g"]
+    if net is not None and packed is not None and packed < net:
+        raise ValueError("unit_physical packed mass cannot be less than net mass")
+    return True, dict(profile)
 
 
 async def _resolve_vat_rate(session: AsyncSession, vat_code: str | None, on: date) -> float | None:

@@ -30,6 +30,7 @@ from modules.office.schemas import (
     LegalContractOut,
     LegalContractPatch,
     OfficeDocCreate,
+    OfficeDocListOut,
     OfficeDocOut,
     StageUpdate,
 )
@@ -39,7 +40,11 @@ from modules.office.shipping_access import (
     locked_doc,
     visible_docs,
 )
-from modules.office.shipping_producer import OfficeShippingProducer, RequestInput
+from modules.office.shipping_producer import (
+    OfficeShippingProducer,
+    RequestInput,
+    document_delivery_statuses,
+)
 from modules.office.shipping_producer import router as shipping_router
 from modules.office.shipping_producer import transaction as shipping_transaction
 from modules.office.stages import STAGES
@@ -64,10 +69,13 @@ def _to_card(r: OfficeDoc) -> FunnelCard:
     )
 
 
-@router.get("/docs", response_model=list[OfficeDocOut])
+@router.get("/docs", response_model=list[OfficeDocListOut])
 async def list_docs(session: AsyncSession = Depends(get_session), core: Core = Depends(get_core), user=Depends(get_current_user)):
     """Документы по сделкам (плоский список)."""
-    return await visible_docs(core, session, user)
+    docs = await visible_docs(core, session, user)
+    statuses = await document_delivery_statuses(session, core.services.logistics, docs)
+    return [OfficeDocListOut(**OfficeDocOut.model_validate(doc).model_dump(), **statuses.get(doc.id, {}))
+            for doc in docs]
 
 
 @router.get("/board", response_model=FunnelBoardOut)

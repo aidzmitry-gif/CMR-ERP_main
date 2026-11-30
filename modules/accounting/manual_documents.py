@@ -199,12 +199,16 @@ def document_result(row: ManualDocument, revisions: list[ManualDocumentRevision]
             "revisions": [revision_result(item) for item in revisions]}
 
 
-async def detail(session, org_id: int, document_id: int):
+async def detail(session, org_id: int, document_id: int, *, expected_version: int | None = None):
+    if expected_version is not None:
+        await service.lock_organization(session, org_id)
     row = await session.scalar(select(ManualDocument).where(
         ManualDocument.id == document_id, ManualDocument.organization_id == org_id,
     ))
     if row is None:
         raise HTTPException(404, "Manual accounting document not found in this organization")
+    if expected_version is not None and row.version != expected_version:
+        raise HTTPException(409, "Справка изменилась. Обновите проверку готовности периода.")
     revisions = (await session.scalars(select(ManualDocumentRevision).where(
         ManualDocumentRevision.document_id == row.id,
     ).order_by(ManualDocumentRevision.version))).all()

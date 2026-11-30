@@ -17,10 +17,20 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import Subquery
 
 
 class LandedCostGateway(Protocol):
     """Чтение последней посчитанной себестоимости номенклатуры (по коду SKU)."""
+
+    def latest_by_sku_snapshot(self) -> Subquery:
+        """Return all cost candidates with a per-SKU rank for a larger SELECT.
+
+        The ranked relation includes every matching row; consumers select ``rank_ == 1``
+        from the outer query to get one row per SKU. This lets a caller freeze domain facts
+        and their cost inputs in one database statement without importing procurement models.
+        """
+        ...
 
     async def last_landed_cost(self, session: AsyncSession, sku_code: str) -> dict | None: ...
 

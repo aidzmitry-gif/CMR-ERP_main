@@ -22,6 +22,11 @@ class AccountingGateway(Protocol):
         """
         ...
 
+    async def work_contact_invoice_digest(self, session: Any, organization_id: int,
+                                         document_ids: list[int]) -> str:
+        """Internal fingerprint of local postings for already-scoped accessible invoice IDs."""
+        ...
+
     async def invoice_seller(self, session: Any, organization_id: int, user: Any,
                              on: Any, currency: str) -> dict:
         """Return confirmed, immutable seller requisites for exact org/date/currency.
@@ -40,6 +45,19 @@ class AccountingGateway(Protocol):
         """
         ...
 
+    async def invoice_receivables(self, session: Any, organization_id: int, user: Any,
+                                  invoices: dict[int, str], as_of: Any, *,
+                                  exact_dimensions: dict[int, dict[str, str]] | None = None) -> dict:
+        """Read scoped original-currency balances using one journal query per batch."""
+        ...
+
+    async def invoice_receivable(self, session: Any, organization_id: int, user: Any,
+                                 document_id: int, currency: str, as_of: Any, *,
+                                 include_evidence: bool = False,
+                                 expected_dimensions: dict[str, str] | None = None) -> dict:
+        """Read an exact posted position in the confirmed invoice currency, by date."""
+        ...
+
     async def invoice_bank_basis(self, session: Any, organization_id: int, user: Any,
                                  document_id: int) -> dict:
         """Discover exact-invoice bank facts and corrections, including unallocated ones.
@@ -48,6 +66,11 @@ class AccountingGateway(Protocol):
         entries[{entry_id, digest, correction_of, fact, blockers}]. No commit.
         This is known local ledger scope, not external-history completeness.
         """
+        ...
+
+    async def foreign_invoice_cash(self, session: Any, organization_id: int, user: Any,
+                                   invoice: dict, buyer_unp: str | None, as_of: Any) -> dict:
+        """Read confirmed local bank movements for an already scoped, verified invoice."""
         ...
 
     async def bank_settlement(self, session: Any, organization_id: int, user: Any,
@@ -68,10 +91,22 @@ class AccountingGateway(Protocol):
         """
         ...
 
+    async def source_warehouse_options(
+        self, session: Any, organization_id: int, user: Any, query: str = "",
+        cursor: tuple[str, int] | None = ...,
+        scope: Any | None = None,
+    ) -> dict:
+        """Return active warehouse options; an internal WMS scope filters read grants."""
+        ...
+
     async def source_organizations(self, session: Any, user: Any) -> list[dict]: ...
 
     async def source_owner_authority(self, session: Any, organization_id: int, user: Any) -> str:
         """Authorize an explicit source-ownership decision by the book's chief."""
+        ...
+
+    async def post_at_confirmed_stock_issue(self, session: Any, organization_id: int, receipt: dict) -> None:
+        """Auto-post an authorized confirmed issue when enabled, in the caller's transaction."""
         ...
 
     async def source_changed(self, session: Any, organization_id: int, user: Any,

@@ -7,6 +7,9 @@ from typing import Annotated, Any, Literal, Protocol
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+DELIVERY_QUANTITIES_RECORDED = "logistics.shipment.receipt_quantities_recorded"
+PICKUP_RECEIPT_RECORDED = "logistics.pickup.receipt_recorded"
+
 
 class ExactInvoiceIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -18,6 +21,47 @@ class ExactInvoiceIdentity(BaseModel):
 
 SnapshotHash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 PositiveId = Annotated[int, Field(gt=0)]
+ReceiptId = Annotated[int, Field(strict=True, gt=0, le=2_147_483_647)]
+ReceiptQuantity = Annotated[str, Field(strict=True, pattern=r"^(?:0|[1-9][0-9]{0,11})\.[0-9]{2}$")]
+
+
+class RecipientReceiptIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    delivered_on: date
+    receipt_reference: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")
+
+    @field_validator("delivered_on", mode="before")
+    @classmethod
+    def require_calendar_date(cls, value):
+        if type(value) is date:
+            return value
+        if isinstance(value, str) and date.fromisoformat(value).isoformat() == value:
+            return value
+        raise ValueError("Укажите календарную дату вручения.")
+
+
+class ReceivedLine(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    line_no: ReceiptId
+    received: ReceiptQuantity
+
+
+class DeliveredLine(ReceivedLine):
+    issued: ReceiptQuantity
+
+
+class PickupReceiptIn(RecipientReceiptIn):
+    expected_act_digest: SnapshotHash
+    recipient_name: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")
+    lines: list[ReceivedLine] = Field(min_length=1, max_length=1000)
+
+
+class PickupReceiptOut(RecipientReceiptIn):
+    receipt_id: ReceiptId
+    act_id: ReceiptId
+    act_digest: SnapshotHash
+    recipient_name: str
+    lines: list[DeliveredLine]
 
 
 class SnapshotDTO(BaseModel):
@@ -223,6 +267,43 @@ class LogisticsGateway(Protocol):
 
     async def invoice_shipments_snapshot(self, session: Any, source: dict) -> dict:
         """Caller holds org/deal/doc locks. Application-only journal, not DB proof."""
+        ...
+
+    async def deal_dispatch_status(self, session: Any, organization_id: int, deal_id: int) -> str:
+        """Observe deal-linked deliveries under the writer gate after caller authorization."""
+        ...
+
+    async def invoice_delivery_shipments(self, session: Any, *, exact: ExactInvoiceIdentity,
+                                         deal_id: int, after_id: int, limit: int) -> list[dict]:
+        """Read logistics records for a caller-authorized immutable invoice version."""
+        ...
+
+    async def execution_delivery_statuses(self, session: Any, execution_ids: list[str]) -> dict[str, dict]:
+        """Read the shipment of each caller-authorized canonical execution, if resolved."""
+        ...
+
+    async def accepted_invoice_quantities(
+        self, session: Any, *, exact: ExactInvoiceIdentity, deal_id: int,
+    ) -> tuple[dict[int, Decimal], dict[str, int]]:
+        """Return accepted quantities by line and positive receipt IDs by source reference."""
+        ...
+
+    async def invoice_receipt_facts(
+        self, session: Any, *, exact: ExactInvoiceIdentity, deal_id: int,
+    ) -> tuple[dict[int, Decimal], dict[str, int], list[dict]]:
+        """Same verified quantities and proof index, plus public pickup IDs and dates."""
+        ...
+
+    async def record_pickup_receipt(
+        self, session: Any, *, exact: ExactInvoiceIdentity, deal_id: int, pickup_revision: int | None,
+        verified_act: dict, data: PickupReceiptIn, actor: str,
+    ) -> tuple[dict, bool]:
+        """Record on a verified act after the caller has locked the book and authorized all warehouses."""
+        ...
+
+    async def read_pickup_receipt(self, session: Any, *, exact: ExactInvoiceIdentity,
+                                  deal_id: int, verified_act: dict) -> dict | None:
+        """Return the proof attached to the authorized issue act."""
         ...
 
 

@@ -1,6 +1,8 @@
 """Модуль Integrations — реализация ModuleContract."""
 from __future__ import annotations
 
+import os
+
 from core.runtime.contract import ModuleContract, Permission
 from core.runtime.core import Core
 from modules.integrations import routes
@@ -32,6 +34,7 @@ class IntegrationsModule(ModuleContract):
             getattr(cfg, "onec_user", "") or "",
             getattr(cfg, "onec_password", "") or "",
             allow_demo=getattr(cfg, "environment", "prod").lower() in {"dev", "development", "test"},
+            expense_mapping_file=os.getenv("AIOS_ONEC_EXPENSE_MAPPING_FILE", ""),
         )
         # Цена/себес для маржи/КП: только когда 1С сконфигурирована (иначе dev-mock/демо).
         if cfg.onec_base_url:

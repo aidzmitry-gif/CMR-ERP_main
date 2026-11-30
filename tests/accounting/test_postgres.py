@@ -46,7 +46,7 @@ async def test_invoice_allocation_concurrency_caps_bank_and_refund(pg_factory, p
         actor = await gateway.source_owner_authority(session, pg_book[0], user)
         return await allocate(pg_book[0], 1, AllocationInput(source_key=key, bank_entry_id=bank_id,
             amount=amount, refund_of=refund_of, evidence="Synthetic concurrency evidence"),
-            (session, actor), DealAccess("all"), core, user)
+            (session, actor, DealAccess("all")), core, user)
 
     async with pg_factory() as session:
         session.add(Deal(id=1, number="SYN-ALLOC", title="Synthetic", counterparty="Synthetic"))
@@ -2326,14 +2326,18 @@ async def test_reservation_concurrent_replay_and_immutable_history(pg_factory, p
             await session.rollback()
 
 
-async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factory, pg_book):
+@pytest.mark.parametrize("scope", ["noncash", "cash"])
+async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factory, pg_book, scope):
     from datetime import date
     from decimal import Decimal
+    from importlib import import_module
 
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
     from sqlalchemy import select
     from sqlalchemy.exc import DBAPIError
 
-    from modules.accounting import fx_revaluation
+    from modules.accounting import fx_revaluation, reports
     from modules.accounting.models import Account, Entry, FxRevaluationReceipt, Policy
     from modules.accounting.schemas import (
         FxRevaluationConfirmInput,
@@ -2357,7 +2361,8 @@ async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factor
             reference="Synthetic FX policy", inventory_method="specific", allocation_basis="direct_cost",
             depreciation_method="straight_line", normative_reference="Synthetic FX policy",
             normative_verified=True, approved_by="tester", currency_revaluation={
-                "monetary_accounts": ["60", "62"], "gain_account": "91.1", "loss_account": "91.2",
+                "monetary_accounts": ["60", "51" if scope == "cash" else "62"],
+                "gain_account": "91.1", "loss_account": "91.2",
                 "gain_dimensions": {}, "loss_dimensions": {}, "reference": "Synthetic reviewed FX instruction",
             },
         ))
@@ -2368,7 +2373,9 @@ async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factor
             document_date=date(2026, 9, 30), operation_date=date(2026, 9, 30), posting_date=date(2026, 9, 30),
             policy_id=fx_policy_id, rule_version="synthetic-v1", explanation="Synthetic foreign transaction",
             lines=[
-                LineInput(account="62", side="debit", amount=Decimal("300.00"), currency="USD",
+                LineInput(account="51" if scope == "cash" else "62",
+                          cash_activity="operating" if scope == "cash" else None,
+                          side="debit", amount=Decimal("300.00"), currency="USD",
                           original_amount=Decimal("100.00"), rate=Decimal("3.00"), rate_scale=1,
                           rate_date=date(2026, 9, 30), rate_source="Synthetic source rate"),
                 LineInput(account="60", side="credit", amount=Decimal("300.00"), currency="USD",
@@ -2380,13 +2387,61 @@ async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factor
         await session.commit()
 
     command = FxRevaluationInput(
-        request_key=uuid4(), policy_id=fx_policy_id, posting_date=date(2026, 9, 30), expected_generation=1,
+        request_key=uuid4(), policy_id=fx_policy_id, posting_date=date(2026, 9, 30), expected_generation=1, scope=scope,
         rates=[{"currency": "USD", "rate": "3.20", "rate_scale": 1,
                 "rate_date": "2026-09-30", "rate_source": "Synthetic central-bank evidence"}],
         evidence="Synthetic reviewed rate evidence",
     )
     async with pg_factory() as session:
+        if scope == "cash":
+            rates = [{"currency": "USD", "rate": "3.00", "rate_scale": 1,
+                      "rate_date": "2026-09-30", "rate_source": "Synthetic central-bank evidence"}]
+            unchanged = FxRevaluationInput.model_validate({
+                **command.model_dump(), "rates": rates, "request_key": uuid4(),
+            })
+            unchanged_plan = await fx_revaluation.preview(session, pg_book[0], "2026-09", unchanged)
+            no_op = await fx_revaluation.confirm(session, pg_book[0], "2026-09", FxRevaluationConfirmInput(
+                **unchanged.model_dump(), basis_digest=unchanged_plan["basis_digest"], digest=unchanged_plan["digest"],
+            ), "tester")
+            assert no_op.entry_id is None
+            await session.commit()
+
+            def downgrade(sync_session):
+                revision = import_module("migrations.versions.0238_protect_cash_fx_valuation")
+                with Operations.context(MigrationContext.configure(sync_session.connection())):
+                    revision.downgrade()
+
+            with pytest.raises(DBAPIError, match="Cash FX valuation history"):
+                async with session.begin_nested():
+                    await session.run_sync(downgrade)
         plan = await fx_revaluation.preview(session, pg_book[0], "2026-09", command)
+        if scope == "cash":
+            await service.post(session, pg_book[0], PostingInput.model_validate(plan["posting_document"]),
+                               "tester", fx_revaluation=True)
+            with pytest.raises(DBAPIError, match="Cash FX valuation requires"):
+                await session.commit()
+            await session.rollback()
+            for index, account, rule, message in (
+                (0, "62", "fx-cash-revaluation-v1", "reviewed cash position"),
+                (1, "80", "fx-cash-revaluation-v1", "reviewed gain or loss counterpart"),
+                (0, "62", "fx-revaluation-v4", "dedicated reviewed rule"),
+            ):
+                altered_posting = PostingInput.model_validate(plan["posting_document"])
+                altered_posting.lines[index].account = account
+                altered_posting.rule_version = rule
+                forged_entry = await service.post(session, pg_book[0], altered_posting, "tester", fx_revaluation=True)
+                forged_command = {"month": "2026-09", **command.model_dump(mode="json")}
+                forged_receipt = FxRevaluationReceipt(
+                    organization_id=pg_book[0], month="2026-09", request_key=str(command.request_key),
+                    source_version=plan["source_version"], command=forged_command,
+                    command_digest=fx_revaluation._digest(forged_command),
+                    snapshot={**plan, "digest": forged_entry.digest}, digest="", entry_id=forged_entry.id, actor="tester",
+                )
+                forged_receipt.digest = fx_revaluation._receipt_digest(forged_receipt)
+                session.add(forged_receipt)
+                with pytest.raises(DBAPIError, match=message):
+                    await session.commit()
+                await session.rollback()
         receipt = await fx_revaluation.confirm(session, pg_book[0], "2026-09", FxRevaluationConfirmInput(
             **command.model_dump(), basis_digest=plan["basis_digest"], digest=plan["digest"],
         ), "tester")
@@ -2395,6 +2450,12 @@ async def test_fx_revaluation_receipt_is_immutable_and_matches_posting(pg_factor
         assert await session.scalar(select(Entry.operation).where(Entry.id == receipt.entry_id)) == "fx_revaluation"
         assert await session.scalar(select(FxRevaluationReceipt.digest).where(
             FxRevaluationReceipt.id == receipt.id)) == receipt.digest
+        if scope == "cash":
+            report = await reports.report(session, pg_book[0], date(2026, 9, 1), date(2026, 9, 30))
+            assert report["cashflow_ledger"]["external_inflow"] == "300.00"
+            assert report["cashflow_ledger"]["external_outflow"] == "0.00"
+            assert report["cashflow_ledger"]["closing"] == "320.00"
+            assert report["cashflow_ledger"]["exchange_rate_effect"] == report["pnl"]["profit"] == "20.00"
 
     for statement in (
         "UPDATE accounting.fx_revaluation_receipt SET actor='forged' WHERE request_key=:key",

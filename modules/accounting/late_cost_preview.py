@@ -58,6 +58,9 @@ async def preview(session, organization_id, expense_id, data: LateCostPreviewInp
 
 def source_conversion(document, data):
     """Validate complete document coverage and its explicit accounting FX evidence."""
+    recognition = document.get("late_recognition")
+    if recognition is not None and data.posting_date.isoformat() != recognition["recognize_on"]:
+        raise service.AccountingError("Posting date must match the saved date of late expense recognition")
     source_currency = document["currency"]
     if source_currency == "BYN":
         if data.conversion is not None:
@@ -78,19 +81,55 @@ def source_conversion(document, data):
     return source_amount_byn, conversion
 
 
+def period_expense_rows_byn(rows, conversion, total_byn):
+    """Value all components together so rounded BYN rows cover the payable."""
+    multiplier = Fraction(conversion.rate) * 100 / conversion.rate_scale
+    components = [(number, field, Fraction(row[field]) * multiplier)
+                  for number, row in enumerate(rows) for field in ("net_amount", "input_vat")]
+    cents = [int(raw) for _, _, raw in components]
+    residual = int(Fraction(total_byn) * 100) - sum(cents)
+    by_remainder = sorted(range(len(components)), key=lambda index: (cents[index] - components[index][2], index))
+    for index in by_remainder[:residual]:
+        cents[index] += 1
+    valued = [row.copy() for row in rows]
+    for (number, field, _), value in zip(components, cents, strict=True):
+        valued[number][field] = _byn_amount(Decimal(value).scaleb(-2))
+    return valued
+
+
 def calculate(organization_id, expense_id, data, policy, history):
     """Reused by live preview and receipt verification after source authentication."""
-    if policy.late_cost_allocation is None:
-        raise service.AccountingError("Late-cost allocation method is not configured in this policy")
     inventory_method = getattr(policy, "inventory_method", "specific")
     if inventory_method not in {"specific", "fifo", "weighted_average"}:
         raise service.AccountingError("The selected inventory valuation method is not supported")
-    rule = LateCostPolicyInput.model_validate(policy.late_cost_allocation)
     document = history["document"]
+    if document.get("expense_scope") == "itemized_inventory":
+        raise service.AccountingError("Itemized inventory expenses require their reviewed pool posting")
     source_currency = document["currency"]
     source_amount_byn, conversion = source_conversion(document, data)
-    lots = [{key: lot[key] for key in AllocationLot.model_fields} for lot in history["lots"]]
-    calculated = preview_allocation(AllocationInput(**rule.model_dump(), amount_byn=data.capitalizable_amount_byn, lots=lots))
+    foreign_period = document.get("expense_scope") == "period" and source_currency != "BYN"
+    if document.get("expense_scope") == "period":
+        if data.capitalizable_amount_byn or history["receipt_sources"] or history["lots"]:
+            raise service.AccountingError("Period expense requires a source without inventory allocation")
+        if foreign_period and (not document.get("expense_lines") or conversion.rate_date.isoformat() != document["operation_date"]):
+            raise service.AccountingError("Foreign period expenses require primary rows and the documented operation-date rate")
+        if foreign_period and (conversion.rate != conversion.rate.quantize(Decimal("0.000001"))
+                               or len(conversion.rate_source.strip()) < 10):
+            raise service.AccountingError("Foreign period expenses require a documented rate with at most six decimal places")
+        rule = None
+        calculated = {
+            "amount_byn": "0.00", "basis": None, "rounding": None, "shares": [],
+            "totals_byn": {"remaining": "0.00", "disposed": "0.00", "production": "0.00"},
+            "posted": False, "final_cost_certified": False,
+        }
+    else:
+        if policy.late_cost_allocation is None:
+            raise service.AccountingError("Late-cost allocation method is not configured in this policy")
+        if not data.capitalizable_amount_byn:
+            raise service.AccountingError("Inventory expense requires a positive capitalizable amount")
+        rule = LateCostPolicyInput.model_validate(policy.late_cost_allocation).model_dump()
+        lots = [{key: lot[key] for key in AllocationLot.model_fields} for lot in history["lots"]]
+        calculated = preview_allocation(AllocationInput(**rule, amount_byn=data.capitalizable_amount_byn, lots=lots))
     traces = {(lot["receipt_id"], lot["version"], lot["line_number"]): lot for lot in history["lots"]}
     for share in calculated["shares"]:
         if share["destination"] == "disposed":
@@ -106,10 +145,12 @@ def calculate(organization_id, expense_id, data, policy, history):
                 raise service.AccountingError("Production allocation requires authenticated material origins")
             share["production_origins"] = disposal_shares(share["amount_byn"], share["quantity"], origins)
     basis = {"organization_id": organization_id, "expense_id": expense_id, "history": history["basis_digest"],
-             "request": data.model_dump(mode="json"), "policy_id": policy.id, "rule": rule.model_dump(),
+             "request": data.model_dump(mode="json"), "policy_id": policy.id, "rule": rule,
              "inventory_method": inventory_method,
              "source_amount_byn": _byn_amount(source_amount_byn),
              "conversion": conversion.model_dump(mode="json") if conversion is not None else None}
+    if foreign_period:
+        basis["expense_lines_byn"] = period_expense_rows_byn(document["expense_lines"], conversion, source_amount_byn)
     return {**calculated, "organization_id": organization_id, "expense_id": expense_id,
             "source_version": data.expected_version, "posting_date": data.posting_date.isoformat(),
             "policy_id": policy.id, "inventory_method": inventory_method,
@@ -117,6 +158,7 @@ def calculate(organization_id, expense_id, data, policy, history):
             "source_amount": document["amount"], "excluded_amount_byn": str(data.excluded_amount_byn),
             "source_amount_byn": _byn_amount(source_amount_byn),
             "conversion": conversion.model_dump(mode="json") if conversion is not None else None,
+            **({"expense_lines_byn": basis["expense_lines_byn"]} if foreign_period else {}),
             "classification_evidence": data.classification_evidence, "history": history,
             "basis_digest": checksum(basis), "status": "preview", "source_movements_verified": True,
             "conversion_verified": source_currency == "BYN" or conversion is not None,

@@ -10,6 +10,8 @@ ASGI-middleware: сопоставляет путь запроса с префи�
 """
 from __future__ import annotations
 
+import re
+
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -76,6 +78,67 @@ CRM_ROLES: frozenset[str] = frozenset({"sales_head", "sales", "sales_manager", "
 OIDC_PUBLIC_PATHS = frozenset({
     "/system/access", "/telegram/webhook", "/marketing/seo/webhook",
 })
+
+
+def _is_deal_demand_request(path: str, method: str) -> bool:
+    """Only these two handlers authorize Sales access to a scoped demand."""
+    return method in {"GET", "POST"} and re.fullmatch(
+        r"/procurement/organizations/[1-9][0-9]*/deals/[1-9][0-9]*/demands", path,
+    ) is not None
+
+
+def _is_crm_template_request(path: str, method: str) -> bool:
+    config = r"/sales/organizations/[1-9][0-9]*/crm-config"
+    columns = config + r"/board-columns/[^/]{1,32}"
+    if method in {"GET", "PUT"} and re.fullmatch(
+        config + r"/(?:board-columns|stage-observation-rules)/[^/]{1,32}", path,
+    ) is not None:
+        return True
+    if method == "POST" and re.fullmatch(columns + r"/stages(?:/[1-9][0-9]*/retire)?", path) is not None:
+        return True
+    template = r"/sales/organizations/[1-9][0-9]*/crm-config/templates/(?:deal|lead|company|contact)"
+    if method == "GET":
+        return re.fullmatch(template + r"(?:/versions(?:/[1-9][0-9]*)?)?", path) is not None
+    if method == "PUT":
+        return (
+            re.fullmatch(template, path) is not None
+            or re.fullmatch(r"/sales/organizations/[1-9][0-9]*/crm-config/templates/deal/reviewed", path) is not None
+        )
+    return method == "POST" and (
+        re.fullmatch(template + r"/restore", path) is not None
+        or re.fullmatch(r"/sales/organizations/[1-9][0-9]*/crm-config/templates/deal/preview", path) is not None
+    )
+
+
+def is_invoice_review_request(path: str, method: str) -> bool:
+    book = r"/sales/organizations/[1-9][0-9]*"
+    if method == "GET":
+        return re.fullmatch(
+            book + r"(?:/invoices/[1-9][0-9]*/(?:money-reconciliation|money-basis|settlements)"
+            r"|/invoices/foreign-receipt-options"
+            r"|/deals/[1-9][0-9]*/invoices/[1-9][0-9]*/cancellation-context)", path,
+        ) is not None
+    return method == "POST" and re.fullmatch(
+        book + r"/invoices/[1-9][0-9]*/(?:money-reconciliation|settlements|cancellation/preview|fulfillment-review|cancel"
+        r"|foreign-receipt/(?:preview|confirm))", path,
+    ) is not None
+
+
+def _office_paper_waybill_request(path: str, method: str) -> bool:
+    book = r"/accounting/organizations/[1-9][0-9]*"
+    exact_document = book + r"/invoices/[1-9][0-9]*/document-shipments"
+    if method not in {"GET", "POST"}:
+        return False
+    if method == "GET" and re.fullmatch(book + r"/deals/[1-9][0-9]*/stock-issue-invoices/[1-9][0-9]*", path):
+        return True
+    cargo = exact_document + r"/cargo/[0-9a-fA-F-]{36}/"
+    if method == "GET" and re.fullmatch(cargo + r"paper-blank-options", path):
+        return True
+    return any(re.fullmatch(pattern, path) for pattern in (
+        book + r"/paper-waybill-blank-checks",
+        cargo + r"(?:paper-preview|paper-print-handoff)",
+        exact_document + (r"/cargo" if method == "GET" else r"/paper-waybill"),
+    ))
 
 
 def roles_from_request(request: Request) -> list[str]:
@@ -184,8 +247,9 @@ class AccessControlMiddleware(BaseHTTPMiddleware):
             path.startswith("/hr/me/worktime/") and path.endswith("/presence")
             and path[len("/hr/me/worktime/"):-len("/presence")].isdigit()
         )
+        deal_demand_request = _is_deal_demand_request(path, request.method)
         if effective_user.crm_restricted and path not in {"/health", "/system/access", SELF_PROFILE_PATH} and not self_worktime:
-            crm_path = any(path == prefix or path.startswith(prefix + "/") for prefix in ("/sales", "/leads"))
+            crm_path = deal_demand_request or any(path == prefix or path.startswith(prefix + "/") for prefix in ("/sales", "/leads"))
             configuration_write = request.method not in {"GET", "HEAD", "OPTIONS"} and any(
                 path == prefix or path.startswith(prefix + "/") for prefix in CRM_CONFIGURATION_PREFIXES
             )
@@ -231,6 +295,30 @@ class AccessControlMiddleware(BaseHTTPMiddleware):
                 or worktime_managed_write and request.method == "POST"):
             # These handlers check current identity, explicit manager assignment
             # or HR/director capability. They do not open the rest of HR.
+            return await call_next(request)
+
+        if deal_demand_request:
+            # The demand handler checks Sales capability, book membership and
+            # current deal scope. Other Procurement routes keep their gate.
+            return await call_next(request)
+
+        if request.method == "GET" and (
+            path == "/sales/crm-config/context"
+            or re.fullmatch(r"/sales/organizations/[1-9][0-9]*/crm-config/authority", path)
+        ):
+            # Discovery rechecks the explicit local grant for the editor.
+            return await call_next(request)
+
+        if effective_user.local_status == "active" and _is_crm_template_request(path, request.method):
+            # The route checks the editor's current appointment inside its transaction.
+            return await call_next(request)
+
+        if is_package_allowed("accounting", roles) and is_invoice_review_request(path, request.method):
+            # Only these handlers accept a current book chief who works in Accounting.
+            return await call_next(request)
+
+        if "assistant" in roles and _office_paper_waybill_request(path, request.method):
+            # Every exact route checks a current appointment for that organization.
             return await call_next(request)
 
         for prefix, package in self.prefixes:

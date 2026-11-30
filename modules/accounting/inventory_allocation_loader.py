@@ -172,12 +172,13 @@ async def load_authenticated_inventory_dispositions(session, organization_id: in
 
 async def _verify_historical_cost(session, entry, receipt, document, policy, prior_events, procurement):
     """Rebuild the saved preview from only evidence registered before this entry."""
-    from modules.accounting.inventory_cost import issue_result
+    from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
     from modules.accounting.late_cost_receipts import verified_value_lines
     from modules.accounting.production_output_inventory import (
         is_finished_goods_account,
         verified_output_lines,
     )
+    from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
     from modules.accounting.schemas import InventoryIssuePreviewInput
     from modules.accounting.zero_value_disposals import available_authenticated_zero_value_disposals
 
@@ -185,6 +186,7 @@ async def _verify_historical_cost(session, entry, receipt, document, policy, pri
         Entry.organization_id == entry.organization_id, Entry.id < entry.id,
         Line.account_code == document.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    rows, _ = await separate_return_freight_lines(session, entry.organization_id, rows)
     values = await verified_value_lines(session, entry.organization_id, rows, procurement)
     finished = is_finished_goods_account(policy, document.account)
     outputs = await verified_output_lines(session, entry.organization_id, policy, document.account,
@@ -193,9 +195,11 @@ async def _verify_historical_cost(session, entry, receipt, document, policy, pri
     zeros = await available_authenticated_zero_value_disposals(session, entry.organization_id,
                                                                before_registration_token=entry.id, procurement=procurement)
     request = InventoryIssuePreviewInput(**document.model_dump(include=set(InventoryIssuePreviewInput.model_fields)))
+    shipment_credits = await load_shipment_quantity_credits(session, entry.organization_id, document.account)
     calculated = issue_result(policy, rows, entry.organization_id, request, verified_value_lines=values,
         verified_output_lines=outputs, finished_goods=finished, zero_value_disposals=zeros,
-        authenticated_dispositions=prior_events, before_registration_token=entry.id, include_source_identity=True)
+        authenticated_dispositions=prior_events, before_registration_token=entry.id, include_source_identity=True,
+        shipment_quantity_credits=shipment_credits)
     calculated["source_allocation_version"] = 1
     if json.loads(json.dumps(calculated, default=str)) != receipt.cost:
         raise AccountingError("Inventory allocation saved cost differs from its historical calculation")

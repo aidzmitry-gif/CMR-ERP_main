@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     # инфраструктура (наполняется в части 1+)
     database_url: str = "postgresql+psycopg://aios:aios@localhost:5432/aios"
     redis_url: str = "redis://localhost:6379/0"
+    accounting_cost_review_time: str = ""
+    accounting_onec_cost_intake: bool = False
     # базовый URL 1С (OData/REST); пусто — mock только для dev-витрины справочников/товаров.
     # Финансовые read-фасады честно пусты, а исходящие CRM-документы fail closed,
     # пока для них нет отдельного проверенного маппинга.

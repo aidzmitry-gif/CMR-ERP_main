@@ -66,6 +66,15 @@ class ReceiptAccountingConfirmation(ReceiptAccountingOptions):
 
 
 class ProcurementSourceGateway(Protocol):
+    async def deal_expected_reservation_ids(self, session: Any, organization_id: int, deal_id: int) -> list[int]:
+        """Read reservation identities under the caller's organization lock."""
+        ...
+
+    async def deal_inbound_supply(self, session: Any, organization_id: int, deal_id: int,
+                                  *, document_id: int | None = None) -> list[dict]:
+        """Read outstanding inbound allocations under the caller's organization lock."""
+        ...
+
     async def additional_expense_source(self, session: Any, organization_id: int, expense_id: int,
                                         expected_version: int) -> dict:
         """Read exact current expense revision and verify its stored receipt snapshots.
@@ -80,6 +89,11 @@ class ProcurementSourceGateway(Protocol):
 
         Accounting must compare this basis to the actual ledger package.
         """
+        ...
+
+    async def posted_receipt_references(self, session: Any, organization_id: int,
+                                       sources: dict[int, tuple[str, int]]) -> dict[int, str]:
+        """Read supplier numbers for exact ledger entry, source and version matches."""
         ...
 
     async def warehouse_receipt_source(self, session: Any, organization_id: int, receipt_id: int,

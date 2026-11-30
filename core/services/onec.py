@@ -7,8 +7,17 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
-from typing import Protocol
+from typing import NamedTuple, Protocol
+
+
+class PeriodExpenseSource(NamedTuple):
+    """Verified original and its deferred classification from the same exchange configuration."""
+
+    original: dict
+    base_digest: str
+    classify: Callable[[], dict]
 
 
 class OneCGateway(Protocol):
@@ -29,6 +38,14 @@ class OneCGateway(Protocol):
     async def fetch_counterparties(self) -> list[dict]: ...
 
     async def fetch_stock(self) -> list[dict]: ...
+
+    async def fetch_purchase_original(self, document_id: str, organization_ref: str, version: str) -> dict: ...
+
+    async def fetch_period_expense(self, organization_id: int, document_id: str, version: str,
+                                   *, services_assets: bool = False) -> dict: ...
+
+    async def fetch_period_expense_source(self, organization_id: int, document_id: str, version: str,
+                                          *, services_assets: bool = False) -> PeriodExpenseSource: ...
 
     # Catalogue rows may have warehouse/qty/price=None. Their presence does not
     # establish a stock source or authorize replacing/reserving a local mirror.

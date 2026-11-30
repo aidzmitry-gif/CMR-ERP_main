@@ -277,6 +277,10 @@ def get_current_user(request: Request) -> CurrentUser:
     return _roles_from_header(request)
 
 
+def can_edit_global_sales_stages(user: CurrentUser) -> bool:
+    return "director" in user.roles and not user.crm_restricted
+
+
 def has_permission(core, user: CurrentUser, permission: str) -> bool:
     """Есть ли у пользователя право.
 

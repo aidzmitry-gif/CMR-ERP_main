@@ -212,8 +212,8 @@ def _verified_recipient_identity(organization_id: int, snapshot: dict, document,
     }
 
 
-async def verified_shipment_recipient(session, organization_id: int, receipt: dict) -> dict:
-    """Resolve the shipment recipient from the immutable issued CRM invoice."""
+async def verified_shipment_invoice(session, organization_id: int, receipt: dict, *, include_contract=False) -> dict:
+    """Read the buyer and product data from the exact issued CRM invoice."""
     snapshot = receipt.get("snapshot") if isinstance(receipt, dict) else None
     if not isinstance(snapshot, dict):
         raise HTTPException(409, "Verified shipment invoice snapshot is required")
@@ -249,9 +249,35 @@ async def verified_shipment_recipient(session, organization_id: int, receipt: di
         counterparty = await session.scalar(select(Counterparty).where(
             Counterparty.id == buyer_id,
         ).execution_options(populate_existing=True))
-    return _verified_recipient_identity(
+    recipient = _verified_recipient_identity(
         organization_id, snapshot, document, owner, binding, counterparty, issuance,
     )
+    invoice_lines = invoice_snapshot.get("lines")
+    if not isinstance(invoice_lines, list) or not invoice_lines:
+        raise HTTPException(409, "Shipment invoice has no frozen product lines")
+    lines = {}
+    for row in invoice_lines:
+        number = row.get("line_no") if isinstance(row, dict) else None
+        if type(number) is not int or number <= 0 or number in lines:
+            raise HTTPException(409, "Shipment invoice has ambiguous product lines")
+        fields = ("line_no", "sku_code", "name", "unit", "gross_unit", "price", "vat_rate", "vat_basis",
+                  "currency", "tnved_code", "unit_physical", "qty", "net", "tax", "total")
+        lines[number] = {field: row.get(field) for field in fields}
+        if "edi_gtin" in row:
+            lines[number]["edi_gtin"] = row["edi_gtin"]
+    for row in snapshot["lines"]:
+        line = lines.get(row["line_no"])
+        if line is None or line["sku_code"] != row["sku_code"]:
+            raise HTTPException(409, "Shipment product does not match the frozen invoice line")
+    result = {"source_recipient": recipient, "source_invoice_lines": lines,
+              "source_invoice_amount": invoice_snapshot.get("amount"),
+              "source_invoice_currency": invoice_snapshot.get("currency")}
+    if include_contract:
+        from modules.sales.reservation_source import SalesReservationSource
+
+        basis = await SalesReservationSource.shipment_transaction_basis(session, document, include_contract_date=True)
+        result["source_contract_basis"] = basis
+    return result
 
 
 def _normalize_request_fields(raw: dict, kind: str, package: dict) -> dict:
@@ -375,8 +401,10 @@ def _materialize_fields(request_fields: dict, sender: dict, recipient: dict) -> 
 
 def _blank_fields(package: dict, kind: str, sender: dict) -> dict:
     fields = {key: "" for key in _COMMON_FIELDS}
-    fields["contract_reference"] = ""
-    recipient = package.get("prefilled", {}).get("recipient_identity")
+    prefilled = package.get("prefilled", {})
+    contract = prefilled.get("contract_identity")
+    fields["contract_reference"] = contract["number"] if contract else ""
+    recipient = prefilled.get("recipient_identity")
     if kind == "ttn":
         fields.update({key: "" for key in _TTN_FIELDS})
     fields.update({
@@ -384,10 +412,10 @@ def _blank_fields(package: dict, kind: str, sender: dict) -> dict:
         "sender_legal_entity": sender["name"],
         "recipient_identity": recipient,
         "recipient_legal_entity": recipient.get("name", "") if isinstance(recipient, dict) else "",
-        "contract_identity": None,
+        "contract_identity": contract,
     })
     fields["items"] = [
-        {"line_no": line["line_no"], **{key: "" for key in _ITEM_FIELDS}}
+        {"line_no": line["line_no"], **{key: line.get(key) or "" for key in _ITEM_FIELDS}}
         for line in package.get("prefilled", {}).get("items", [])
     ]
     return fields
@@ -530,6 +558,23 @@ async def save(session, organization_id: int, source_key: str, package: dict,
     revision = head.revision if head else 0
     if revision != data.expected_revision:
         raise HTTPException(409, "TN/TTN draft changed; reload history before saving another version")
+    source_contract = package["prefilled"].get("contract_identity")
+    if source_contract is not None and (
+        request_fields["contract_id"], request_fields["contract_version"], request_fields["contract_number"],
+    ) != (source_contract["id"], source_contract["version"], source_contract["number"]):
+        raise HTTPException(409, "Используйте договор из сохранённого комплекта исходного счёта.")
+    frozen_items = {line["line_no"]: line for line in package["prefilled"]["items"]}
+    sourced_items = []
+    for item in request_fields["items"]:
+        normalized = dict(item)
+        for key in _ITEM_FIELDS:
+            frozen = frozen_items[item["line_no"]].get(key)
+            if frozen is None:
+                continue
+            if item[key] and item[key] != frozen:
+                raise HTTPException(409, "Единица, цена и основание НДС берутся из выпущенного счёта.")
+            normalized[key] = frozen
+        sourced_items.append(normalized)
     source_recipient = package.get("prefilled", {}).get("recipient_identity")
     if (not isinstance(source_recipient, dict)
             or request_fields["recipient_counterparty_id"] != source_recipient.get("id")):
@@ -563,6 +608,7 @@ async def save(session, organization_id: int, source_key: str, package: dict,
         raise HTTPException(409, "Contract directory record changed; select it again")
     verified_fields = {
         **request_fields,
+        "items": sourced_items,
         "contract_number": contract_facts["number"],
         "contract_title": contract_facts["title"],
         "contract_version": contract_facts["version"],

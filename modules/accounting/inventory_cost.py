@@ -1,28 +1,90 @@
 """Read-only inventory cost preview for policy-selected valuation layers."""
 import hashlib
 import json
+from dataclasses import dataclass
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from fractions import Fraction
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from modules.accounting.models import Entry, Line, Policy
-from modules.accounting.service import AccountingError, lock_organization
+from modules.accounting.service import (
+    PAID_POOL_EXPENSE_REVERSAL_RULE,
+    POOL_EXPENSE_REVERSAL,
+    POOL_EXPENSE_REVERSAL_RULE,
+    AccountingError,
+    lock_organization,
+)
 from modules.accounting.zero_value_disposals import (
     AllocatedZeroValueDisposalCommand,
     AuthenticatedZeroValueDisposal,
+    ZeroValueInventoryLayer,
     receipt_digest,
 )
 
 
+@dataclass(frozen=True)
+class ShipmentQuantityCredit:
+    """A single zero-cost bucket supplied by the verified shipment receipt loader."""
+
+    organization_id: int
+    receipt_id: int
+    anchor_entry_id: int
+    posting_date: date
+    source: str
+    act_digest: str
+    layer: ZeroValueInventoryLayer
+
+    def consume(self, quantity, amount):
+        taken = self.layer.quantity
+        if taken > quantity or quantity <= 0 or amount < 0:
+            raise AccountingError("Zero-cost shipment exceeds its historical lot balance")
+        cost = amount if taken == quantity else (amount * taken / quantity).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP,
+        )
+        if cost != 0:
+            raise AccountingError("Shipment quantity credit has nonzero historical cost")
+        return quantity - taken
+
+    def evidence(self):
+        return {
+            "shipment_receipt_id": self.receipt_id, "entry_id": self.anchor_entry_id, "line_id": None,
+            "source": self.source, "source_version": 1, "act_digest": self.act_digest, "side": "credit",
+            "quantity": format(self.layer.quantity, ".6f"), "amount_byn": "0.00",
+            "source_entry_id": self.layer.source_entry_id, "source_line_id": self.layer.source_line_id,
+        }
+
+
+async def load_shipment_quantity_credits(session, org_id, account):
+    if account.split(".")[0] != "41" or session.get_bind().dialect.name != "postgresql":
+        return ()
+    if not await session.scalar(text("""
+        SELECT to_regprocedure('accounting.wms_shipment_quantity_history(integer,text)') IS NOT NULL
+    """)):
+        return ()
+    rows = (await session.execute(text("""
+        SELECT * FROM accounting.wms_shipment_quantity_history(:org, :account)
+    """), {"org": org_id, "account": account})).mappings()
+    return tuple(ShipmentQuantityCredit(
+        organization_id=org_id, receipt_id=row["shipment_receipt_id"], anchor_entry_id=row["entry_id"],
+        posting_date=row["posting_date"], source=row["source"], act_digest=row["act_digest"],
+        layer=ZeroValueInventoryLayer(
+            source_entry_id=row["origin_entry_id"], source_line_id=row["origin_line_id"],
+            inventory_account=account, inventory_dimensions=row["dimensions"], quantity=row["quantity"],
+        ),
+    ) for row in rows)
+
+
 def _chronological_events(rows, org_id, cutoff, zero_value_disposals, before_registration_token=None,
-                          authenticated_dispositions=(), inventory_account=None):
+                          authenticated_dispositions=(), inventory_account=None, shipment_quantity_credits=()):
     """Merge ledger rows with authenticated, entryless physical credits only."""
     from modules.accounting.inventory_allocation_loader import AuthenticatedInventoryDisposition
 
-    rows = [(entry, line) for entry, line in rows
+    complete_rows = tuple(rows) if shipment_quantity_credits else rows
+    rows = [(entry, line) for entry, line in complete_rows
             if before_registration_token is None or entry.id < before_registration_token]
-    if not zero_value_disposals and not authenticated_dispositions:
+    if not zero_value_disposals and not authenticated_dispositions and not shipment_quantity_credits:
         return [(entry.posting_date, entry.id, line.id, entry, line, None) for entry, line in rows]
     sources = {(entry.id, line.id): (entry, line) for entry, line in rows}
     receipt_ids, tokens, disposition_entries, replaced, admitted_dispositions = set(), set(), set(), set(), []
@@ -97,10 +159,45 @@ def _chronological_events(rows, org_id, cutoff, zero_value_disposals, before_reg
             events.append((receipt.posting_date, receipt.registration_token, receipt.receipt_id, None, None, receipt))
     for disposition in admitted_dispositions:
         events.append((disposition.posting_date, disposition.registration_token, 0, None, None, disposition))
+    if shipment_quantity_credits:
+        anchors, receipt_anchors, source_anchors, origins = {}, {}, {}, set()
+        dimensions_keys = ("warehouse", "sku", "lot")
+        monetary_credits = {
+            (entry.source.split(":part:", 1)[0], line.account_code,
+             tuple((line.dimensions or {}).get(key) for key in dimensions_keys))
+            for entry, line in complete_rows if line.side == "credit" and line.quantity is not None
+        }
+        for credit in shipment_quantity_credits:
+            if (not isinstance(credit, ShipmentQuantityCredit) or credit.organization_id != org_id
+                    or credit.receipt_id <= 0 or credit.anchor_entry_id <= 0
+                    or not credit.source.startswith(f"wms:physical-shipment:{org_id}:")):
+                raise AccountingError("Shipment quantity credit has an invalid receipt identity")
+            layer = credit.layer
+            anchor = credit.anchor_entry_id
+            if inventory_account is not None and layer.inventory_account != inventory_account:
+                continue
+            if before_registration_token is not None and anchor >= before_registration_token:
+                continue
+            header = (credit.receipt_id, credit.source, credit.act_digest, credit.posting_date)
+            origin = (layer.source_entry_id, layer.source_line_id)
+            if (anchor in tokens or anchors.setdefault(anchor, header) != header or (anchor, origin) in origins
+                    or receipt_anchors.setdefault(credit.receipt_id, anchor) != anchor
+                    or source_anchors.setdefault(credit.source, anchor) != anchor):
+                raise AccountingError("Shipment quantity credit reuses a receipt or source line")
+            origins.add((anchor, origin))
+            acquisition = sources.get(origin)
+            dimensions = layer.inventory_dimensions
+            if (acquisition is None or origin[0] >= anchor or acquisition[0].posting_date > credit.posting_date
+                    or acquisition[1].side != "debit" or acquisition[1].quantity is None or acquisition[1].quantity <= 0
+                    or acquisition[1].account_code != layer.inventory_account or acquisition[1].dimensions != dimensions):
+                raise AccountingError("Shipment quantity credit does not match its acquisition")
+            if (credit.source, layer.inventory_account, tuple(dimensions[key] for key in dimensions_keys)) in monetary_credits:
+                raise AccountingError("Shipment quantity credit duplicates a monetary inventory credit")
+            events.append((credit.posting_date, anchor, layer.source_line_id, None, None, credit))
     return sorted(events, key=lambda item: item[:3])
 
 
-async def _inventory_rows(session, org_id, data):
+async def _inventory_rows(session, org_id, data, *, include_return_values=False):
     await lock_organization(session, org_id)
     policy = await session.scalar(select(Policy).where(
         Policy.organization_id == org_id, Policy.effective_from <= data.posting_date,
@@ -119,6 +216,10 @@ async def _inventory_rows(session, org_id, data):
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == org_id, Line.account_code == data.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    if not include_return_values:
+        from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
+
+        rows, _ = await separate_return_freight_lines(session, org_id, rows)
     verified_output_lines = frozenset()
     if finished_goods:
         from modules.accounting.production_output_inventory import verified_output_lines
@@ -159,7 +260,7 @@ def _distribute_pool_value(layers, amount):
 def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozenset(),
                       verified_output_lines=frozenset(), finished_goods=False, method="fifo",
                       zero_value_disposals=(), authenticated_dispositions=(), organization_id=None,
-                      before_registration_token=None, inventory_account=None):
+                      before_registration_token=None, inventory_account=None, shipment_quantity_credits=()):
     """Build chronological available inventory layers for FIFO/average methods.
 
     The physical identity remains explicit (warehouse/SKU/lot).  A debit adds
@@ -172,7 +273,7 @@ def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozen
 
     layers = []
     requested_lot = target.get("lot")
-    if authenticated_dispositions or any(
+    if shipment_quantity_credits or authenticated_dispositions or any(
         isinstance(receipt, AuthenticatedZeroValueDisposal)
         and isinstance(receipt.command, AllocatedZeroValueDisposalCommand)
         for receipt in zero_value_disposals
@@ -187,7 +288,7 @@ def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozen
         raise AccountingError("Zero-value disposal replay needs an organization identity")
     for _, _, _, entry, line, zero_event in _chronological_events(
         rows, organization_id, posting_date, zero_value_disposals, before_registration_token,
-        authenticated_dispositions, inventory_account
+        authenticated_dispositions, inventory_account, shipment_quantity_credits
     ):
         if isinstance(zero_event, AuthenticatedInventoryDisposition):
             allocation = zero_event.allocation
@@ -233,6 +334,24 @@ def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozen
                              "source_version": command.source_version, "side": "credit",
                              "quantity": format(allocation.quantity, ".6f"), "amount_byn": "0.00",
                              "zero_value_disposal": True, "explicit_allocation": True})
+            matched = True
+            continue
+        if isinstance(zero_event, ShipmentQuantityCredit):
+            source_layer = zero_event.layer
+            dimensions = source_layer.inventory_dimensions
+            if dimensions["warehouse"] != target["warehouse"] or dimensions["sku"] != target["sku"]:
+                continue
+            if zero_event.posting_date > posting_date:
+                raise AccountingError("Selected SKU has later movements; chronological costing is required")
+            if method != "fifo":
+                raise AccountingError("Shipment quantity credit requires FIFO costing")
+            matches = [layer for layer in layers if layer["entry_id"] == source_layer.source_entry_id
+                       and layer["line_id"] == source_layer.source_line_id]
+            if len(matches) != 1:
+                raise AccountingError("Shipment quantity credit does not match an available FIFO source")
+            layer = matches[0]
+            layer["quantity"] = zero_event.consume(layer["quantity"], layer["amount"])
+            evidence.append(zero_event.evidence())
             matched = True
             continue
         if zero_event is not None:
@@ -300,7 +419,12 @@ def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozen
         if value_only:
             origin = pool_value_origins.get(value_key)
             if origin is not None:
-                if (entry.operation != "inventory_late_cost" or entry.rule_version != "late-cost-pool-v3"
+                supported = (entry.operation, entry.rule_version) in {
+                    ("inventory_late_cost", "late-cost-pool-v3"),
+                    (POOL_EXPENSE_REVERSAL, POOL_EXPENSE_REVERSAL_RULE),
+                    (POOL_EXPENSE_REVERSAL, PAID_POOL_EXPENSE_REVERSAL_RULE),
+                }
+                if (not supported
                         or line.quantity is not None or line.amount <= 0
                         or line.category != "asset" or line.cash or line.currency != "BYN"
                         or not isinstance(origin, tuple) or len(origin) != 2
@@ -353,6 +477,17 @@ def _valuation_layers(rows, target, posting_date, *, verified_value_lines=frozen
             layers.append({"lot": dimensions["lot"], "quantity": quantity, "amount": amount,
                            "dimensions": dict(dimensions), "entry_id": entry.id, "line_id": line.id,
                            "posting_date": entry.posting_date.isoformat()})
+            continue
+        origin = getattr(verified_value_lines, "shipment_origins", {}).get((entry.id, line.id))
+        if origin is not None:
+            matches = [layer for layer in layers if (layer["entry_id"], layer["line_id"]) == origin]
+            if (method != "fifo" or len(matches) != 1 or matches[0]["dimensions"] != dimensions
+                    or matches[0]["quantity"] < quantity or matches[0]["amount"] < amount):
+                raise AccountingError("Списание FIFO не соответствует подтверждённому слою отгрузки.")
+            matches[0]["quantity"] -= quantity
+            matches[0]["amount"] -= amount
+            if matches[0]["quantity"] == 0 and matches[0]["amount"] != 0:
+                raise AccountingError("Полная отгрузка FIFO оставила стоимость в исчерпанной партии.")
             continue
         pool_value = sum((layer["amount"] for layer in layers), Decimal(0))
         remaining = quantity
@@ -513,7 +648,7 @@ def project_source_allocation(baseline_layers, prospective_layers, allocation):
 
 def _lot_balance(rows, target, posting_date, *, verified_value_lines=frozenset(),
                   verified_output_lines=frozenset(), finished_goods=False, zero_value_disposals=(),
-                 organization_id=None, before_registration_token=None, inventory_account=None):
+                 organization_id=None, before_registration_token=None, inventory_account=None, shipment_quantity_credits=()):
     """Caller must authenticate each admitted (entry_id, line_id) cost adjustment.
 
     Public callers admit none until the durable late-cost verifier is wired.
@@ -531,8 +666,17 @@ def _lot_balance(rows, target, posting_date, *, verified_value_lines=frozenset()
             raise AccountingError("Zero-value disposal replay needs an organization identity")
         for _, _, _, entry, line, zero_event in _chronological_events(
             rows, organization_id, posting_date, zero_value_disposals, before_registration_token,
-            inventory_account=inventory_account
+            inventory_account=inventory_account, shipment_quantity_credits=shipment_quantity_credits
         ):
+            if isinstance(zero_event, ShipmentQuantityCredit):
+                dimensions = zero_event.layer.inventory_dimensions
+                if any(dimensions[key] != value for key, value in target.items()):
+                    continue
+                if zero_event.posting_date > posting_date or dimensions != inventory_dimensions:
+                    raise AccountingError("Shipment quantity credit requires chronological ownership of its lot")
+                quantity = zero_event.consume(quantity, amount)
+                evidence.append(zero_event.evidence())
+                continue
             if zero_event is not None:
                 if (isinstance(zero_event, AuthenticatedZeroValueDisposal)
                         and isinstance(zero_event.command, AllocatedZeroValueDisposalCommand)):
@@ -627,11 +771,12 @@ async def preview_issue(session, org_id, data, *, procurement=None, source_alloc
 
     allocations = await load_authenticated_inventory_dispositions(session, org_id, procurement=procurement,
                                                                   inventory_account=data.account)
+    shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
     explicit = source_allocations and policy.inventory_method in {"fifo", "weighted_average"}
     cost = issue_result(policy, rows, org_id, data, verified_value_lines=verified,
                         verified_output_lines=output_lines, finished_goods=finished_goods,
                         zero_value_disposals=receipts, authenticated_dispositions=allocations,
-                        include_source_identity=explicit)
+                        include_source_identity=explicit, shipment_quantity_credits=shipment_credits)
     if explicit:
         cost["source_allocation_version"] = 1
     return cost
@@ -649,14 +794,17 @@ async def replay_issue_result(session, policy, rows, org_id, data, *, verified_v
 
     receipts = await load_authenticated_zero_value_disposals(
         session, org_id, before_registration_token=before_registration_token, procurement=procurement)
+    shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
     return issue_result(policy, rows, org_id, data, verified_value_lines=verified_value_lines,
                         verified_output_lines=verified_output_lines, finished_goods=finished_goods,
-                        zero_value_disposals=receipts, before_registration_token=before_registration_token)
+                        zero_value_disposals=receipts, before_registration_token=before_registration_token,
+                        shipment_quantity_credits=shipment_credits)
 
 
 def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset(),
                  verified_output_lines=frozenset(), finished_goods=False, zero_value_disposals=(),
-                 authenticated_dispositions=(), before_registration_token=None, include_source_identity=False):
+                 authenticated_dispositions=(), before_registration_token=None, include_source_identity=False,
+                 shipment_quantity_credits=()):
     """Same calculation for live preview and verification of original history."""
     target = {"warehouse": data.warehouse, "sku": data.sku, "lot": data.lot}
     # Older internal reconstruction callers do not carry the policy method;
@@ -676,7 +824,8 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
                 rows, target, data.posting_date, verified_value_lines=verified_value_lines,
                 verified_output_lines=verified_output_lines, finished_goods=finished_goods,
                 zero_value_disposals=zero_value_disposals, organization_id=org_id,
-                before_registration_token=before_registration_token, inventory_account=data.account)
+                before_registration_token=before_registration_token, inventory_account=data.account,
+                shipment_quantity_credits=shipment_quantity_credits)
             if data.quantity > quantity:
                 raise AccountingError("Insufficient book quantity in the selected lot")
             cost = amount if data.quantity == quantity else (amount * data.quantity / quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -690,7 +839,7 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
                                                  zero_value_disposals=zero_value_disposals, organization_id=org_id,
                                                  authenticated_dispositions=authenticated_dispositions,
                                                  before_registration_token=before_registration_token,
-                                                 inventory_account=data.account)
+                                                 inventory_account=data.account, shipment_quantity_credits=shipment_quantity_credits)
             quantity = sum((layer["quantity"] for layer in layers), Decimal("0"))
             amount = sum((layer["amount"] for layer in layers), Decimal("0"))
             if not layers or data.quantity > quantity:
@@ -722,9 +871,12 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
 
 
 async def available_lots(session, org_id, data, *, procurement=None):
+    from modules.accounting.inventory_quantity_reporting import report_events
     from modules.accounting.late_cost_receipts import verified_value_lines
+    from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
 
-    policy, rows, output_lines, finished_goods = await _inventory_rows(session, org_id, data)
+    policy, rows, output_lines, finished_goods = await _inventory_rows(session, org_id, data, include_return_values=True)
+    rows, return_value_lines = await separate_return_freight_lines(session, org_id, rows)
     verified = await verified_value_lines(session, org_id, rows, procurement)
     from modules.accounting.zero_value_disposals import available_authenticated_zero_value_disposals
 
@@ -735,14 +887,41 @@ async def available_lots(session, org_id, data, *, procurement=None):
 
     allocations = await load_authenticated_inventory_dispositions(session, org_id, procurement=procurement,
                                                                   inventory_account=data.account)
+    shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
     # Match the issue rule: incomplete analytics anywhere on this account block costing.
     if any(any(not (line.dimensions or {}).get(key) for key in ("warehouse", "sku", "lot")) for _, line in rows):
         raise AccountingError("Inventory account contains movements without warehouse, SKU or lot; reconcile first")
-    lots = sorted({line.dimensions["lot"] for _, line in rows
-                   if line.dimensions["warehouse"] == data.warehouse and line.dimensions["sku"] == data.sku
-                   and data.search.casefold() in line.dimensions["lot"].casefold()})
+    return_quantities = {}
+    for event in await report_events(session, org_id, data.posting_date, account=data.account,
+                                     warehouse=data.warehouse, sku=data.sku):
+        if event["kind"] == "purchase_shipment":
+            continue
+        lot = event["dimensions"]["lot"]
+        sign = 1 if event["side"] == "debit" else -1
+        return_quantities[lot] = return_quantities.get(lot, Decimal(0)) + sign * event["quantity"]
+    ledger_lots = {line.dimensions["lot"] for _, line in rows
+                   if line.dimensions["warehouse"] == data.warehouse and line.dimensions["sku"] == data.sku}
+    lots = sorted(lot for lot in ledger_lots | return_quantities.keys() if data.search.casefold() in lot.casefold())
     result = []
     for lot in lots[:100]:
+        if lot in return_quantities:
+            quantity = return_quantities[lot]
+            value = Decimal(0)
+            for entry, line in return_value_lines:
+                if (entry.posting_date <= data.posting_date and
+                        line.dimensions == {"warehouse": data.warehouse, "sku": data.sku, "lot": lot}):
+                    delta = line.amount if line.side == "debit" else -line.amount
+                    value += delta
+                    if line.side == "credit" and line.quantity is not None:
+                        quantity -= line.quantity
+            if quantity < 0 or value < 0 or not quantity and value:
+                raise AccountingError("Остаток возвратной партии не сходится с проведёнными движениями")
+            result.append({
+                "lot": lot, "book_quantity": format(quantity, ".6f"), "book_value_byn": format(value, ".2f"),
+                "selectable": False,
+                "reason": "Отгрузка этой возвратной партии оформляется из счёта." if quantity else "Партия списана полностью.",
+            })
+            continue
         target = {"warehouse": data.warehouse, "sku": data.sku, "lot": lot}
         try:
             if policy.inventory_method == "specific":
@@ -751,13 +930,15 @@ async def available_lots(session, org_id, data, *, procurement=None):
                 quantity, amount, _, _ = _lot_balance(rows, target, data.posting_date, verified_value_lines=verified,
                                                        verified_output_lines=output_lines, finished_goods=finished_goods,
                                                        zero_value_disposals=receipts, organization_id=org_id,
-                                                       inventory_account=data.account)
+                                                       inventory_account=data.account,
+                                                       shipment_quantity_credits=shipment_credits)
             else:
                 layers, _ = _valuation_layers(rows, target, data.posting_date, verified_value_lines=verified,
                                                verified_output_lines=output_lines, finished_goods=finished_goods,
                                                zero_value_disposals=receipts, organization_id=org_id,
                                                method=policy.inventory_method, inventory_account=data.account,
-                                               authenticated_dispositions=allocations)
+                                               authenticated_dispositions=allocations,
+                                               shipment_quantity_credits=shipment_credits)
                 quantity = sum((layer["quantity"] for layer in layers), Decimal("0"))
                 amount = sum((layer["amount"] for layer in layers), Decimal("0"))
             verified_origins = [(entry.id, line.id) for entry, line in rows

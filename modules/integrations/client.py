@@ -10,8 +10,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import date
+from decimal import Decimal
+from functools import partial
+from hashlib import sha256
 from math import isfinite
 from uuid import UUID
 
@@ -19,6 +23,7 @@ import httpx
 
 from core.services.mdm import CounterpartyWriteError
 from core.services.native_catalog_import import CatalogImportConflict
+from core.services.onec import PeriodExpenseSource
 from core.services.onec_counterparty_import import KIND, legal_address_kind, legal_address_value
 
 log = logging.getLogger("integrations.onec")
@@ -54,11 +59,13 @@ class OneCClient:
         password: str = "",
         *,
         allow_demo: bool = False,
+        expense_mapping_file: str = "",
     ) -> None:
         self.base_url = (base_url or "").rstrip("/")
         self.username = username or ""
         self.password = password or ""
         self.allow_demo = allow_demo
+        self.expense_mapping_file = expense_mapping_file
         # Basic-auth уходит открытым текстом по http:// (base64 тривиально снимается). Предупреждаем
         # ровно когда 1С сконфигурирована небезопасно; https не принуждаем — внутренняя файловая ИБ
         # 1С обычно без TLS, форс сломал бы боевой конфиг. Канал держать в доверенной сети/VPN.
@@ -103,6 +110,53 @@ class OneCClient:
         # грузится на старте (ENABLED_MODULES) → top-level import requests уронил бы прод-образ.
         auth = (self.username, self.password) if self.username else None
         return httpx.Client(auth=auth, headers={"Accept": "application/json"}, timeout=60)
+
+    async def fetch_purchase_original(self, document_id: str, organization_ref: str, version: str) -> dict:
+        """Read the pinned header and inline rows in a single GET."""
+        return await self._fetch_cost_original(document_id, organization_ref, version, services_assets=False)
+
+    async def _fetch_cost_original(self, document_id, organization_ref, version, *, services_assets):
+        from modules.integrations.purchase_source import (
+            ENTITY,
+            FIELDS,
+            SERVICE_EXPENSE_ENTITY,
+            SERVICE_EXPENSE_FIELDS,
+            purchase_original,
+            reference,
+        )
+
+        if not self._live() or not isinstance(version, str) or not version.strip():
+            raise ValueError("Для чтения первички нужны настроенная база 1С и версия документа.")
+        document_id, organization_ref = reference(document_id), reference(organization_ref)
+        entity, fields = (SERVICE_EXPENSE_ENTITY, SERVICE_EXPENSE_FIELDS) if services_assets else (ENTITY, FIELDS)
+
+        def read():
+            with self._client() as client:
+                reply = client.get(f"{self.base_url}/{entity}(guid'{document_id}')",
+                                   params={"$format": "json", "$select": ",".join(fields)})
+                reply.raise_for_status()
+                row = json.loads(reply.content, parse_float=Decimal)
+            return purchase_original(row, document_id, organization_ref, version, services_assets=services_assets)
+
+        return await asyncio.to_thread(read)
+
+    async def fetch_period_expense(self, organization_id: int, document_id: str, version: str,
+                                   *, services_assets: bool = False) -> dict:
+        source = await self.fetch_period_expense_source(
+            organization_id, document_id, version, services_assets=services_assets,
+        )
+        return source.classify()
+
+    async def fetch_period_expense_source(self, organization_id: int, document_id: str, version: str,
+                                          *, services_assets: bool = False) -> PeriodExpenseSource:
+        from modules.integrations.purchase_source import bound_book, map_period_source
+
+        base_url = self.base_url
+        book = await asyncio.to_thread(bound_book, self.expense_mapping_file, base_url, organization_id)
+        original = await self._fetch_cost_original(document_id, str(book.organization_ref), version,
+                                                   services_assets=services_assets)
+        base_digest = sha256(base_url.encode()).hexdigest()
+        return PeriodExpenseSource(original, base_digest, partial(map_period_source, original, book, base_digest))
 
     def _get(self, entity: str, params: dict | None = None) -> list[dict]:
         """OData GET page (read-only). Без $filter — файловая ИБ ka_copy его запрещает."""

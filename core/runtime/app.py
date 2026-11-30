@@ -10,17 +10,18 @@ import asyncio
 import inspect
 import logging
 import os
+import re
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from sqlalchemy.orm.exc import StaleDataError
 
 from config.modules import ENABLED_MODULES
 from core.domain.models import CounterpartyUnpConflict
 from core.runtime import approval_routes, identity_routes, system_routes, telegram_routes
-from core.runtime.access import AccessControlMiddleware, build_prefix_map
-from core.runtime.core import Core
+from core.runtime.access import AccessControlMiddleware, build_prefix_map, is_invoice_review_request
+from core.runtime.core import TICK_COMMIT_FAILURE, Core
 from core.runtime.currency_routes import router as currency_router
 from core.runtime.loader import load_modules
 from core.runtime.reference_registry import register_system_references
@@ -31,6 +32,91 @@ from core.services.nbrb_sync import run as sync_nbrb
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("aios.app")
+_CALL_CREATION_PRIVATE_PATH = re.compile(
+    r"/sales/calls/[0-9]+/(?:link-deal|deal-creation-context)/?", re.ASCII
+)
+_CALL_COMMENT_PRIVATE_PATH = re.compile(r"/sales/calls/[0-9]+/comment/?", re.ASCII)
+_CALL_PRIVATE_CONTEXT_PATH = re.compile(r"/sales/calls/[0-9]+/?", re.ASCII)
+_SAVED_CALL_ITEM_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/items/from-saved-call(?:/requests/[^/]+)?/?", re.ASCII
+)
+_DEAL_PRICE_CONTEXT_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/catalog-price-context/?", re.ASCII
+)
+_DEAL_WIN_CONTEXT_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/win-context/?", re.ASCII
+)
+_DEAL_WIN_INTENT_READ_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/win-intents/(?:context|discover)/?", re.ASCII
+)
+_NEXT_STEP_TASK_POST_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/next-step-task-commands/?", re.ASCII
+)
+_NEXT_STEP_TASK_GET_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/next-step-task-commands/[^/]+/?", re.ASCII
+)
+_DEAL_TASK_CREATE_POST_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/task-commands/?", re.ASCII
+)
+_DEAL_TASK_CREATE_GET_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/task-commands/[^/]+/?", re.ASCII
+)
+_DEAL_TASK_CREATE_CONTEXT_GET_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/task-command-context/?", re.ASCII
+)
+_NEXT_STEP_WALL_TIME_PRIVATE_PATH = re.compile(
+    r"/sales/next-step-wall-time/resolve/?", re.ASCII
+)
+_CATALOG_ITEM_V2_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/items/catalog-v2/?", re.ASCII
+)
+_INVOICE_ISSUANCE_RECONCILE_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[0-9]+/invoice-issuance/reconcile/?", re.ASCII
+)
+_LATE_RESERVATION_RECONCILE_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/documents/[^/]+/reservation/reconcile/?", re.ASCII
+)
+_LATE_RESERVATION_CREATE_PRIVATE_PATH = re.compile(
+    r"/sales/deals/[^/]+/documents/[^/]+/reservation/?", re.ASCII
+)
+_INVOICE_POST_PRIVATE_PATH = re.compile(
+    r"/sales/(?:deals/[0-9]+/(?:invoice-preview|documents)"
+    r"|documents/[0-9]+/(?:issue|revision))/?",
+    re.ASCII,
+)
+_INVOICE_OWNER_V2_PRIVATE_PATH = re.compile(
+    r"/sales/(?:deals/[0-9]+/(?:invoice-preview-v2|invoice-issuance-v2(?:/reconcile)?"
+    r"|invoice-issuance-v3(?:/reconcile)?)"
+    r"|organizations/[0-9]+/deals/[0-9]+/(?:ownership-preview-v2|ownership-v2"
+    r"|client-binding-preview-v2|client-binding-v2))/?", re.ASCII,
+)
+_INVOICE_DRAFT_PATCH_PRIVATE_PATH = re.compile(
+    r"/sales/documents/[0-9]+/draft/?", re.ASCII
+)
+_INVOICE_GET_PRIVATE_PATH = re.compile(
+    r"/sales/(?:documents/[0-9]+/snapshot|organizations/[0-9]+/invoices/[0-9]+/payment-summary)/?",
+    re.ASCII,
+)
+_WMS_SHIPMENT_PRIVATE_PATH = re.compile(
+    r"/wms/organizations/[0-9]+/(?:"
+    r"invoices/[0-9]+/(?:"
+    r"physical-shipments(?:/(?:preview|history|reconcile|by-key/[^/]+))?"
+    r"|document-shipments(?:/(?:preview|history|reconcile|by-key/[^/]+))?"
+    r")"
+    r"|physical-shipments/by-key/[^/]+"
+    r"(?:/(?:accounting-preview|document))?"
+    r"|warehouses/[0-9]+/employees/[0-9]+/ship-access"
+    r"|warehouse-access-specialists/[0-9]+)/?",
+    re.ASCII,
+)
+_ACCOUNTING_SHIPMENT_PRIVATE_PATH = re.compile(
+    r"/accounting/organizations/[0-9]+/"
+    r"(?:shipments(?:/[^/]+(?:/(?:source|document|tn-ttn-draft|preview|auto-preview|auto-confirm|confirm|draft))?)?"
+    r"|shipment-tn-ttn-drafts"
+    r"|reports/shipment-profit"
+    r"|invoices/[0-9]+/document-shipments(?:/(?:preview|history|reconcile|by-key/[^/]+))?)/?",
+    re.ASCII,
+)
 
 
 async def _run_hooks(hooks) -> None:
@@ -58,12 +144,14 @@ def _register_dev_fixtures(services) -> None:
         logger.info("dev-фикстура: демо-источник цены/себестоимости включён (source='demo')")
 
 
-async def _background_loop(services, tick_hooks=()) -> None:
+async def _background_loop(services, tick_hooks=(), *, recovery_event_types: tuple[str, ...] = (),
+                           recovery_organization_event_types: tuple[str, ...] = ()) -> None:
     """Фоновый цикл: доставка событий из outbox + эскалация согласований + tick-хуки.
 
     В проде доставка — консьюмер Redis Streams, эскалация — таймеры Temporal.
     ``tick_hooks`` — периодические шаги модулей (``core.on_tick``), напр. жизненный
-    цикл резерва под счёт (SALES-51); транзакцией каждого шага владеет цикл.
+    цикл резерва под счёт (SALES-51). У каждого шага своя сессия. Ошибка
+    одного шага не пропускает оставшиеся шаги, отмена останавливает цикл.
     """
     while True:
         await asyncio.sleep(2)
@@ -79,16 +167,57 @@ async def _background_loop(services, tick_hooks=()) -> None:
         try:
             assert services.db.session_factory is not None
             await services.event_bus.relay_pending(services.db.session_factory, services)
-            async with services.db.session_factory() as session:
-                await services.approvals.escalate_once(session)
-            for hook in tick_hooks:
-                async with services.db.session_factory() as session:
-                    await hook(session, services)
-                    await session.commit()
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("background loop error")
+            logger.exception("general outbox relay error")
+            if recovery_event_types:
+                try:
+                    await services.event_bus.relay_pending(
+                        services.db.session_factory, services, event_types=recovery_event_types,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("outbox recovery relay error")
+                    if recovery_organization_event_types:
+                        try:
+                            await services.event_bus.relay_pending(
+                                services.db.session_factory, services, event_types=recovery_event_types,
+                                organization_event_types=recovery_organization_event_types,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("organization recovery pass error")
+        try:
+            assert services.db.session_factory is not None
+            async with services.db.session_factory() as session:
+                await services.approvals.escalate_once(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("approval escalation error")
+        for hook in tick_hooks:
+            try:
+                assert services.db.session_factory is not None
+                async with services.db.session_factory() as session:
+                    await hook(session, services)
+                    try:
+                        await session.commit()
+                    except Exception:
+                        recover = session.info.pop(TICK_COMMIT_FAILURE, None)
+                        if recover is not None:
+                            try:
+                                await recover(session)
+                            except Exception:
+                                logger.exception("periodic hook commit recovery error")
+                        raise
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                function = getattr(hook, "func", hook)
+                logger.exception("periodic hook error: %s", getattr(function, "__qualname__", type(hook).__qualname__))
 
 
 def create_app() -> FastAPI:
@@ -113,7 +242,10 @@ def create_app() -> FastAPI:
             logger.warning("Фоновые процессы и startup-хуки отключены для контролируемого запуска")
         else:
             await _run_hooks(core.startup_hooks)
-            background_task = asyncio.create_task(_background_loop(services, core.tick_hooks))
+            background_task = asyncio.create_task(_background_loop(
+                services, core.tick_hooks, recovery_event_types=tuple(sorted(core.outbox_recovery_event_types)),
+                recovery_organization_event_types=tuple(sorted(core.outbox_recovery_organization_event_types)),
+            ))
             currency_task = asyncio.create_task(sync_nbrb(services))
         logger.info("Приложение запущено")
         try:
@@ -174,11 +306,99 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def pilot_http_write_gate(request: Request, call_next):
+        catalog_item_v2_private_path = (
+            request.method == "POST" and _CATALOG_ITEM_V2_PRIVATE_PATH.fullmatch(request.url.path)
+        )
+        catalog_context_private_path = (
+            (request.method == "PATCH"
+             or (request.method == "GET" and "context_version" in request.query_params))
+            and _DEAL_PRICE_CONTEXT_PRIVATE_PATH.fullmatch(request.url.path)
+        )
+        win_context_private_path = (
+            request.method == "GET"
+            and _DEAL_WIN_CONTEXT_PRIVATE_PATH.fullmatch(request.url.path)
+        )
+        win_intent_read_private_path = (
+            request.method == "GET"
+            and _DEAL_WIN_INTENT_READ_PRIVATE_PATH.fullmatch(request.url.path)
+        )
+        next_step_task_private_path = (
+            (request.method == "POST" and _NEXT_STEP_TASK_POST_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "GET" and _NEXT_STEP_TASK_GET_PRIVATE_PATH.fullmatch(request.url.path))
+        )
+        deal_task_create_private_path = (
+            (request.method == "POST" and _DEAL_TASK_CREATE_POST_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "GET" and _DEAL_TASK_CREATE_GET_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "GET" and _DEAL_TASK_CREATE_CONTEXT_GET_PRIVATE_PATH.fullmatch(request.url.path))
+        )
+        next_step_wall_time_private_path = _NEXT_STEP_WALL_TIME_PRIVATE_PATH.fullmatch(
+            request.url.path
+        )
+        shipment_private_path = (
+            _WMS_SHIPMENT_PRIVATE_PATH.fullmatch(request.url.path)
+            or _ACCOUNTING_SHIPMENT_PRIVATE_PATH.fullmatch(request.url.path)
+        )
+        invoice_private_path = (
+            _LATE_RESERVATION_RECONCILE_PRIVATE_PATH.fullmatch(request.url.path)
+            or is_invoice_review_request(request.url.path, request.method)
+            or (request.method == "POST" and _LATE_RESERVATION_CREATE_PRIVATE_PATH.fullmatch(request.url.path))
+            or
+            (request.method == "POST" and _INVOICE_OWNER_V2_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "POST" and _INVOICE_POST_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "POST" and _INVOICE_ISSUANCE_RECONCILE_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "PATCH" and _INVOICE_DRAFT_PATCH_PRIVATE_PATH.fullmatch(request.url.path))
+            or (request.method == "GET" and _INVOICE_GET_PRIVATE_PATH.fullmatch(request.scope["path"]))
+        )
         if block_http_writes and request.method not in {"GET", "HEAD", "OPTIONS"}:
-            return JSONResponse(status_code=503, content={
+            response = JSONResponse(status_code=503, content={
                 "detail": {"code": "pilot_http_writes_disabled",
                            "message": "Изменение данных временно недоступно"},
             })
-        return await call_next(request)
+        else:
+            try:
+                response = await call_next(request)
+            except Exception:
+                if shipment_private_path:
+                    logger.exception("Unhandled failure while serving a private shipment route")
+                    response = JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+                elif invoice_private_path:
+                    logger.exception("Unhandled failure while serving a private invoice route")
+                    response = PlainTextResponse("Internal Server Error", status_code=500)
+                elif next_step_task_private_path:
+                    logger.exception("Unhandled failure while serving a private next-step task route")
+                    response = JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+                elif deal_task_create_private_path:
+                    logger.exception("Unhandled failure while serving a private task-create route")
+                    response = JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+                elif next_step_wall_time_private_path:
+                    logger.exception("Unhandled failure while serving the private wall-time resolver")
+                    response = JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+                elif catalog_context_private_path:
+                    logger.exception("Unhandled failure while serving a private catalog context route")
+                    response = PlainTextResponse("Internal Server Error", status_code=500)
+                elif catalog_item_v2_private_path:
+                    logger.exception("Unhandled failure while serving the private catalog ADD v2 route")
+                    response = PlainTextResponse("Internal Server Error", status_code=500)
+                else:
+                    raise
+        # This outer layer also covers ACL denials before a private route runs.
+        # The marker's presence is sufficient: malformed strict requests are private too.
+        if (_CALL_CREATION_PRIVATE_PATH.fullmatch(request.url.path)
+                or _SAVED_CALL_ITEM_PRIVATE_PATH.fullmatch(request.url.path)
+                or (request.method == "POST" and _INVOICE_ISSUANCE_RECONCILE_PRIVATE_PATH.fullmatch(request.url.path))
+                or (request.method == "POST" and _CALL_COMMENT_PRIVATE_PATH.fullmatch(request.url.path))
+                or (request.method == "GET" and "comment_context_version" in request.query_params
+                    and _CALL_PRIVATE_CONTEXT_PATH.fullmatch(request.url.path))
+                or catalog_context_private_path
+                or win_context_private_path
+                or win_intent_read_private_path
+                or next_step_task_private_path
+                or deal_task_create_private_path
+                or next_step_wall_time_private_path
+                or catalog_item_v2_private_path
+                or shipment_private_path
+                or invoice_private_path):
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     return app

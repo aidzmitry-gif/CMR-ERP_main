@@ -31,6 +31,7 @@ from modules.procurement import (
 )
 from modules.procurement.models import PurchaseOrder, PurchaseOrderLine, PurchaseRequest, Supplier
 from modules.sales.accounting_ownership import DealOwnership
+from modules.sales.catalog_price_models import CatalogPriceVersionRow
 from modules.sales.client_document_register import DealClientBinding
 from modules.sales.deal_loss import DealLossRequest
 from modules.sales.invoice_cancellation import InvoiceCancellationReceipt, SalesFulfillmentReview
@@ -52,11 +53,13 @@ async def db():
     tables = [Currency.__table__, Employee.__table__,
               *[t for t in Base.metadata.sorted_tables if t.schema == "accounting"]]
     tables += [receipt_documents.ReceiptDocument.__table__, receipt_documents.ReceiptRevision.__table__]
+    from modules.procurement.additional_expenses import AdditionalExpenseDocument
+    tables += [AdditionalExpenseDocument.__table__]
     tables += [receipt_documents.ReceiptPosting.__table__]
     tables += [PurchaseOrder.__table__, PurchaseRequest.__table__, Supplier.__table__, supplier_contracts.SupplierContract.__table__, ownership.PurchaseOwnership.__table__, ownership.OrderRequestLink.__table__]
     tables += [PurchaseOrderLine.__table__]
     tables += [expected_reservations.ExpectedReservation.__table__, expected_reservations.ExpectedReservationEvent.__table__, expected_reservations.PhysicalReceiptAcceptance.__table__, expected_reservations.ExpectedConversionRequest.__table__]
-    tables += [Stage.__table__, Deal.__table__, DealItem.__table__, DealDocument.__table__,
+    tables += [Stage.__table__, Deal.__table__, CatalogPriceVersionRow.__table__, DealItem.__table__, DealDocument.__table__,
                DocumentPackage.__table__, DealOwnership.__table__]
     tables += [DealLossRequest.__table__]
     tables += [InvoiceSettlement.__table__]
