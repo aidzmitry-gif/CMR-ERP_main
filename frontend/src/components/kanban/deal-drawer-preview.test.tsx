@@ -30,6 +30,7 @@ vi.mock("@/lib/contracts-api", () => ({
 import { DealDrawerPreview } from "@/components/kanban/deal-drawer-preview";
 import * as api from "@/lib/api";
 import * as contractsApi from "@/lib/contracts-api";
+import { createRepeatOrder } from "@/lib/repeat-order";
 import type { Deal, Stage } from "@/lib/types";
 
 const mock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
@@ -53,6 +54,7 @@ function renderDrawer(
   dealOverride: Deal = deal,
   approvals?: Map<string, string>,
   onMessageSent = vi.fn(),
+  onRepeatOrder?: (dealId: string, isCurrent: () => boolean) => Promise<void>,
 ) {
   const stagesForDeal: Stage[] =
     dealOverride === deal
@@ -69,6 +71,7 @@ function renderDrawer(
       onWin={() => {}}
       onLose={() => {}}
       onMessageSent={onMessageSent}
+      onRepeatOrder={onRepeatOrder}
       now={Date.now()}
       approvals={approvals}
     />,
@@ -606,48 +609,39 @@ describe("DealDrawerPreview — цикл 14 (A): статус одобрения
   });
 });
 
-describe("DealDrawerPreview — цикл 14 (B): «Повторить заказ»", () => {
-  const lastOrderItem = {
-    id: 1,
-    sku_id: 10,
-    code: "A1",
-    title: "Товар А",
-    unit: "шт",
-    qty: 3,
-    unit_price: 80,
-    last_price: 100,
-    min_price: null,
-  };
-
-  it("успех: fetchLastOrder → addDealItem/createPriceQuote по КАЖДОЙ позиции + тост с числом", async () => {
-    mock(api.fetchLastOrder).mockResolvedValue([lastOrderItem]);
-    renderDrawer();
-    fireEvent.click(screen.getByRole("button", { name: /Повторить заказ/ }));
-
-    expect(await screen.findByText("✅ Добавлено из прошлого заказа: 1/1")).toBeInTheDocument();
-    expect(api.fetchLastOrder).toHaveBeenCalledWith("1");
-    expect(api.addDealItem).toHaveBeenCalledWith("1", 10, 3, 80);
-    expect(api.createPriceQuote).toHaveBeenCalledWith("A1", "ООО Карта", 80);
+it("повторяет тот же запрос после потери ответа и сохраняет исходную сделку", async () => {
+  document.cookie = "aios_auth_generation=123e4567-e89b-42d3-a456-426614174000; Path=/";
+  sessionStorage.clear();
+  let dispatches = 0;
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+    if (url === "/api/sales/deals/1/repeat-order-context")
+      return Response.json({ organization_id: 7, installation_revision: 3 });
+    if (url === "/api/sales/deals/1/repeat-order") {
+      if (++dispatches === 1) throw new Error("lost reply");
+      return Response.json({ id: 2 }, { status: 201 });
+    }
+    return Response.json([]);
   });
-
-  it.each([null, 0])("повтор переносит unit_price=%s без подстановки исторической цены", async (unit_price) => {
-    mock(api.fetchLastOrder).mockResolvedValue([{ ...lastOrderItem, unit_price }]);
-    renderDrawer();
-    fireEvent.click(screen.getByRole("button", { name: /Повторить заказ/ }));
-    await screen.findByText("✅ Добавлено из прошлого заказа: 1/1");
-    expect(api.addDealItem).toHaveBeenCalledWith("1", 10, 3, unit_price);
-    if (unit_price === null) expect(api.createPriceQuote).not.toHaveBeenCalled();
-    else expect(api.createPriceQuote).toHaveBeenCalledWith("A1", "ООО Карта", 0);
-  });
-
-  it("прошлых заказов нет — honest-empty сообщение, без падения", async () => {
-    mock(api.fetchLastOrder).mockResolvedValue([]);
-    renderDrawer();
-    fireEvent.click(screen.getByRole("button", { name: /Повторить заказ/ }));
-
-    expect(await screen.findByText("Прошлых заказов нет")).toBeInTheDocument();
+  const created = vi.fn();
+  try {
+    renderDrawer(undefined, deal, undefined, undefined, async (id, current) => {
+      created(await createRepeatOrder(id, current));
+    });
+    const repeat = screen.getByRole("button", { name: "Повторить заказ" });
+    fireEvent.click(repeat);
+    await screen.findByText(/Ответ не получен/);
+    fireEvent.click(repeat);
+    await waitFor(() => expect(created).toHaveBeenCalledExactlyOnceWith("2"));
+    const commands = fetcher.mock.calls.filter(([url]) => url === "/api/sales/deals/1/repeat-order");
+    expect(commands).toHaveLength(2);
+    expect(commands[0][1]?.body).toBe(commands[1][1]?.body);
     expect(api.addDealItem).not.toHaveBeenCalled();
-  });
+    expect(api.createPriceQuote).not.toHaveBeenCalled();
+  } finally {
+    fetcher.mockRestore();
+    sessionStorage.clear();
+    document.cookie = "aios_auth_generation=; Path=/; Max-Age=0";
+  }
 });
 
 describe("DealDrawerPreview — пусто (deal === null)", () => {

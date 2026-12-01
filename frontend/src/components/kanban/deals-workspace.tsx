@@ -24,6 +24,7 @@ import { CallWindow } from "@/components/calls/call-window";
 import { DealDrawerPreview } from "@/components/kanban/deal-drawer-preview";
 import { ActionCockpit, type CockpitTab } from "@/components/kanban/action-cockpit";
 import { dealBoardHref, rememberDealBoardSelection, takeDealBoardSelection } from "@/lib/deal-board-return";
+import { createRepeatOrder } from "@/lib/repeat-order";
 import { lossGate } from "@/lib/deal-loss-api";
 import { LoseDealModal } from "@/components/kanban/lose-deal-modal";
 import {
@@ -2301,6 +2302,12 @@ export function DealsWorkspace({
         stages={stages}
         onClose={() => setPreviewDeal(null)}
         onOpenDeal={openDeal}
+        onRepeatOrder={async (dealId, isCurrent) => {
+          const targetDealId = await createRepeatOrder(dealId, isCurrent);
+          if (!targetDealId || !isCurrent()) return;
+          const href = rememberDealBoardSelection(searchParams, { dealId, query, view, groupBy, stuckOnly, actFilter }, targetDealId);
+          router.push(href + "#deal-items");
+        }}
         onMoveStage={async (dealId, stageId) => {
           if (transitions.current.has(dealId)) { setBoardMsg(TRANSITION_PENDING_MSG); return; }
           const isCurrent = beginStageChange(dealId);

@@ -4,7 +4,8 @@ import { ArrowLeft } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { hasEarlyBoardReturn, prepareDealBoardReturn } from "@/lib/deal-board-return";
+import { hasEarlyBoardReturn, prepareDealBoardReturn, repeatOrderSourceOnArrival } from "@/lib/deal-board-return";
+import { acknowledgeRepeatOrder } from "@/lib/repeat-order";
 
 export function DealBoardBackLink({ dealId, token }: { dealId: string; token?: string }) {
   const router = useRouter();
@@ -12,7 +13,10 @@ export function DealBoardBackLink({ dealId, token }: { dealId: string; token?: s
     if (hasEarlyBoardReturn(dealId, token)) {
       // The browser traversed to the board before Next installed its listener.
       window.location.reload();
+      return;
     }
+    const sourceDealId = repeatOrderSourceOnArrival(dealId, token);
+    if (sourceDealId) acknowledgeRepeatOrder(sourceDealId, dealId);
   }, [dealId, token]);
   return (
     <Link

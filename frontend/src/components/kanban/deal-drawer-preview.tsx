@@ -24,7 +24,7 @@ import {
   XCircle,
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChannelButtons } from "@/components/channels";
 import { PriorityBadge } from "@/components/priority-badge";
 import { CatalogPickerModal } from "@/components/kanban/catalog-picker-modal";
@@ -33,12 +33,9 @@ import { DocumentEmailPanel } from "@/components/kanban/document-email-panel";
 import { SourceTag } from "@/components/source-tag";
 import { Button } from "@/components/ui/button";
 import {
-  addDealItem,
   aiDraftReply,
-  createPriceQuote,
   fetchDealItems,
   fetchDocuments,
-  fetchLastOrder,
   issueDocument,
   requestApproval,
   sendMessage,
@@ -110,6 +107,44 @@ type DealMargin = {
   reason: string | null;
 };
 
+function RepeatOrderButton({ dealId, disabled, onRepeat }: {
+  dealId: string;
+  disabled: boolean;
+  onRepeat: (dealId: string, isCurrent: () => boolean) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const active = useRef(false);
+  const inFlight = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  async function repeat() {
+    if (!active.current || disabled || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await onRepeat(dealId, () => active.current);
+    } catch (error) {
+      if (active.current) setMessage(error instanceof Error ? error.message : "Не удалось подтвердить повторный заказ.");
+    } finally {
+      inFlight.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
+
+  return <>
+    <Button variant="secondary" size="sm" block className="mt-1.5" onClick={() => void repeat()}
+      disabled={disabled || busy} icon={<RefreshCw size={13} />}>
+      Повторить заказ
+    </Button>
+    {message && <p role="status" className="mt-1.5 text-[11.5px] text-muted">{message}</p>}
+  </>;
+}
+
 /**
  * Drawer-preview сделки на доске (sales-card-expanded.html прототип).
  * Цель — рабочая поверхность ИЗ канбана: продавец двигает стадию, редактирует
@@ -121,6 +156,7 @@ export function DealDrawerPreview({
   stages,
   onClose,
   onOpenDeal,
+  onRepeatOrder,
   onMoveStage,
   onUpdateFields,
   onAddTask,
@@ -135,6 +171,7 @@ export function DealDrawerPreview({
   stages: Stage[];
   onClose: () => void;
   onOpenDeal?: (dealId: string) => void;
+  onRepeatOrder?: (dealId: string, isCurrent: () => boolean) => Promise<void>;
   onMoveStage: (dealId: string, stageId: string) => void;
   onUpdateFields: (dealId: string, fields: Record<string, unknown>) => void;
   onAddTask: (dealId: string, title: string) => void;
@@ -541,43 +578,6 @@ export function DealDrawerPreview({
     onUpdateFields(deal.id, { starred: !deal.starred });
   }
 
-  /** Сценарий B (цикл 14): повторить прошлый заказ контрагента — та же пара примитивов
-   *  (addDealItem + createPriceQuote), которой пользуются commitToDeal (product-picker.tsx) и
-   *  commitLeadItemsToDeal (api.ts) — не изобретаем новый способ добавить позиции в сделку.
-   *  Не заводит СВОЙ picker/остатки (useProductPicker(pickerOpen, …) тут гейтит склад активным
-   *  открытым пикером) — переносим `unit_price` самой прошлой строки, а не историю last/min.
-   *  Честная деградация: прошлых заказов нет → сообщение, не падаем. */
-  async function repeatOrder() {
-    if (!deal) return;
-    const dealId = deal.id;
-    const counterparty = deal.company;
-    setDocBusy(true);
-    const items = await fetchLastOrder(dealId);
-    // сделку сменили, пока летел запрос (FIX-R6) — СБРОСИТЬ docBusy, иначе на новой сделке
-    // doc-кнопки (Счёт/Договор/Товар/Повторить, все disabled={docBusy}) залипнут навсегда
-    // (находка opus-верификации арки).
-    if (dealIdRef.current !== dealId) {
-      setDocBusy(false);
-      return;
-    }
-    if (!items.length) {
-      setDocMsg("Прошлых заказов нет");
-      setDocBusy(false);
-      return;
-    }
-    const results = await Promise.all(items.map((it) => addDealItem(dealId, it.sku_id, it.qty, it.unit_price ?? null)));
-    await Promise.all(
-      items.map((it, index) => (results[index] && it.unit_price != null ? createPriceQuote(it.code, counterparty, it.unit_price) : Promise.resolve(true))),
-    );
-    setDocBusy(false);
-    if (dealIdRef.current !== dealId) return;
-    const ok = results.filter(Boolean).length;
-    setDocMsg(`✅ Добавлено из прошлого заказа: ${ok}/${items.length}`);
-    void fetchDealItems(dealId).then((list) => {
-      if (dealIdRef.current === dealId) setDealItems(list);
-    });
-  }
-
   return (
     <>
       <div
@@ -912,20 +912,7 @@ export function DealDrawerPreview({
                   </Button>
                 </div>
 
-                {/* === ПОВТОРИТЬ ПРОШЛЫЙ ЗАКАЗ (сценарий B, цикл 14) — самая дешёвая выручка:
-                    позиции последнего заказа контрагента одной кнопкой, без похода в подбор
-                    товара. Честная деградация — «Прошлых заказов нет» в docMsg, без падения. === */}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  block
-                  className="mt-1.5"
-                  onClick={() => void repeatOrder()}
-                  disabled={docBusy}
-                  icon={<RefreshCw size={13} />}
-                >
-                  Повторить заказ
-                </Button>
+                {onRepeatOrder && <RepeatOrderButton key={deal.id} dealId={deal.id} disabled={docBusy} onRepeat={onRepeatOrder} />}
 
                 {/* === ВЫБОР ВАРИАНТА ДОГОВОРА (слайс 7): наш шаблон / форма клиента === */}
                 {contractOpen && (

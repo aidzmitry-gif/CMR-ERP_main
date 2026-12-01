@@ -19,6 +19,7 @@ interface BoardVisit {
   generation: string;
   href: string;
   selection: DealBoardSelection;
+  destinationDealId?: string;
   boardEntryKey?: string;
   returning: boolean;
 }
@@ -37,16 +38,18 @@ export function dealBoardHref(search: Pick<URLSearchParams, "get">): string {
 
 export function rememberDealBoardSelection(
   search: Pick<URLSearchParams, "get">, selection: DealBoardSelection,
+  destinationDealId = selection.dealId,
 ): string {
-  const detailPath = `${BOARD_PATH}/${encodeURIComponent(selection.dealId)}`;
+  const detailPath = `${BOARD_PATH}/${encodeURIComponent(destinationDealId)}`;
   const generation = captureAuthGeneration();
   if (!generation || typeof globalThis.crypto?.randomUUID !== "function") {
     storeSelection(null);
     return detailPath;
   }
   const token = globalThis.crypto.randomUUID();
+  const destination = destinationDealId === selection.dealId ? {} : { destinationDealId };
   const boardEntryKey = window.location.pathname === BOARD_PATH ? currentEntryKey() : undefined;
-  storeSelection({ token, generation, href: dealBoardHref(search), selection, boardEntryKey, returning: false });
+  storeSelection({ token, generation, href: dealBoardHref(search), selection, ...destination, boardEntryKey, returning: false });
   return `${detailPath}?boardReturn=${token}`;
 }
 
@@ -79,6 +82,7 @@ function restoreSelection(): BoardVisit | null {
         && dealBoardHref(new URLSearchParams(visit.href.slice(BOARD_PATH.length + 1))) === visit.href
       ))
       && typeof visit.returning === "boolean" && selection
+      && (visit.destinationDealId === undefined || /^[1-9]\d*$/.test(visit.destinationDealId))
       && (visit.boardEntryKey === undefined || typeof visit.boardEntryKey === "string")
       && typeof selection.dealId === "string" && /^[1-9]\d*$/.test(selection.dealId)
       && typeof selection.query === "string" && (selection.view === "board" || selection.view === "list")
@@ -106,13 +110,18 @@ export function hasEarlyBoardReturn(dealId: string, token: string | undefined): 
   if (!token || window.location.pathname !== BOARD_PATH) return false;
   const visit = currentSelection();
   return Boolean(visit?.boardEntryKey && currentEntryKey() === visit.boardEntryKey
-    && visit.token === token && visit.selection.dealId === dealId
+    && visit.token === token && (visit.destinationDealId ?? visit.selection.dealId) === dealId
     && visit.href === dealBoardHref(new URLSearchParams(window.location.search)));
+}
+
+export function repeatOrderSourceOnArrival(dealId: string, token: string | undefined): string | undefined {
+  const visit = currentSelection();
+  if (visit && visit.token === token && visit.destinationDealId === dealId) return visit.selection.dealId;
 }
 
 export function prepareDealBoardReturn(dealId: string, token: string | undefined): string | null {
   const visit = currentSelection();
-  if (!visit || token !== visit.token || dealId !== visit.selection.dealId) {
+  if (!visit || token !== visit.token || dealId !== (visit.destinationDealId ?? visit.selection.dealId)) {
     if (visit) storeSelection(null);
     return null;
   }

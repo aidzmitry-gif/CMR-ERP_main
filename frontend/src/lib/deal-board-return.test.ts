@@ -83,6 +83,19 @@ describe("контекст возврата в канбан", () => {
     expect(sessionStorage.getItem(key)).toBeNull();
   });
 
+  it("из новой повторной сделки возвращает исходную карточку", async () => {
+    const navigation = await import("./deal-board-return");
+    const url = new URL(navigation.rememberDealBoardSelection(
+      new URLSearchParams(board.split("?")[1]), selection, "73",
+    ), location.origin);
+    const token = url.searchParams.get("boardReturn") ?? undefined;
+    expect(url.pathname).toBe("/crm/deals/73");
+    expect(navigation.repeatOrderSourceOnArrival("42", token)).toBeUndefined();
+    expect(navigation.repeatOrderSourceOnArrival("73", token)).toBe("42");
+    expect(navigation.prepareDealBoardReturn("73", token)).toBe(board);
+    expect(navigation.takeDealBoardSelection(board)).toEqual(selection);
+  });
+
   it("не использует внешний адрес из повреждённой записи", async () => {
     const token = await openDetail();
     const saved = JSON.parse(sessionStorage.getItem(key) ?? "null");
