@@ -3344,12 +3344,14 @@ _BITRIX_TASK_BINDING_RE = re.compile(r"^([A-Za-z0-9]{1,32})_([1-9][0-9]*)$")
 
 
 def _prepare_bitrix_tasks(
-    task_rows: list[dict], deal_rows: list[dict]
+    task_rows: list[dict], deal_rows: list[dict], *,
+    admitted_deal_numbers: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Validate task identity and source links before opening the destination DB."""
     invalid = ValueError("BITRIX_TASK_INVALID")
     unique_deals, _, _, _ = _deduplicate_source_deals(deal_rows)
     supported_deal_numbers: dict[str, str] = {}
+    source_deal_ids: set[str] = set()
     for deal in unique_deals:
         try:
             deal_id = _canonical_positive_id(deal.get("ID"))
@@ -3358,9 +3360,16 @@ def _prepare_bitrix_tasks(
         category = deal.get("CATEGORY_ID")
         if isinstance(category, bool):
             continue
+        source_deal_ids.add(deal_id)
         category = str(category if category not in (None, "") else "0")
         if category in {"0", "7"}:
             supported_deal_numbers[deal_id] = f"BX-{deal_id}"
+
+    if admitted_deal_numbers is not None:
+        if (not admitted_deal_numbers.keys() <= source_deal_ids
+                or any(number != f"BX-{deal_id}" for deal_id, number in admitted_deal_numbers.items())):
+            raise invalid
+        supported_deal_numbers = admitted_deal_numbers
 
     def task_id_of(row: dict) -> str:
         values = [row[key] for key in ("id", "ID") if key in row]
@@ -3591,7 +3600,7 @@ async def _validate_existing_bitrix_tasks(s, prepared: dict[str, object]) -> Non
             .outerjoin(Deal, Deal.id == DealTaskCrmLink.deal_id)
             .where(DealTaskCrmLink.task_id == task.id)
             .order_by(DealTaskCrmLink.ordinal, DealTaskCrmLink.id)
-            .with_for_update()
+            .with_for_update(of=DealTaskCrmLink)
         )).all()
         link_semantics = []
         for ordinal, raw_binding, entity_type, source_id, deal_id, deal_number in link_rows:

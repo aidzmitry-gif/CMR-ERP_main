@@ -1,6 +1,7 @@
 import pytest
 
-from scripts.bitrix_open_cutover import prepare_bitrix_open_cutover
+from scripts.bitrix_open_cutover import prepare_bitrix_open_cutover, prepare_bitrix_open_tasks
+from tests.accounting.test_postgres import pg_factory as pg_factory
 
 
 @pytest.fixture
@@ -169,3 +170,61 @@ def test_rejects_mixed_or_duplicate_source_evidence(capture, source, field, muta
     capture[source][field] = mutation(capture[source][field])
     with pytest.raises(ValueError, match=error):
         prepare_bitrix_open_cutover(**capture)
+
+
+def test_open_task_keeps_bindings_to_each_explicitly_admitted_funnel(capture):
+    task = {
+        "id": "42",
+        "title": "Сверить отгрузку",
+        "status": "2",
+        "deadline": "2026-11-30T16:30:00+03:00",
+        "responsibleId": "27",
+        "ufCrmTask": ["D_8", "L_8", "D_9"],
+    }
+    deal = capture["cards"]["deals"][0]
+    source_deals = [deal, {**deal, "id": 9, "categoryId": 3, "stageId": "C3:NEW"}]
+    prepared = prepare_bitrix_open_tasks(
+        [task],
+        source_deals,
+        admitted_deal_numbers={"8": "BX-8", "9": "BX-9"},
+    )
+    (saved,) = prepared["tasks"]
+    assert saved["source_ref"] == "bitrix:task:42"
+    assert saved["deal_number"] is None
+    assert saved["source_responsible_id"] == "27"
+    assert [(link["raw_binding"], link["deal_number"]) for link in saved["links"]] == [
+        ("D_8", "BX-8"),
+        ("L_8", None),
+        ("D_9", "BX-9"),
+    ]
+
+    with pytest.raises(ValueError, match="BITRIX_TASK_INVALID"):
+        prepare_bitrix_open_tasks([task], source_deals, admitted_deal_numbers={"8": "BX-8"})
+    with pytest.raises(ValueError, match="BITRIX_TASK_INVALID"):
+        prepare_bitrix_open_tasks(
+            [task],
+            source_deals,
+            admitted_deal_numbers={"8": "BX-9", "9": "BX-9"},
+        )
+
+
+async def test_open_task_replay_validates_nullable_crm_links_on_postgres(pg_factory, capture):
+    from modules.sales.models import Deal
+    from scripts.import_month import _import_bitrix_tasks, _validate_existing_bitrix_tasks
+
+    prepared = prepare_bitrix_open_tasks(
+        [{"id": "42", "title": "Сверить отгрузку", "status": "2", "ufCrmTask": ["D_8", "L_8"]}],
+        capture["cards"]["deals"],
+        admitted_deal_numbers={"8": "BX-8"},
+    )
+    async with pg_factory() as session:
+        deal = Deal(number="BX-8", title="Тестовая сделка", counterparty="Тестовый клиент")
+        session.add(deal)
+        await session.flush()
+        stats = {"task": 0, "task_existing": 0, "task_link": 0}
+        await _import_bitrix_tasks(session, prepared, {deal.number: deal}, stats)
+        await session.flush()
+        assert stats == {"task": 1, "task_existing": 0, "task_link": 2}
+        await _validate_existing_bitrix_tasks(session, prepared)
+        await _import_bitrix_tasks(session, prepared, {deal.number: deal}, stats)
+        assert stats == {"task": 1, "task_existing": 1, "task_link": 2}

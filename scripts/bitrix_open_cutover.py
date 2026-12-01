@@ -32,6 +32,29 @@ def _activity_deadline(activity: dict) -> datetime | None:
     return deadline
 
 
+def prepare_bitrix_open_tasks(
+    task_rows: list[dict],
+    source_deals: list[dict],
+    *,
+    admitted_deal_numbers: dict[str, str],
+) -> dict[str, object]:
+    """Prepare confirmed source tasks against the cutover's admitted deals.
+
+    The caller provides the explicit deal bindings established by the cutover.
+    No task can introduce an additional deal or change ownership on its own.
+    """
+    from scripts.import_month import _prepare_bitrix_tasks
+
+    _require(
+        all(deal["stageSemanticId"] == "P" for deal in source_deals),
+        "Task import contains an inactive source deal",
+    )
+    deal_rows = [
+        {"ID": str(deal["id"]), "CATEGORY_ID": str(deal["categoryId"])} for deal in source_deals
+    ]
+    return _prepare_bitrix_tasks(task_rows, deal_rows, admitted_deal_numbers=admitted_deal_numbers)
+
+
 def prepare_bitrix_open_cutover(
     *,
     cards: dict,
