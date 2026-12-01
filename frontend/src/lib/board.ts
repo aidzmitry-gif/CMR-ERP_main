@@ -1004,6 +1004,19 @@ export function minskPresetAt(offsetDays: number, now: number): string {
   return minskLocalInstant(target.getUTCFullYear(), target.getUTCMonth() + 1, target.getUTCDate(), 9, 0, 0);
 }
 
+/** Convert an explicitly entered Minsk wall time to the instant recorded by the API. */
+export function minskManualAt(raw: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, seconds] = match;
+  const second = seconds ?? "00";
+  const wall = `${year}-${month}-${day}T${hour}:${minute}:${second}`;
+  const local = new Date(`${wall}Z`);
+  if (!Number.isFinite(local.getTime()) || !local.toISOString().startsWith(wall)) return null;
+  const instant = minskLocalInstant(Number(year), Number(month), Number(day), Number(hour), Number(minute), Number(second));
+  return minskWallFromInstant(instant) === wall ? instant : null;
+}
+
 export function serverStepInstant(raw: string): number | null {
   const parsed = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? raw : `${raw}Z`);
   return Number.isFinite(parsed) ? parsed : null;

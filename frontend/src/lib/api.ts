@@ -1,5 +1,5 @@
 import { daysInStage, ensureLostStage, serverStepInstant, STUCK_DAYS, type DealTransitionSnapshot } from "@/lib/board";
-import { progressionIndex, STAGE_BY_ID, TERMINAL_STAGES } from "@/lib/sales-stages";
+import { progressionIndex, STAGE_BY_ID, TERMINAL_STAGES, type SalesStage } from "@/lib/sales-stages";
 import { KPIS, STAGES } from "@/lib/mock-data";
 import type { Deal, DealDetail, Kpi, KpiIcon, KpiTone, Lead, LeadAttachment, LeadHandoffStat, LeadPlan, LeadSourceStat, LeadStatus, LossReason, Manager, Stage } from "@/lib/types";
 import { toPriority } from "@/lib/types";
@@ -325,14 +325,20 @@ export async function deleteStage(code: string): Promise<{ ok: boolean; detail?:
 
 /** Активная стадия сделки для DealDetail: idx прогрессии + заголовок (канон) +
  *  «дней в стадии»/«протухает» (SALES-43, из stage_changed_at). undefined — нет канон-стадии. */
-function dealStage(stageId: string, stageChangedAt?: string | null): DealDetail["stage"] {
-  const s = STAGE_BY_ID[stageId];
-  if (!s) return undefined;
+function dealStage(
+  stageId: string,
+  stageChangedAt?: string | null,
+  metadata?: SalesStage | null,
+  stages?: SalesStage[],
+): DealDetail["stage"] {
+  const s = metadata === undefined ? STAGE_BY_ID[stageId] : metadata;
+  if (!s || s.id !== stageId) return undefined;
   const days = daysInStage(stageChangedAt ?? undefined, Date.now());
   return {
-    idx: progressionIndex(stageId),
+    idx: stages ? stages.findIndex((stage) => stage.id === stageId) : progressionIndex(stageId),
     id: stageId,
     title: s.title,
+    ...(metadata ? { color: s.color } : {}),
     daysInStage: days ?? undefined,
     isStale: days != null && days >= STUCK_DAYS && !TERMINAL_STAGES.has(stageId),
   };
@@ -352,6 +358,11 @@ export async function fetchDealDetail(
     });
     if (!res.ok) throw new Error(String(res.status));
     const d = (await res.json()) as ApiDeal & {
+      funnel?: string;
+      stage_entered_at?: string | null;
+      stage_info?: SalesStage | null;
+      active_stages?: (SalesStage & { kind: "normal" | "won" | "cond_lost" | "lost" })[];
+      card_rules?: { can_edit: boolean } | null;
       items?: { title: string; last_price: number | null; min_price: number | null }[];
       counterparty_ref?: {
         id: number;
@@ -363,12 +374,19 @@ export async function fetchDealDetail(
       } | null;
     };
     const cp = d.counterparty_ref;
+    const isTender = d.funnel === "tenders";
+    const tenderStages = isTender
+      ? d.active_stages?.filter((stage) => stage.kind === "normal" || stage.kind === "won") ?? []
+      : undefined;
     // Бэкенд хранит naive UTC; полная SSR-карточка показывает явное время организации.
     const stepAt = d.next_step_at
       ? new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(d.next_step_at) ? d.next_step_at : `${d.next_step_at}Z`)
       : null;
     return {
       number: d.number,
+      funnelCode: d.funnel,
+      tenderStages,
+      canEditTender: isTender ? d.card_rules?.can_edit : undefined,
       company: d.counterparty,
       // Контрагент из MDM (резолв по имени на бэке): id/УНП/источники для <SourceTag> и
       // связанных блоков. None с бэка → undefined → honest-empty (нет в витрине).
@@ -407,7 +425,9 @@ export async function fetchDealDetail(
       dealDate: d.deal_date ?? "",
       // Активная стадия из бэка: idx прогрессии + заголовок (канон sales-stages.ts) +
       // «дней в стадии»/«протухает» (SALES-43) из stage_changed_at.
-      stage: dealStage(d.stage, d.stage_changed_at),
+      stage: isTender
+        ? dealStage(d.stage, d.stage_entered_at ?? d.stage_changed_at, d.stage_info, tenderStages)
+        : dealStage(d.stage, d.stage_changed_at),
       // Вероятность/прогноз (SALES-44): явный override; нет — UI возьмёт дефолт по стадии.
       probability: d.probability ?? undefined,
       expectedCloseDate: d.expected_close_date ?? undefined,

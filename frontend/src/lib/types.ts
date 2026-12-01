@@ -1,3 +1,5 @@
+import type { SalesStage } from "@/lib/sales-stages";
+
 export type Priority = "Высокий" | "Средний" | "Низкий";
 
 /**
@@ -107,6 +109,9 @@ export interface DealItemView {
 
 export interface DealDetail {
   number: string;
+  funnelCode?: string;
+  tenderStages?: SalesStage[];
+  canEditTender?: boolean;
   editToken?: string;
   company: string;
   description: string;
@@ -143,6 +148,7 @@ export interface DealDetail {
     idx: number;
     id: string;
     title: string;
+    color?: string;
     daysInStage?: number;
     isStale?: boolean;
   };

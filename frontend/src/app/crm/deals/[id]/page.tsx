@@ -19,6 +19,7 @@ import { DealHandoffBlock } from "@/components/deal-handoff";
 import { DealMetrics } from "@/components/deal-metrics";
 import { DealItems } from "@/components/deal-items";
 import { DealTasks } from "@/components/deal-tasks";
+import { DealTender } from "@/components/deal-tender";
 import { DealMessages } from "@/components/deal-messages";
 import { DealTimelineComments } from "@/components/deal-timeline-comments";
 import { PriorityBadge } from "@/components/priority-badge";
@@ -28,7 +29,7 @@ import { LOSS_REASONS } from "@/lib/board";
 import { fetchDealDetail } from "@/lib/api";
 import { formatNextStep } from "@/lib/format";
 import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-server";
-import { PROGRESSION_STAGES, STAGE_BY_ID } from "@/lib/sales-stages";
+import { PROGRESSION_STAGES, STAGE_BY_ID, type SalesStage } from "@/lib/sales-stages";
 import type { DealDetail } from "@/lib/types";
 
 export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string; workReturn?: string }> }) {
@@ -43,7 +44,8 @@ export default async function DealDetailPage({ params, searchParams }: { params:
   const d = await fetchDealDetail(id, roles, token, username);
   if (!d) notFound();
   // Активная стадия — из бэка (DealDetail.stage.idx); fallback 0 при отсутствии стадии.
-  const stageIdx = d.stage?.idx ?? 0;
+  const stages = d.tenderStages ?? PROGRESSION_STAGES;
+  const stageIdx = d.stage?.idx ?? (d.funnelCode === "tenders" ? -1 : 0);
 
   return (
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
@@ -139,8 +141,10 @@ export default async function DealDetailPage({ params, searchParams }: { params:
             stageId={d.stage?.id}
             probability={d.probability}
           />
-          <Stages currentIdx={stageIdx} />
+          {stages.length > 0 && <Stages stages={stages} currentIdx={stageIdx} />}
         </Card>
+
+        {d.funnelCode === "tenders" && <DealTender key={id} dealId={id} canEdit={d.canEditTender} />}
 
         {/* ── ОСНОВНАЯ СЕТКА: 1.5fr / 1fr; порядок блоков как в render() прототипа. ── */}
         {/* TODO(Step B): вынести stub-карточки в frontend/src/components/deal/ —
@@ -185,12 +189,12 @@ export default async function DealDetailPage({ params, searchParams }: { params:
 
 // ── вспомогательные подкомпоненты страницы (server, без хуков) ───────────────────
 
-function Stages({ currentIdx }: { currentIdx: number }) {
+function Stages({ stages, currentIdx }: { stages: SalesStage[]; currentIdx: number }) {
   // <ol>/<li> вместо role="list" — настоящая семантика упорядоченного списка.
   // Цвет текущего узла — токен stage.prop (из tailwind config), не raw amber.
   return (
     <ol aria-label="Стадии воронки продаж" className="relative mt-3 flex list-none items-start">
-      {PROGRESSION_STAGES.map((stage, i) => {
+      {stages.map((stage, i) => {
         const done = i < currentIdx;
         const cur = i === currentIdx;
         const nodeBg = done
@@ -206,7 +210,7 @@ function Stages({ currentIdx }: { currentIdx: number }) {
             aria-current={cur ? "step" : undefined}
             className="relative min-w-0 flex-1 text-center"
           >
-            {i < PROGRESSION_STAGES.length - 1 && (
+            {i < stages.length - 1 && (
               <div className={`absolute left-1/2 top-2 h-0.5 w-full ${lineBg}`} aria-hidden />
             )}
             <div
@@ -230,7 +234,7 @@ function Stages({ currentIdx }: { currentIdx: number }) {
 
 /** Бейдж активной стадии в шапке: канон-цвет + дней в стадии + «протухает» (SALES-43). */
 function StageBadge({ stage }: { stage: NonNullable<DealDetail["stage"]> }) {
-  const color = STAGE_BY_ID[stage.id]?.color ?? "#64748B";
+  const color = stage.color ?? STAGE_BY_ID[stage.id]?.color ?? "#64748B";
   return (
     <span
       className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11.5px] font-semibold"
