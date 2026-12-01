@@ -1,6 +1,7 @@
 import { DealLossControl } from "@/components/kanban/lose-deal-modal";
 import { DealDocumentWorkspace } from "@/components/deal-document-workspace";
 import { DealShipmentRegisterLink } from "@/components/deal-document-register";
+import { InvoiceCancellation } from "@/components/erp/invoice-cancellation";
 import { notFound } from "next/navigation";
 import { DealBoardBackLink } from "@/components/kanban/deal-board-back-link";
 import { AppShell } from "@/components/app-shell";
@@ -28,7 +29,10 @@ import { SourceTag } from "@/components/source-tag";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { LOSS_REASONS } from "@/lib/board";
 import { fetchDealDetail } from "@/lib/api";
+import { backendAuthHeaders } from "@/lib/auth-headers-server";
 import { formatNextStep } from "@/lib/format";
+import { fetchInstanceOrganizationServer } from "@/lib/instance-organization-server";
+import { cancellationContext } from "@/lib/invoice-cancellation-api";
 import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-server";
 import { PROGRESSION_STAGES, STAGE_BY_ID, type SalesStage } from "@/lib/sales-stages";
 import type { DealDetail } from "@/lib/types";
@@ -43,7 +47,29 @@ export default async function DealDetailPage({ params, searchParams }: { params:
   const token = (await currentAccessToken()) ?? undefined;
   const username = await currentDevUsername();
   const d = await fetchDealDetail(id, roles, token, username);
-  if (!d) notFound();
+  if (!d) {
+    if (!positive(id) || !documentOrg || !documentId) notFound();
+    const scope = { org: Number(documentOrg), deal: Number(id), document: documentId };
+    const headers = await backendAuthHeaders(roles);
+    const organization = await fetchInstanceOrganizationServer(headers).catch(() => null);
+    if (organization?.id !== scope.org) notFound();
+
+    const backend = process.env.BACKEND_URL ?? "http://127.0.0.1:8000";
+    const context = await fetch(
+      `${backend}/sales/organizations/${scope.org}/deals/${scope.deal}/invoices/${scope.document}/cancellation-context`,
+      { cache: "no-store", headers },
+    ).then(response => response.ok ? response.json() : null).catch(() => null);
+    const invoice = cancellationContext(scope, context);
+    if (!invoice) notFound();
+
+    return (
+      <AppShell crumbs={["ERP", "Бухгалтерия", "Аннулирование счёта"]}>
+        <div className="flex-1 overflow-y-auto p-3 sm:p-5" id="document-register">
+          <InvoiceCancellation scope={scope} identity={invoice.identity} alreadyCancelled={invoice.cancelled} />
+        </div>
+      </AppShell>
+    );
+  }
   // Активная стадия — из бэка (DealDetail.stage.idx); fallback 0 при отсутствии стадии.
   const stages = d.tenderStages ?? PROGRESSION_STAGES;
   const stageIdx = d.stage?.idx ?? (d.funnelCode === "tenders" ? -1 : 0);
