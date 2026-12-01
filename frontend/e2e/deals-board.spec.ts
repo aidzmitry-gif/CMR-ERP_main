@@ -41,6 +41,19 @@ test.describe("deals board", () => {
     expect(deal.owner_id).toBe(2901);
     expect(deal.counterparty_id).toBe((await counterparty.json()).id);
     await expect(form).not.toBeVisible();
+
+    // The qualification stage requires a CRM contact and a dated next step.
+    expect(deal.crm_client_id).toBeGreaterThan(0);
+    const contact = await page.request.post(`/api/sales/clients/${deal.crm_client_id}/contacts`, { data: {
+      full_name: "Контрольный контакт E2E", request_key: `contact-${number}`,
+    } });
+    expect(contact.status(), await contact.text()).toBe(201);
+    const nextStep = await page.request.patch(`/api/sales/deals/${deal.id}`, { data: {
+      next_step: "Уточнить потребность", next_step_at: new Date(Date.now() + 86_400_000).toISOString(),
+    } });
+    expect(nextStep.ok(), await nextStep.text()).toBeTruthy();
+    await page.reload();
+    await expect(page.getByTestId("deals-client-ready")).toBeVisible();
     await page.getByPlaceholder("Поиск сделок...").fill(number);
 
     // ПЕРВАЯ карточка в new — у верха колонки; qual-дропзона тоже видна в этом viewport.

@@ -125,7 +125,7 @@ async def test_register_exposes_verified_internal_shipment_acts_without_calling_
     deals, ids, _ = await seed(db, book, client)
 
     class ShipmentRegister:
-        async def invoice_shipments_register(self, session, organization_id, document_ids):
+        async def invoice_shipments_register(self, session, organization_id, document_ids, *, original_reader=None):
             assert organization_id == book[0] and document_ids == [ids[0], ids[1], ids[4]]
             return {"status": "internal_acts_only", "tn_ttn_status": "not_certified", "items": [{
                 "act_id": 71, "document_id": ids[0], "document_version": 1,

@@ -163,7 +163,7 @@ async def test_client_register_exposes_only_internal_shipment_evidence(db, book,
     await claim(client, book[0], deals[0], cps[0])
 
     class ShipmentRegister:
-        async def invoice_shipments_register(self, session, organization_id, document_ids):
+        async def invoice_shipments_register(self, session, organization_id, document_ids, *, original_reader=None):
             assert organization_id == book[0] and document_ids == [docs[0]]
             return {"status": "internal_acts_only", "tn_ttn_status": "not_certified", "items": [{
                 "act_id": 72, "document_id": docs[0], "document_version": 1,

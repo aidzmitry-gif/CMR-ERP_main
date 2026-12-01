@@ -40,8 +40,8 @@ async def main():
         raise ValueError("Invalid synthetic actor or deal")
     db = Database(SimpleNamespace(database_url=URL.create(
         "sqlite+aiosqlite", database=str(path)).render_as_string(hide_password=False)))
-    db.init_engine()
     try:
+        await db.connect()
         async with db.session_factory() as session:
             deal = await session.get(Deal, deal_id)
             if not deal or not deal.number.startswith(("OUTCOME-stock-", "OUTCOME-on_order-")) or deal.owner_id != 2901:
