@@ -1159,9 +1159,10 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
 
   const currentSection = accountingSections.find((section) =>
     section.pages.some((page) => page.id === tab) || section.hiddenTabs?.includes(tab)) ?? accountingSections[0];
+  const quarterDeepLink = Boolean(suggestedQuarter && tab === "quarter-closing");
 
-  return <div className="min-w-0 w-full space-y-5 p-6 lg:pr-24 text-ink">
-    <header><h1 className="text-2xl font-semibold">Бухгалтерия</h1><p className="mt-1 text-sm text-muted">Проводки и регистры по каждому юридическому лицу. Суммы в BYN.</p></header>
+  return <div className={`min-w-0 w-full space-y-5 p-6 text-ink lg:pr-24 ${quarterDeepLink ? "max-sm:space-y-3 max-sm:px-3" : ""}`}>
+    <header className={quarterDeepLink ? "max-sm:sr-only" : undefined}><h1 className="text-2xl font-semibold">Бухгалтерия</h1><p className="mt-1 text-sm text-muted">Проводки и регистры по каждому юридическому лицу. Суммы в BYN.</p></header>
     {error && <div role="alert" className="rounded-xl border border-red-300 bg-surface p-3 text-red-700">{error}</div>}
     {manualCreateRecovery.status === "pending" && <section role="status" aria-label="Восстановление создания справки" className="space-y-2 rounded-xl border border-amber-300 bg-surface p-3 text-sm"><p className="font-semibold">Результат создания справки неизвестен · организация {manualCreateRecovery.journal.organization_id}</p><p>Создание и сохранение новой справки заблокированы. Повтор отправит сохранённые ключ и тело команды (digest {manualCreateRecovery.journal.reviewed_digest}).</p><Button variant="secondary" disabled={locked} onClick={() => void retryManualCreate()}>Повторить создание справки</Button></section>}
     {manualCreateRecovery.status === "blocked" && <section role="alert" aria-label="Создание справки заблокировано" className="rounded-xl border border-red-300 bg-surface p-3 text-sm text-red-700">{manualCreateRecovery.reason} Журнал не очищен автоматически.</section>}
@@ -1175,8 +1176,8 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
     <nav aria-label="Разделы бухгалтерии" className="flex flex-wrap gap-2">{accountingSections.map((section) =>
       <Button key={section.id} disabled={locked} aria-pressed={currentSection.id === section.id} variant={currentSection.id === section.id ? "primary" : "secondary"} onClick={() => { if (section.pages[0].id !== tab && !confirmDiscard()) return; setVatReview(undefined); if (section.id === "closing") setControlSection("periods"); setTab(section.pages[0].id); }}>{section.label}</Button>
     )}</nav>
-    {currentSection.pages.length > 1 && <nav aria-label={`Страницы раздела ${currentSection.label}`} className="flex flex-wrap gap-2 rounded-xl border border-line bg-surface p-3">{currentSection.pages.map((page) =>
-      <Button key={page.id} disabled={locked} aria-pressed={tab === page.id} variant={tab === page.id ? "primary" : "secondary"} onClick={() => { if (page.id !== tab && !confirmDiscard()) return; setVatReview(undefined); setTab(page.id); }}>{page.label}</Button>
+    {currentSection.pages.length > 1 && <nav aria-label={`Страницы раздела ${currentSection.label}`} className={`gap-2 rounded-xl border border-line bg-surface p-3 ${quarterDeepLink ? "grid grid-cols-2 sm:flex sm:flex-wrap" : "flex flex-wrap"}`}>{currentSection.pages.map((page) =>
+      <Button key={page.id} className={quarterDeepLink ? "max-sm:whitespace-normal max-sm:leading-tight max-sm:px-2" : undefined} disabled={locked} aria-pressed={tab === page.id} variant={tab === page.id ? "primary" : "secondary"} onClick={() => { if (page.id !== tab && !confirmDiscard()) return; setVatReview(undefined); setTab(page.id); }}>{page.label}</Button>
     )}</nav>}
     {tab === "expenses" && <ExpenseControl org={org} onEntry={(id) => void openEntry(id)} />}
     {tab === "crm-sales" && <section aria-label="Продажи из CRM" className="space-y-3 rounded-xl border border-line bg-surface p-4"><h2 className="font-semibold">Продажа через сделку и отгрузку</h2><p>Счёт и резерв создаются в CRM, товар отгружается со склада по акту. Проводки выручки, НДС и себестоимости бухгалтер готовит по этому акту в очереди документов. Повторно вводить продажу здесь не нужно.</p><div className="flex flex-wrap gap-3"><Link className="text-accent underline" href="/crm/deals">Открыть сделки CRM</Link><Button variant="secondary" disabled={!org} onClick={() => { setControlSection("inbox"); setTab("controls"); }}>Отгрузки, ожидающие проводок</Button></div></section>}
