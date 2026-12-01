@@ -1,3 +1,15 @@
+import { serverStepInstant } from "@/lib/board";
+
+export function formatMinskDeadline(raw: string, withYear = false): string {
+  const instant = serverStepInstant(raw);
+  if (instant === null) return "";
+  const display = new Date(instant).toLocaleString("ru-RU", {
+    timeZone: "Europe/Minsk", day: "2-digit", month: "2-digit",
+    year: withYear ? "numeric" : undefined, hour: "2-digit", minute: "2-digit",
+  });
+  return `${display} (Минск)`;
+}
+
 export function formatMoney(value: number): string {
   return new Intl.NumberFormat("ru-RU").format(value) + " ₽";
 }

@@ -1008,3 +1008,10 @@ export function serverStepInstant(raw: string): number | null {
   const parsed = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? raw : `${raw}Z`);
   return Number.isFinite(parsed) ? parsed : null;
 }
+
+export function minskWallFromInstant(raw: string): string | null {
+  const instant = serverStepInstant(raw);
+  if (instant === null) return null;
+  const [year, month, day, hour, minute, second] = minskParts(instant);
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}T${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}:${String(second).padStart(2, "0")}`;
+}

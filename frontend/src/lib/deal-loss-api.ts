@@ -2,6 +2,7 @@
 export type LossState = "pending" | "finalized" | "withdrawn";
 export type LossScope = { deal: number; org: number; principal: string };
 export type LossContext = { deal_id: number; principal: string; organization_id: number | null;
+  confirmed_deal_label?: string | null;
   organization: { id: number; name: string; unp: string } | null; mapping_required: boolean;
   funnel: string; stage: string; lost_stage: string | null; pending_request_id: string | null;
   latest_request_id: string | null; latest_request_state: LossState | null };
@@ -10,10 +11,20 @@ export type InvoiceIdentity = { id: number; deal_id: number; kind: "invoice"; ve
 export type LossSnapshot = { funnel: string; stage: string; lost_stage: string | null; invoices: InvoiceIdentity[] };
 export type InvoiceProgress = { document_id: number; status: string; reserve_status: string; ready?: boolean;
   blockers?: string[]; money?: { state: string; digest: string; received: string; refunded: string } };
+export type DealLossBlocker =
+  | { code: "open_receivable"; document_id: number; currency: string; amount: string }
+  | { code: "receivable_requires_review"; document_id: number }
+  | { code: "shipment_observed" | "delivery_requires_review" }
+  | { code: "required_deal_fields"; message: string };
 export type LossPreview = { organization_id: number; deal_id: number; snapshot: LossSnapshot;
-  composition_digest: string; pending_request_id: string | null; invoices: InvoiceProgress[] };
+  composition_digest: string; pending_request_id: string | null; invoices: InvoiceProgress[]; deal_blockers?: DealLossBlocker[] };
+export type WorkLossIdentity = {
+  installation_revision: number;
+  principal: string;
+  draft?: { work_day: string; revision: number };
+};
 export type RequestBody = { organization_id: number; request_key: string; expected_composition_digest: string;
-  reason_code: string; comment: string | null; finalize_if_empty: boolean };
+  reason_code: string; comment: string | null; finalize_if_empty: boolean; work?: WorkLossIdentity };
 export type ResolveBody = { request_key: string; expected_request_digest: string; evidence: string };
 export type LossResolution = { resolution_id: string; request_id: string; action: "finalized" | "withdrawn";
   command: ResolveBody; command_hash: string; digest: string; actor: string; snapshot: {
@@ -21,7 +32,7 @@ export type LossResolution = { resolution_id: string; request_id: string; action
     funnel: string; composition: InvoiceIdentity[]; invoices: InvoiceProgress[] } };
 export type LossRecord = { request_id: string; request_digest: string; state: LossState; organization_id: number;
   deal_id: number; command: RequestBody; command_hash: string; snapshot: LossSnapshot; actor: string;
-  resolution: LossResolution | null; invoices?: InvoiceProgress[]; ready_to_finalize?: boolean };
+  resolution: LossResolution | null; invoices?: InvoiceProgress[]; ready_to_finalize?: boolean; deal_blockers?: DealLossBlocker[] };
 export type LossAttempt = { version: 1; scope: LossScope; nonce: string; kind: "request" | "finalize" | "withdraw";
   requestId: string; body: string; hash: string; outcome: "pending" | "uncertain" | "rejected" | "done" };
 export type Journal = { raw: string | null; attempt: LossAttempt | null };
@@ -68,12 +79,14 @@ export async function fetchLossContext(deal: string | number): Promise<LossConte
   if (!id(Number(deal))) invalid();
   const v = await request(`/api/sales/deals/${deal}/loss-context`);
   if (!obj(v) || v.deal_id !== Number(deal) || !str(v.principal) || !nilId(v.organization_id)
+    || !(v.confirmed_deal_label === undefined || v.confirmed_deal_label === null || str(v.confirmed_deal_label))
     || typeof v.mapping_required !== "boolean" || !str(v.funnel) || !str(v.stage)
     || !(v.lost_stage === null || str(v.lost_stage)) || !nilUuid(v.pending_request_id) || !nilUuid(v.latest_request_id)
     || !(v.latest_request_state === null || state(v.latest_request_state))) invalid();
   if (v.mapping_required ? v.organization_id !== null || v.organization !== null
     : !obj(v.organization) || !id(v.organization_id) || v.organization.id !== v.organization_id
       || !str(v.organization.name) || typeof v.organization.unp !== "string") invalid();
+  if (v.mapping_required && str(v.confirmed_deal_label)) invalid();
   return v as unknown as LossContext;
 }
 export async function requireScope(scope: LossScope) {
@@ -98,15 +111,41 @@ function invoiceRows(v: unknown, ids?: InvoiceIdentity[]): v is InvoiceProgress[
       && typeof r.money.received === "string" && typeof r.money.refunded === "string"))
     && (!ids || v.length === ids.length && v.every((r, i) => r.document_id === ids[i].id));
 }
-export async function fetchLossPreview(scope: LossScope): Promise<LossPreview> {
-  const v = await request(`${prefix(scope)}/loss-preview`);
+function validDealBlockers(value: unknown, invoices: InvoiceIdentity[]): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  const ids = new Set(invoices.map(invoice => invoice.id));
+  return value.every(blocker => {
+    if (!obj(blocker)) return false;
+    if (blocker.code === "required_deal_fields") return str(blocker.message);
+    if (blocker.code === "shipment_observed" || blocker.code === "delivery_requires_review") return true;
+    if (!id(blocker.document_id) || !ids.has(blocker.document_id)) return false;
+    if (blocker.code === "receivable_requires_review") return true;
+    return blocker.code === "open_receivable" && typeof blocker.currency === "string" && /^[A-Z]{3}$/.test(blocker.currency)
+      && typeof blocker.amount === "string" && /^\d+\.\d{2}$/.test(blocker.amount) && /[1-9]/.test(blocker.amount);
+  });
+}
+export async function fetchLossPreview(scope: LossScope, work = false): Promise<LossPreview> {
+  const v = await request(`${prefix(scope)}/loss-preview${work ? "?work=true" : ""}`);
   if (!obj(v) || v.organization_id !== scope.org || v.deal_id !== scope.deal || !snapshot(v.snapshot, scope.deal)
     || !digest(v.composition_digest) || await hash(v.snapshot) !== v.composition_digest
-    || !nilUuid(v.pending_request_id) || !invoiceRows(v.invoices, v.snapshot.invoices)) invalid();
+    || !nilUuid(v.pending_request_id) || !invoiceRows(v.invoices, v.snapshot.invoices)
+    || !validDealBlockers(v.deal_blockers, v.snapshot.invoices)) invalid();
   return v as unknown as LossPreview;
 }
 function requestBody(v: unknown, scope: LossScope): v is RequestBody {
-  return obj(v) && Object.keys(v).sort().join() === "comment,expected_composition_digest,finalize_if_empty,organization_id,reason_code,request_key"
+  const keys = "comment,expected_composition_digest,finalize_if_empty,organization_id,reason_code,request_key";
+  return obj(v) && (
+    v.work === undefined ? Object.keys(v).sort().join() === keys
+      : Object.keys(v).sort().join() === `${keys},work`
+        && obj(v.work) && (v.work.draft === undefined ? Object.keys(v.work).sort().join() === "installation_revision,principal"
+          : Object.keys(v.work).sort().join() === "draft,installation_revision,principal"
+            && obj(v.work.draft) && Object.keys(v.work.draft).sort().join() === "revision,work_day"
+            && id(v.work.draft.revision) && typeof v.work.draft.work_day === "string"
+            && /^\d{4}-\d{2}-\d{2}$/.test(v.work.draft.work_day))
+        && id(v.work.installation_revision) && typeof v.work.principal === "string"
+        && /^app_user:[1-9][0-9]*$/.test(v.work.principal) && v.finalize_if_empty === true
+  )
     && v.organization_id === scope.org && uuid(v.request_key) && digest(v.expected_composition_digest)
     && str(v.reason_code) && v.reason_code === v.reason_code.trim() && v.reason_code.length <= 128
     && (v.comment === null || typeof v.comment === "string" && v.comment === v.comment.trim() && v.comment.length <= 2000)
@@ -142,12 +181,14 @@ export async function validateRecord(v: unknown, scope: LossScope): Promise<Loss
   if (await hash({ id: v.request_id, organization_id: v.organization_id, deal_id: v.deal_id, command: v.command,
     command_hash: v.command_hash, snapshot: v.snapshot, actor: v.actor }) !== v.request_digest) invalid();
   if (v.state === "pending" ? v.resolution !== null : !v.resolution) invalid();
+  if (v.command.work && (v.state !== "finalized" || !obj(v.resolution) || v.resolution.resolution_id !== v.request_id)) invalid();
   const result = v as unknown as LossRecord;
   if (v.resolution) {
     result.resolution = await validateResolution(v.resolution, scope, result);
     if (result.resolution.action !== v.state) invalid();
   }
   if (v.invoices !== undefined && !invoiceRows(v.invoices, result.snapshot.invoices)) invalid();
+  if (!validDealBlockers(v.deal_blockers, result.snapshot.invoices) || v.ready_to_finalize && result.deal_blockers?.length) invalid();
   if (v.ready_to_finalize !== undefined && (typeof v.ready_to_finalize !== "boolean"
     || v.ready_to_finalize && (v.state !== "pending" || !result.invoices?.every(r => r.ready === true && r.blockers?.length === 0)))) invalid();
   return result;
@@ -234,7 +275,7 @@ export async function recoverLoss(journal: Journal): Promise<{ journal: Journal;
   await requireScope(a.scope);
   return { journal: cas(a.scope, journal.raw, { ...a, outcome: "done" }), record };
 }
-/** Check exact current funnel semantics before any board mutation. */
+/** Check pending refusal and, for a move, the current target-stage semantics. */
 export async function lossGate(deal: string, target: string): Promise<boolean> {
   const ctx = await fetchLossContext(deal);
   if (ctx.pending_request_id || ctx.lost_stage === target) return true;

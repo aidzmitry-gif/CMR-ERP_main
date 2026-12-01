@@ -31,7 +31,7 @@ import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-
 import { PROGRESSION_STAGES, STAGE_BY_ID } from "@/lib/sales-stages";
 import type { DealDetail } from "@/lib/types";
 
-export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string }> }) {
+export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string; workReturn?: string }> }) {
   const { id } = await params;
   const query = await searchParams ?? {};
   const positive = (v: unknown): v is string => typeof v === "string" && /^[1-9]\d*$/.test(v) && Number.isSafeInteger(Number(v));
@@ -49,7 +49,7 @@ export default async function DealDetailPage({ params, searchParams }: { params:
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
       <div className="flex-1 overflow-y-auto bg-canvas text-ink">
         <div className="mx-auto max-w-[1280px] px-[22px] pb-10 pt-[18px]">
-        <DealBoardBackLink dealId={id} token={query.boardReturn} />
+        <DealBoardBackLink dealId={id} token={query.boardReturn} workToken={query.workReturn} />
 
         {/* ── ШАПКА ── */}
         <Card className="mb-3.5 px-[18px] py-[13px]">

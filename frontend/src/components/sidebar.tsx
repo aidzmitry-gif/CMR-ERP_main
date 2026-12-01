@@ -59,6 +59,7 @@ const MODULES: ModuleItem[] = [
     href: "/crm/deals",
     sub: [
       { label: "Продажи", href: "/crm/sales" },
+      { label: "Моя работа", href: "/crm/work" },
       { label: "Лиды", href: "/crm/leads" },
       { label: "Клиенты", href: "/crm/clients" },
       { label: "Контакты", href: "/crm/contacts" },

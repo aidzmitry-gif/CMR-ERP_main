@@ -182,6 +182,6 @@ it("publishes finalized history even when a new monetary preview is unavailable"
   fireEvent.change(screen.getByLabelText("Основание завершения или отзыва"), { target: { value: "Проверено" } });
   fireEvent.click(screen.getByRole("button", { name: "Завершить отказ" }));
   await waitFor(() => expect(done).toHaveBeenCalledOnce());
-  expect(screen.getByText(/отказ завершён/)).toBeInTheDocument();
+  expect(screen.getByText(/отказ завершён/i)).toBeInTheDocument();
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith("loss-preview"))).toHaveLength(1);
 });
