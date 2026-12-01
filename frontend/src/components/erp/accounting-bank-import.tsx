@@ -7,6 +7,7 @@ import { Input, Select } from "@/components/ui/input";
 import { AccountingBankMapping } from "./accounting-bank-mapping";
 import { AccountingBankStatementSource } from "./accounting-bank-statement-source";
 import { AccountingBankStatementCsv } from "./accounting-bank-statement-csv";
+import { AccountingBynReceipts, type BynReceiptRow } from "./accounting-byn-receipts";
 
 type Account = { id: number; code: string; title: string; cash: boolean; category: string; valid_from?: string; required_dimensions: string[] };
 type Snapshot = {
@@ -30,6 +31,7 @@ type Candidate = {
   binding_status: "unbound" | "own" | "other";
   imported: boolean;
   entry_id: number | null;
+  byn_allocation?: BynReceiptRow["byn_allocation"];
 };
 type Preview = {
   organization_id: number;
@@ -96,6 +98,11 @@ export function AccountingBankImport({ org, accounts, policyId, date, onDate, on
   const selected = prepared ? { source_snapshot: prepared.preview.source_snapshot, source_digest: String(prepared.command.source_digest),
     binding_status: "own" as const, imported: false, entry_id: null }
     : candidates.find((candidate) => candidate.source_snapshot.transaction_id === selectedId) ?? null;
+  const isBynReceipt = ({ source_snapshot: row, binding_status, source_digest }: Candidate) =>
+    binding_status === "own" && Boolean(source_digest) && row.direction === "receipt" && row.currency === "BYN"
+    && Boolean(row.source_provider) && Boolean(row.occurred_on) && Number(row.amount) > 0;
+  const bynReceipts = candidates.filter(isBynReceipt);
+  const otherCandidates = candidates.filter(candidate => !isBynReceipt(candidate));
   const rule = rules.find(r => r.key === ruleKey && r.direction === selected?.source_snapshot.direction);
   const effectiveSettlement = manual ? settlementAccount : rule?.settlement_account ?? "";
   const effectiveActivity = manual ? cashActivity : rule?.cash_activity ?? "";
@@ -279,6 +286,12 @@ export function AccountingBankImport({ org, accounts, policyId, date, onDate, on
     {notice && <p role="status" className="text-money">{notice}</p>}
     <AccountingBankStatementSource key={`source-${org}`} org={org} disabled={busy || !!prepared} onImported={load} />
     <AccountingBankStatementCsv key={`csv-${org}`} org={org} disabled={busy || !!prepared} onImported={load} />
+    <AccountingBynReceipts key={`receipt-${org}`} org={org} rows={bynReceipts} disabled={busy || !!prepared}
+      onOther={id => {
+        const row = bynReceipts.find(candidate => candidate.source_snapshot.transaction_id === id);
+        if (row) select(row);
+      }}
+      onPosted={() => { void load(); postedCallback.current(); }} onEntry={onEntry} />
     {!prepared && <AccountingBankMapping key={org} org={org} accounts={accounts} onChanged={() => { mappingRequest.current += 1; setSelectedId(null); setPreview(null); setPrepared(null); setMappingLocked(false); setMappingError(""); void load(); }} />}
     <div className="flex items-end gap-3">
       <label className="text-sm">Дата отражения<Input aria-label="Дата отражения импорта" type="date" value={String(prepared?.command.posting_date ?? date)} disabled={busy || !!prepared} onChange={(event) => { setPreview(null); setPrepared(null); onDate(event.target.value); }} /></label>
@@ -289,7 +302,7 @@ export function AccountingBankImport({ org, accounts, policyId, date, onDate, on
     {!manual && !prepared && ruleError && <p role="alert">{ruleError}</p>}
     {loading && <p role="status">Загрузка очереди…</p>}
     {!loading && !candidates.length && <p className="rounded border border-line p-3 text-sm text-muted">Банковских строк пока нет.</p>}
-    {!!candidates.length && <div className="overflow-x-auto rounded border border-line"><table className="w-full text-left text-sm"><thead><tr className="border-b border-line text-muted"><th className="p-2">Дата / источник</th><th className="p-2">Контрагент и назначение</th><th className="p-2">Сумма</th><th className="p-2">Состояние</th><th className="p-2" /></tr></thead><tbody>{candidates.map((candidate) => {
+    {!!otherCandidates.length && <div className="overflow-x-auto rounded border border-line"><table className="w-full text-left text-sm"><thead><tr className="border-b border-line text-muted"><th className="p-2">Дата / источник</th><th className="p-2">Контрагент и назначение</th><th className="p-2">Сумма</th><th className="p-2">Состояние</th><th className="p-2" /></tr></thead><tbody>{otherCandidates.map((candidate) => {
       const source = candidate.source_snapshot;
       const eligible = source.currency === "BYN" && !!source.occurred_on && Number(source.amount) > 0;
       const state = candidate.imported ? `Проведено · № ${candidate.entry_id}` : candidate.binding_status === "own" ? "Привязано к юрлицу" : candidate.binding_status === "other" ? "Привязано к другому юрлицу" : "Нужна привязка";
