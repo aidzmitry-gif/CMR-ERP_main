@@ -3,6 +3,8 @@
 import clsx from "clsx";
 import { useMemo, useState } from "react";
 
+import { WmsReturnIntake } from "@/components/erp/wms-return-intake";
+import { Button } from "@/components/ui/button";
 import { formatNumber } from "@/lib/format";
 import {
   fetchTasks,
@@ -16,6 +18,7 @@ const KIND_TABS = [
   { id: "", label: "Все" },
   { id: "putaway", label: "Размещение" },
   { id: "pick", label: "Подбор" },
+  { id: "return-intake", label: "Возвраты" },
 ];
 const STATUS_STYLES: Record<string, string> = {
   open: "bg-amber-50 text-amber-600",
@@ -30,6 +33,7 @@ export function WmsTasks({ initial }: { initial: WmsTask[] }) {
   const [toLoc, setToLoc] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [activeReturn, setActiveReturn] = useState<number>();
 
   async function refresh() {
     setTasks(await fetchTasks());
@@ -53,22 +57,23 @@ export function WmsTasks({ initial }: { initial: WmsTask[] }) {
   }
 
   const rows = useMemo(
-    () => tasks.filter((t) => (!kind || t.kind === kind)),
+    () => tasks.filter((t) => t.kind !== "return-intake" && (!kind || t.kind === kind)),
     [tasks, kind],
   );
+  const returns = tasks.filter(task => task.kind === "return-intake");
 
   return (
-    <div className="min-w-0 w-0 flex-1 overflow-auto p-6 lg:pr-24">
+    <div className="min-w-0 w-0 flex-1 overflow-auto p-3 sm:p-6 lg:pr-24">
       {error && <p role="alert" className="mb-4 text-sm text-red-700">{error}</p>}
       <button onClick={() => void reload()} disabled={busy} className="mb-3 rounded-lg border border-line px-3 py-2 text-sm">Обновить задания</button>
-      <p className="text-sm text-muted">
+      {kind !== "return-intake" && <p className="text-sm text-muted">
         Задачи кладовщику. Завершение размещения перемещает товар в постоянную ячейку,
         завершение подбора списывает со склада (движение расхода).
-      </p>
+      </p>}
 
-      <div className="mt-4 inline-flex rounded-lg border border-line bg-sunken p-1">
+      <div className="mt-4 inline-flex flex-wrap rounded-lg border border-line bg-sunken p-1">
         {KIND_TABS.map((k) => (
-          <button key={k.id} onClick={() => setKind(k.id)}
+          <button key={k.id} onClick={() => setKind(k.id)} aria-pressed={kind === k.id}
             className={clsx("rounded-md px-3 py-1.5 text-sm font-medium",
               kind === k.id ? "bg-surface text-accent-ink shadow-sm" : "text-muted")}>
             {k.label}
@@ -76,7 +81,24 @@ export function WmsTasks({ initial }: { initial: WmsTask[] }) {
         ))}
       </div>
 
-      <div className="mt-3 overflow-hidden rounded-xl border border-line bg-surface">
+      {(!kind || kind === "return-intake") && <div className="mt-3 space-y-2">
+        {kind === "return-intake" && !returns.length && <p className="text-sm text-muted">Задач по возвратам нет.</p>}
+        {returns.map(task => <article key={task.id} aria-label={`Задача возврата № ${task.id}`}
+          className="rounded-xl border border-line bg-surface">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 sm:px-4">
+            <div>
+              <p className="text-sm font-semibold">Возврат клиента · задача № {task.id}</p>
+              <p className="text-sm text-muted">{task.warehouse} · Юрлицо № {task.organization_id} · {taskStatusLabel(task.status)}</p>
+            </div>
+            <Button variant="secondary" aria-expanded={activeReturn === task.id}
+              onClick={() => setActiveReturn(current => current === task.id ? undefined : task.id)}>
+              {activeReturn === task.id ? "Свернуть" : task.status === "done" ? "Открыть результат" : "Открыть приёмку возврата"}
+            </Button>
+          </div>
+          {activeReturn === task.id && <WmsReturnIntake task={task} onReceived={() => void reload()} />}
+        </article>)}
+      </div>}
+      {kind !== "return-intake" && (kind || rows.length > 0 || returns.length === 0) && <div className="mt-3 overflow-x-auto rounded-xl border border-line bg-surface">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-line text-left text-xs uppercase tracking-wide text-muted">
@@ -139,7 +161,7 @@ export function WmsTasks({ initial }: { initial: WmsTask[] }) {
             })}
           </tbody>
         </table>
-      </div>
+      </div>}
     </div>
   );
 }

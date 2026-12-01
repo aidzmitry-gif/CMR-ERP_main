@@ -8,7 +8,7 @@ export default async function WmsTasksPage() {
   const role = await currentRole();
   const tasks = await fetchTasksServer(role, await backendAuthHeaders(role));
   return (
-    <AppShell crumbs={["ERP", "Склад", "Задачи (подбор/размещение)"]}>
+    <AppShell crumbs={["ERP", "Склад", "Задачи"]}>
       <WmsTasks initial={tasks} />
     </AppShell>
   );

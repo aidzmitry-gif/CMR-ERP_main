@@ -212,4 +212,63 @@ describe("WmsTasks", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
     expect(wms.patchTask).not.toHaveBeenCalled();
   });
+
+  it("opens the original shipment from its return task and reads the saved receipt after a lost response", async () => {
+    const source = "e941a3e6-d2e1-4de5-8af1-c4b92de4e4e6";
+    const task = { ...tasks[0], id: 8, organization_id: 3, kind: "return-intake", doc_ref: source };
+    const prefix = `/api/wms/organizations/3/shipments/${source}`;
+    const lot = {
+      line_source: "line-5", lot: "LOT-A", receipt_line_id: 5, warehouse_id: 4, warehouse: "Минск",
+      sku_code: "SKU-001", shipped_quantity: "4", maximum_receivable_quantity: "4",
+      previous_native_received_quantity: "0", documentary_legacy_return_quantity: "0", eligible_to_receive: true,
+    };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+      organization_id: 3, source_key: source, act_id: 17, act_digest: "act-digest", post_eligible: true,
+      latest_intake_id: null, baseline: { record_id: 19, record_digest: "baseline-digest" },
+      lots: [lot, { ...lot, warehouse: "Брест", warehouse_id: 5, lot: "LOT-B" }],
+    })).mockRejectedValueOnce(new TypeError("Connection lost"));
+    try {
+      render(<WmsTasks initial={[task]} />);
+      fireEvent.click(screen.getByRole("button", { name: "Возвраты" }));
+      expect(screen.queryByRole("button", { name: "Завершить" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Открыть приёмку возврата" }));
+      expect(await screen.findByText("Исходный акт WMS № 17 · Минск")).toBeVisible();
+      expect(screen.queryByText(/LOT-B/)).not.toBeInTheDocument();
+      expect(fetch).toHaveBeenNthCalledWith(1, `${prefix}/return-intake-basis`, expect.objectContaining({ cache: "no-store" }));
+
+      const quantity = screen.getByLabelText("Сколько приняли");
+      const submit = screen.getByRole("button", { name: "Принять на проверку" });
+      fireEvent.change(screen.getByLabelText("Документ от покупателя"), { target: { value: "ТН № 45" } });
+      fireEvent.change(screen.getByLabelText("Ярлык места хранения до проверки"), { target: { value: "Р-01" } });
+      fireEvent.change(quantity, { target: { value: "5" } });
+      expect(submit).toBeDisabled();
+      fireEvent.change(quantity, { target: { value: "2" } });
+      fireEvent.click(submit);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Проверьте, сохранилась ли приёмка");
+
+      const [url, options] = fetch.mock.calls[1];
+      expect(url).toBe(`${prefix}/return-intakes?task_id=8`);
+      expect(options?.method).toBe("POST");
+      const command = JSON.parse(String(options?.body));
+      expect(command).toMatchObject({
+        act_digest: "act-digest", warehouse_id: 4, evidence_refs: ["ТН № 45"], baseline_record_id: 19,
+        lots: [{ line_source: "line-5", lot: "LOT-A", receipt_line_id: 5, accepted_quantity: "2" }],
+      });
+
+      const saved = { receipt: {
+        receipt_id: 20, source_key: source, request_key: command.request_key, act_id: 17,
+        warehouse: "Минск", custody_reference: "Р-01",
+        lines: [{ sku_code: "SKU-001", lot: "LOT-A", receipt_line_id: 5, accepted_quantity: "2" }],
+      } };
+      asMock(wms.fetchTasks).mockResolvedValue([{ ...task, status: "done", note: `received/${command.request_key}` }]);
+      fetch.mockResolvedValueOnce(Response.json(saved)).mockResolvedValueOnce(Response.json(saved));
+      fireEvent.click(screen.getByRole("button", { name: "Проверить и завершить приёмку" }));
+      expect(await screen.findByText("Принято на проверку · запись № 20")).toBeVisible();
+      expect(fetch).toHaveBeenNthCalledWith(3, `${prefix}/return-intakes/${command.request_key}`, { cache: "no-store" });
+      expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+      expect(wms.patchTask).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
 });
