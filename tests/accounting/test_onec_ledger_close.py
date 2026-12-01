@@ -22,13 +22,14 @@ from modules.accounting.models import (
     Period,
     Policy,
 )
+from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
 
-def _quarter_source(unp, *, historical_vat=False):
+def _quarter_source(unp, *, historical_vat=False, historical_cash=False):
     deb = {"account": "41", "accountRef": "source-inventory", "dimensions": []}
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": []}
     for row in (deb, cr):
@@ -68,6 +69,18 @@ def _quarter_source(unp, *, historical_vat=False):
                 item[3] += 100
         positions.append({**positions[0], "accountCode": "18", "accountRef": "source-input-vat"})
         positions[1]["amountBynCents"] = -200
+    if historical_cash:
+        dims = [[str(uuid4()), label, str(uuid4())] for label in (BANK_DIMENSION, ARTICLE_DIMENSION)]
+        bank = {**deb, "account": "51", "accountRef": "source-bank", "dimensions": dims}
+        customer = {**cr, "account": "62.01", "accountRef": "source-customer"}
+        for side in (bank, customer):
+            accounts[side["accountRef"]] = {"Ref_Key": side["accountRef"], "Code": side["account"], "OffBalance": False}
+        ledger.append({"recorderType": "Document_ПоступлениеБезналичныхДенежныхСредств", "recorder": str(uuid4()),
+                       "line": 1, "period": "2026-07-26T00:00:00", "bynCents": 100,
+                       "sides": {"Dr": bank, "Cr": customer}})
+        for item in turnover:
+            if item[0] == "2026-07":
+                item[3] += 100
     return {
         "book": {"scope": {"authorizedUNP": unp, "through": "2026-09-30"},
                  "source": {"ledger": ledger, "accountMetaByRef": accounts, "monthDrCr": turnover}},
@@ -93,8 +106,38 @@ def _sales_register(posting):
     }
 
 
-@pytest.mark.parametrize("vat_case", ("no-vat", "missing-evidence", "historical-evidence"))
-async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, vat_case):  # noqa: F811
+def _cash_register(posting):
+    org_ref = str(uuid4())
+    bank_ref, article_ref = (row[2] for row in posting["sides"]["Dr"]["dimensions"])
+    row = {key: posting[key] for key in ("recorderType", "recorder", "line", "period", "bynCents")}
+    row.update(account="51", otherAccount="62.01", bankAccountRef=bank_ref, cashArticleRef=article_ref,
+               currencyRef=None, foreignAmount="0", side="Dr", **{"class": "bank_external_candidate"})
+    zero = dict.fromkeys(ACCOUNTS, 0)
+    closed = {**zero, "51": 100}
+    activities = {
+        month: {
+            "openingCents": zero if month == "2026-07" else closed,
+            "closingCents": closed,
+            "accounts": {code: {"creditCents": 0, "debitCents": 100 if (month, code) == ("2026-07", "51") else 0}
+                         for code in ACCOUNTS},
+        } for month in ("2026-07", "2026-08", "2026-09")
+    }
+    return {
+        "control": {"format": 1, "cashScope": ["51", "52"], "cashLegs": [row], "bridgeLines": [],
+                    "openingCashGroups": [], "monthly": activities},
+        "directory": {
+            "format": 1,
+            "bankCrosswalk": [{"ref": bank_ref, "owner": org_ref, "currency": str(uuid4()), "ledgerCurrencyRefs": [],
+                              "cardLedgerCode": "51", "sourceBookCode": "51", "comparison": "exact_source_ledger_account"}],
+            "articles": [{"ref": article_ref, "name": "Заказ клиента", "folder": False, "deleted": False,
+                          "movementKind": "СредстваПолученныеОтПокупателейИЗаказчиков"}],
+        },
+        "primary": {"format": 1, "documents": [], "linkedLineKeys": []},
+    }
+
+
+@pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "bank-cashflow"))
+async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
     unp = "123456789"
@@ -111,12 +154,14 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             normative_verified=True, approved_by="historical-reviewer",
         ))
         for code, category in (("41", "asset"), ("90.04.1", "expense"), ("84", "equity"),
-                               ("18", "asset"), ("90.02", "expense"), ("68.02.1", "liability")):
+                               ("18", "asset"), ("90.02", "expense"), ("68.02.1", "liability"),
+                               ("51", "asset"), ("62.01", "asset")):
             session.add(Account(
                 organization_id=org_id, code=code, valid_from=start, title=code, category=category, cash=False,
                 currency_tracking=False, quantity_tracking=False, required_dimensions=[], normative_ref="Fixture",
             ))
-    package = _quarter_source(unp, historical_vat=vat_case != "no-vat")
+    package = _quarter_source(unp, historical_vat=case in {"historical-evidence", "missing-evidence"},
+                              historical_cash=case == "bank-cashflow")
     digest = checksum(package)
     async with factory.begin() as session:
         source = await onec_ledger_intake.admit(session, org_id, package, digest)
@@ -125,7 +170,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
         booked = await onec_ledger_replay.book_source(session, org_id, key, digest, {})
 
-    if vat_case == "missing-evidence":
+    if case == "missing-evidence":
         with pytest.raises(service.AccountingError, match=r"output_vat_register \(1\), непроведённых"):
             async with factory.begin() as session:
                 await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
@@ -134,7 +179,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             assert not await session.scalar(select(Period.id).where(Period.organization_id == org_id, Period.closed))
         return
 
-    if vat_case == "historical-evidence":
+    if case == "historical-evidence":
         source_vat = _sales_register(package["book"]["source"]["ledger"][-1])
         sale = source_vat["registers"]["registers"]["sales"]["rows"][0]
         sale["НДС"] = "2.00"
@@ -145,25 +190,41 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         async with factory.begin() as session:
             vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
 
+    cash = None
+    if case == "bank-cashflow":
+        cash = _cash_register(package["book"]["source"]["ledger"][-1])
+        cash["control"]["cashLegs"][0]["bynCents"] = 200
+        with pytest.raises(service.AccountingError, match="Сверка денежных счетов"):
+            async with factory.begin() as session:
+                await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=cash)
+        cash["control"]["cashLegs"][0]["bynCents"] = 100
+
     async with factory.begin() as session:
-        closed = await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
+        closed = await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=cash)
     first = await api.get(closed["report_path"])
     assert first.status_code == 200 and first.json()["report"]["status"] == "closed_periods"
     assert first.headers["Cache-Control"] == "private, no-store"
     assert first.json()["months"][-1]["closing_balances_cents"] == {"41": 1600}
-    if vat_case == "historical-evidence":
+    if case == "historical-evidence":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         assert vat_receipt["signed_cents"] == {"output_accrual": 100}
         assert first.json()["report"]["statutory_certified"] is False
+    if case == "bank-cashflow":
+        cashflow = first.json()["report"]["historical_cashflow"]
+        assert cashflow["opening_cents"] == 0 and cashflow["closing_cents"] == 100
+        assert cashflow["activities"]["operating"] == {
+            "lines": 1, "net_cents": 100, "inflow_cents": 100, "outflow_cents": 0,
+        }
+        assert len(cashflow["details"]) == 1 and cashflow["details"][0]["line_id"] > 0
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     async with factory.begin() as session:
-        assert await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest) == closed
+        assert await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=cash) == closed
         assert await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org_id)) == booked["entries"] + 1
         periods = (await session.scalars(select(Period).where(Period.organization_id == org_id))).all()
         assert len(periods) == 3 and all(period.closed and period.closed_generation == period.generation for period in periods)
         with pytest.raises(service.AccountingError, match="новая сверка"):
             await onec_ledger_close.require_reopening_supported(session, org_id, "2026-08")
-        if vat_case == "historical-evidence":
+        if case == "historical-evidence":
             assert await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat) == vat_receipt
     assert (await api.get(closed["report_path"])).json() == first.json()

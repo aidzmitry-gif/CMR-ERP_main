@@ -4,7 +4,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import select
 
@@ -246,3 +246,29 @@ async def verified_lines(session, org_id, rows, through):
         if entries:
             raise service.AccountingError("В книге ERP есть лишняя историческая проводка.")
     return result
+
+
+async def bind_control_lines(session, org_id, through, source_digest, claims):
+    """Resolve source posting references to the original, already verified ERP lines."""
+    rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
+        Entry.organization_id == org_id, Entry.operation == OPERATION, Entry.posting_date <= through,
+    ).order_by(Entry.id, Line.id))).all()
+    verified = await verified_lines(session, org_id, rows, through)
+    target = {}
+    for entry, line in rows:
+        if entry.rule_version != RULE + source_digest:
+            continue
+        direction, amount, number, _, _ = verified[line.id]
+        key = (entry.source, number, direction, line.account_code, line.dimensions["onec_account"], int(amount * 100))
+        if key in target:
+            raise service.AccountingError("Неоднозначная строка книги ERP для регистра 1С.")
+        target[key] = (entry.id, line.id)
+    used = set()
+    for kind, recorder, line in claims:
+        key = (entry_source(kind, UUID(recorder), line["date"]), line["number"], SIDES[line["direction"]],
+               line["account"], line["account_ref"], line["cents"])
+        binding = target.get(key)
+        if binding is None or binding[1] in used:
+            raise service.AccountingError("Связь регистра 1С со строкой книги ERP не подтверждена.")
+        line["entry_id"], line["line_id"] = binding
+        used.add(binding[1])

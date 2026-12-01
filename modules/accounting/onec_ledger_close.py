@@ -110,19 +110,24 @@ async def saved_report(session, org_id, quarter, receipt_id):
     return None
 
 
-async def finalize(session, org_id, quarter, receipt_id, digest):
+async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_cash=None):
+    from modules.accounting.onec_cash_rehearsal import verified_report
     from modules.accounting.onec_vat_rehearsal import quarter_result
     from modules.accounting.quarter_closing import quarter_months
 
     receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
     await service.lock_organization(session, org_id)
+    cash_digest = checksum(historical_cash) if historical_cash is not None else None
     previous = (await session.scalars(select(Audit).where(
         Audit.organization_id == org_id, Audit.action == ACTION, Audit.actor == ACTOR,
         Audit.detail["quarter"].as_string() == quarter,
     ))).one_or_none()
     if previous is not None:
-        if previous.detail["snapshot"]["source_receipt_id"] != receipt_id or previous.detail["snapshot"]["source_digest"] != digest:
+        prior = previous.detail["snapshot"]
+        if prior["source_receipt_id"] != receipt_id or prior["source_digest"] != digest:
             raise service.AccountingError("Квартал уже закрыт по другому пакету 1С.")
+        if cash_digest is not None and prior.get("historical_cash_digest") != cash_digest:
+            raise service.AccountingError("Сохранённый отчёт относится к другому пакету движения денег 1С.")
         return _result(previous)
     months = quarter_months(quarter)
     start, last = (date.fromisoformat(month + "-01") for month in (months[0], months[-1]))
@@ -139,6 +144,9 @@ async def finalize(session, org_id, quarter, receipt_id, digest):
     checks = _monthly_checks(payload["book"]["source"], certificate, before, months)
     if before["pending_documents"] or len(before["opening_movements"]) != opening["control_totals"]["line_count"]:
         raise service.AccountingError("До закрытия нужно сверить начальные остатки и провести оставшиеся документы.")
+    cashflow = None
+    if historical_cash is not None:
+        cashflow = await verified_report(session, org_id, months, end, digest, payload, historical_cash, opening, before)
     periods = {row.month: row for row in await session.scalars(select(Period).where(
         Period.organization_id == org_id, Period.month.in_(months),
     ))}
@@ -170,6 +178,9 @@ async def finalize(session, org_id, quarter, receipt_id, digest):
                 )}}
     if historical_vat is not None:
         snapshot["report"]["historical_vat"] = historical_vat
+    if cashflow is not None:
+        snapshot["historical_cash_digest"] = cash_digest
+        snapshot["report"]["historical_cashflow"] = cashflow
     saved = Audit(organization_id=org_id, action=ACTION, actor=ACTOR, detail={
         "quarter": quarter, "through_month": months[-1], "snapshot": snapshot, "digest": checksum(snapshot),
     })

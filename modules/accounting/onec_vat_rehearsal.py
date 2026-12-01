@@ -4,13 +4,12 @@ from calendar import monthrange
 from collections import Counter
 from datetime import date
 from decimal import InvalidOperation
-from uuid import UUID
 
 from sqlalchemy import select
 
 from modules.accounting import onec_ledger_intake, onec_ledger_replay, onec_vat_source, service
 from modules.accounting.closing_commands import checksum
-from modules.accounting.models import Audit, Entry, Line, Period
+from modules.accounting.models import Audit, Period
 from modules.accounting.onec_cost_intake import is_fixture
 from modules.accounting.quarter_closing import quarter_months
 
@@ -73,7 +72,9 @@ async def register(session, org_id, quarter, source_receipt_id, source_digest, v
         )
     except (KeyError, TypeError, ValueError, InvalidOperation) as error:
         raise service.AccountingError("Регистры НДС 1С не прошли сверку с книгой.") from error
-    await _bind_ledger_lines(session, org_id, end, source_digest, snapshot["groups"])
+    claims = ((group["recorder_type"], group["recorder"], line)
+              for group in snapshot["groups"] for line in group["ledger_lines"])
+    await onec_ledger_replay.bind_control_lines(session, org_id, end, source_digest, claims)
     snapshot.update(organization_id=org_id, source_organization_ref=vat["organization_ref"],
                     book_receipt_id=source_receipt_id, book_digest=source_digest, vat_digest=incoming)
     record = Audit(organization_id=org_id, action=ACTION, actor=ACTOR, detail={
@@ -82,33 +83,6 @@ async def register(session, org_id, quarter, source_receipt_id, source_digest, v
     session.add(record)
     await session.flush()
     return _result(record)
-
-
-async def _bind_ledger_lines(session, org_id, end, source_digest, groups):
-    rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
-        Entry.organization_id == org_id, Entry.operation == onec_ledger_replay.OPERATION, Entry.posting_date <= end,
-    ).order_by(Entry.id, Line.id))).all()
-    verified = await onec_ledger_replay.verified_lines(session, org_id, rows, end)
-    target = {}
-    for entry, line in rows:
-        if entry.rule_version != onec_ledger_replay.RULE + source_digest:
-            continue
-        direction, amount, number, _, _ = verified[line.id]
-        key = (entry.source, number, direction, line.account_code, line.dimensions["onec_account"], int(amount * 100))
-        if key in target:
-            raise service.AccountingError("Неоднозначная строка книги ERP для регистра НДС.")
-        target[key] = (entry.id, line.id)
-    used = set()
-    for group in groups:
-        for line in group["ledger_lines"]:
-            key = (onec_ledger_replay.entry_source(group["recorder_type"], UUID(group["recorder"]), line["date"]),
-                   line["number"], onec_ledger_replay.SIDES[line["direction"]],
-                   line["account"], line["account_ref"], line["cents"])
-            binding = target.get(key)
-            if binding is None or binding[1] in used:
-                raise service.AccountingError("Связь регистра НДС 1С со строкой книги ERP не подтверждена.")
-            line["entry_id"], line["line_id"] = binding
-            used.add(binding[1])
 
 
 async def month_coverage(session, org_id, month):
