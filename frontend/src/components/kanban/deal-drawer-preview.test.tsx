@@ -111,12 +111,22 @@ describe("DealDrawerPreview — слайс 6 (A): авто-шаг после с�
     expect(screen.getByRole("checkbox", { name: "Под заказ — без резерва" })).not.toBeChecked();
   });
 
-  it.each([undefined, "stock", "on_order"])("последний счёт показывает сохранённый режим %s", async (reserve_mode) => {
-    mock(api.fetchDocuments).mockResolvedValue([{ id: 9, kind: "invoice", number: "СЧ-9", status: "posted", amount: 100, valid_until: null, reserve_status: "unreserved", reserve_mode }]);
+  it.each([
+    [undefined, "unreserved"],
+    ["stock", "unreserved"],
+    ["on_order", "unreserved"],
+    ["on_order", "reserved"],
+    ["on_order", "released"],
+  ] as const)("последний счёт показывает режим %s и состояние резерва %s", async (reserve_mode, reserve_status) => {
+    mock(api.fetchDocuments).mockResolvedValue([{
+      id: 9, kind: "invoice", number: "СЧ-9", status: "posted", amount: 100, valid_until: null, reserve_status, reserve_mode,
+    }]);
     renderDrawer();
     await screen.findByText(/Счёт СЧ-9/);
-    expect(screen.queryAllByText(/(?:Под заказ|Выпущен под заказ) — товар не зарезервирован/).length).toBe(reserve_mode === "on_order" ? 2 : 0);
-    expect(screen.queryByText("резерв")).toBeNull();
+    expect(screen.queryAllByText(/(?:Под заказ|Выпущен под заказ) — товар не зарезервирован/)).toHaveLength(
+      reserve_mode === "on_order" && reserve_status === "unreserved" ? 2 : 0,
+    );
+    expect(screen.queryAllByText("резерв")).toHaveLength(reserve_status === "reserved" ? 1 : 0);
   });
 
   it("успешный счёт → onUpdateFields с next_step «Проверить оплату…» (+3 дн); updateDeal НЕ дублируем", async () => {
@@ -492,6 +502,24 @@ describe("DealDrawerPreview — слайс 8 (D): кнопка «📦 Подго
     renderDrawer();
     await screen.findByText("Документы");
     expect(screen.queryByRole("button", { name: "📦 Подготовить пакет" })).toBeNull();
+  });
+
+  it("подготавливает пакет после выпуска счёта в ERP", async () => {
+    mock(api.fetchDocuments).mockResolvedValue([{ ...postedInvoice, status: "issued" }, postedContract]);
+    mock(contractsApi.sendPackage).mockResolvedValue({
+      ok: true, message: "Пакет подготовлен", renderUrl: "/api/sales/packages/2/render",
+    });
+    renderDrawer();
+    fireEvent.click(await screen.findByRole("button", { name: "📦 Подготовить пакет" }));
+    expect(contractsApi.sendPackage).toHaveBeenCalledExactlyOnceWith("1");
+    expect(await screen.findByRole("link", { name: "Открыть сохранённый пакет" }))
+      .toHaveAttribute("href", "/api/sales/packages/2/render");
+    mock(contractsApi.sendPackage).mockResolvedValue({
+      ok: false, message: "Связанная версия счёта недоступна.",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "📦 Подготовить пакет" }));
+    await screen.findByText("Связанная версия счёта недоступна.");
+    expect(screen.queryByRole("link", { name: "Открыть сохранённый пакет" })).toBeNull();
   });
 
   it("открывает проверку email без отправки и смены следующего шага", async () => {

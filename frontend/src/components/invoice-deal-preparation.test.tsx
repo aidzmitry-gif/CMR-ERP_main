@@ -84,7 +84,12 @@ it("unknown ownership survives reopen; later 409 retains exact command until suc
   fireEvent.click(screen.getByText("Повторить исходное подтверждение организации"));
   await screen.findByLabelText("Покупатель из справочника");
   const sends = f.mock.calls.filter(([, i]) => i?.method === "POST"); expect(sends).toHaveLength(3);
-  expect(sends[1]).toEqual(first); expect(sends[2]).toEqual(first); expect(loadOwnership("1")).toBeNull();
+  for (const [url, options] of sends.slice(1)) {
+    expect(url).toBe(first[0]);
+    expect(options?.body).toBe(first[1]?.body);
+    expect([...new Headers(options?.headers)]).toEqual([...new Headers(first[1]?.headers)]);
+  }
+  expect(loadOwnership("1")).toBeNull();
 });
 it("pending ownership blocks another org after reopen", async () => {
   const f = fixture(); render(view()); await inspect(); await screen.findByLabelText("Основание принадлежности организации"); f.mockRejectedValueOnce(new Error("lost")); await claim();

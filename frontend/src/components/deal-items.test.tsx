@@ -8,11 +8,21 @@ vi.mock("@/lib/instance-organization", async () => {
 });
 
 vi.mock("@/lib/api", () => ({
-  fetchDealItems: vi.fn(),
-  fetchSkus: vi.fn(),
-  addDealItem: vi.fn(),
   updateDealItemIfCurrent: vi.fn(),
   deleteDealItemIfCurrent: vi.fn(),
+}));
+
+vi.mock("@/lib/deal-item-catalog-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/deal-item-catalog-api")>()),
+  fetchDealItemsStrict: vi.fn(),
+}));
+
+const catalog = vi.hoisted(() => ({ open: vi.fn(), available: true }));
+vi.mock("@/components/deal-catalog-workflow", () => ({
+  useDealCatalogWorkflow: () => catalog.available ? {
+    open: catalog.open,
+    picker: { catalogRetainedRows: () => [] },
+  } : null,
 }));
 
 // Себес/маржа позиций берутся из фасада маржи (тот же источник, что карточка метрик).
@@ -30,12 +40,14 @@ vi.mock("@/lib/procurement-deal-demand", () => ({
 
 import { DealItems } from "@/components/deal-items";
 import * as api from "@/lib/api";
+import { fetchDealItemsStrict } from "@/lib/deal-item-catalog-api";
 import * as margin from "@/lib/margin";
 
 const mock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
 beforeEach(() => {
   resetCompany(1);
   vi.clearAllMocks();
+  catalog.available = true;
   vi.mocked(margin.fetchDealMargin).mockResolvedValue(null);
 });
 
@@ -55,20 +67,27 @@ function marginWith(cost_source: "demo" | "onec" | "landed") {
 }
 
 describe("DealItems", () => {
-  it("подбор SKU и добавление позиции", async () => {
-    mock(api.fetchDealItems).mockResolvedValue([]);
-    mock(api.fetchSkus).mockResolvedValue([{ id: 1, code: "AKB-60", title: "АКБ", unit: "шт" }]);
-    mock(api.addDealItem).mockResolvedValue(true);
+  it("открывает каталог для текущей сделки", async () => {
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([]);
     render(<DealItems dealId="1" />);
     expect(await screen.findByText("Позиций пока нет")).toBeInTheDocument();
-    await waitFor(() => expect(api.fetchSkus).toHaveBeenCalled());
-    fireEvent.click(screen.getByText("Добавить"));
-    await waitFor(() => expect(api.addDealItem).toHaveBeenCalledWith("1", 1, 1, null, expect.any(String)));
+    expect(fetchDealItemsStrict).toHaveBeenCalledExactlyOnceWith(1);
+    fireEvent.click(screen.getByRole("button", { name: "Добавить товар" }));
+    expect(catalog.open).toHaveBeenCalledExactlyOnceWith("1");
+  });
+
+  it("объясняет, что для открытия каталога нужно обновить карточку", async () => {
+    catalog.available = false;
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([]);
+    render(<DealItems dealId="1" />);
+    await screen.findByText("Позиций пока нет");
+    fireEvent.click(screen.getByRole("button", { name: "Добавить товар" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Контекст подбора не подтверждён. Обновите карточку сделки.");
+    expect(catalog.open).not.toHaveBeenCalled();
   });
 
   it("изменение количества и удаление позиции", async () => {
-    mock(api.fetchDealItems).mockResolvedValue([item]);
-    mock(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([item]);
     mock(api.updateDealItemIfCurrent).mockResolvedValue("saved");
     mock(api.deleteDealItemIfCurrent).mockResolvedValue("saved");
     render(<DealItems dealId="1" />);
@@ -84,24 +103,8 @@ describe("DealItems", () => {
     await waitFor(() => expect(api.deleteDealItemIfCurrent).toHaveBeenCalledWith(5, item.edit_token));
   });
 
-  it("меняет SKU и количество перед добавлением", async () => {
-    mock(api.fetchDealItems).mockResolvedValue([]);
-    mock(api.fetchSkus).mockResolvedValue([
-      { id: 1, code: "A", title: "АКБ", unit: "шт" },
-      { id: 2, code: "B", title: "Лист", unit: "т" },
-    ]);
-    mock(api.addDealItem).mockResolvedValue(true);
-    render(<DealItems dealId="1" />);
-    await waitFor(() => expect(api.fetchSkus).toHaveBeenCalled());
-    fireEvent.change(screen.getByLabelText("Номенклатура (справочник из 1С через MDM)"), { target: { value: "2" } });
-    fireEvent.change(screen.getByLabelText("Количество новой позиции"), { target: { value: "4" } });
-    fireEvent.click(screen.getByText("Добавить"));
-    await waitFor(() => expect(api.addDealItem).toHaveBeenCalledWith("1", 2, 4, null, expect.any(String)));
-  });
-
   it("показывает себес/маржу и метку источника из фасада (демо)", async () => {
-    mock(api.fetchDealItems).mockResolvedValue([item]);
-    mock(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([item]);
     mock(margin.fetchDealMargin).mockResolvedValue(marginWith("demo"));
     render(<DealItems dealId="1" />);
     expect(await screen.findByText(/маржа 17%/)).toBeInTheDocument();
@@ -112,8 +115,7 @@ describe("DealItems", () => {
     const lines = [100, 200, null, 0].map((unit_price, index) => ({
       ...item, id: index + 1, title: `Строка ${index + 1}`, unit_price,
     }));
-    vi.mocked(api.fetchDealItems).mockResolvedValue(lines);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue(lines);
     const facade = marginWith("onec");
     facade.lines = [100, 200].map((unit_price) => ({
       ...facade.lines[0], unit_price, unit_landed_cost: 80, margin_pct: (unit_price - 80) / unit_price * 100,
@@ -131,8 +133,7 @@ describe("DealItems", () => {
   });
 
   it.each([null, 0, 1200])("показывает согласованную цену %s отдельно от истории", async (unit_price) => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([{ ...item, unit_price }]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([{ ...item, unit_price }]);
     render(<DealItems dealId="1" />);
     await screen.findByText(item.title);
     expect(screen.getByText(/История: последняя/)).toBeInTheDocument();
@@ -140,37 +141,13 @@ describe("DealItems", () => {
     expect(screen.getByText(unit_price === null ? "Цена не подтверждена" : /Согласованная цена:/)).toBeInTheDocument();
   });
 
-  it.each(["false", "rejection"])("сохраняет цену и количество при отказе добавления %s и разрешает повтор", async (failure) => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([{ id: 1, code: "A", title: "Товар", unit: "шт" }]);
-    const add = vi.mocked(api.addDealItem);
-    if (failure === "false") add.mockResolvedValueOnce(false);
-    else add.mockRejectedValueOnce(new Error("network"));
-    add.mockResolvedValueOnce(true);
-    render(<DealItems dealId="1" />);
-    await screen.findByRole("option", { name: "A · Товар" });
-    fireEvent.change(screen.getByLabelText("Количество новой позиции"), { target: { value: "3" } });
-    fireEvent.change(screen.getByLabelText("Цена за единицу новой позиции"), { target: { value: "125.5" } });
-    fireEvent.click(screen.getByText("Добавить"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Добавление не подтверждено");
-    expect(screen.getByLabelText("Количество новой позиции")).toHaveValue(3);
-    expect(screen.getByLabelText("Цена за единицу новой позиции")).toHaveValue(125.5);
-    expect(screen.getByText("Добавить")).toBeEnabled();
-    expect(api.fetchDealItems).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByText("Добавить"));
-    await waitFor(() => expect(screen.getByLabelText("Цена за единицу новой позиции")).toHaveValue(null));
-    expect(add).toHaveBeenNthCalledWith(2, "1", 1, 3, 125.5, add.mock.calls[0][4]);
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-
   it.each([0, null, 999.25])("сохраняет явную новую цену %s в строке", async (price) => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([item]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([item]);
     vi.mocked(api.updateDealItemIfCurrent).mockResolvedValue("saved");
     render(<DealItems dealId="1" />);
     await screen.findByText(item.title);
     fireEvent.change(screen.getByLabelText(`Цена за единицу ${item.title}`), { target: { value: price == null ? "" : String(price) } });
-    vi.mocked(api.fetchDealItems).mockResolvedValueOnce([{ ...item, unit_price: price }]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValueOnce([{ ...item, unit_price: price }]);
     fireEvent.click(screen.getByRole("button", { name: `Сохранить позицию ${item.title}` }));
     await waitFor(() => expect(api.updateDealItemIfCurrent).toHaveBeenCalledWith(item.id, item.qty, price, item.edit_token));
     await waitFor(() => expect(screen.getByRole("button", { name: `Сохранить позицию ${item.title}` })).toBeDisabled());
@@ -178,8 +155,7 @@ describe("DealItems", () => {
   });
 
   it.each(["false", "rejection"])("редактирование при %s сохраняет черновик и подтверждённую цену", async (failure) => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([item]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([item]);
     const update = vi.mocked(api.updateDealItemIfCurrent);
     if (failure === "false") update.mockResolvedValueOnce("unconfirmed");
     else update.mockRejectedValueOnce(new Error("network"));
@@ -196,8 +172,8 @@ describe("DealItems", () => {
     expect(screen.getByLabelText(`Количество ${item.title}`)).toHaveValue(3);
     expect(screen.getByText(/Согласованная цена:/).textContent).toBe(agreed);
     expect(save).toBeEnabled();
-    expect(api.fetchDealItems).toHaveBeenCalledTimes(1);
-    vi.mocked(api.fetchDealItems).mockResolvedValueOnce([{ ...item, qty: 3, unit_price: 0 }]);
+    expect(fetchDealItemsStrict).toHaveBeenCalledTimes(1);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValueOnce([{ ...item, qty: 3, unit_price: 0 }]);
     fireEvent.click(save);
     await waitFor(() => expect(save).toBeDisabled());
     expect(update).toHaveBeenNthCalledWith(2, item.id, 3, 0, item.edit_token);
@@ -206,8 +182,7 @@ describe("DealItems", () => {
   });
 
   it("при конфликте сохраняет введённое и не удаляет изменённую строку", async () => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([item]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([item]);
     vi.mocked(api.updateDealItemIfCurrent).mockResolvedValue("conflict");
     vi.mocked(api.deleteDealItemIfCurrent).mockResolvedValue("conflict");
     render(<DealItems dealId="1" />);
@@ -223,8 +198,7 @@ describe("DealItems", () => {
   });
 
   it("без серверной редакции не отправляет изменение", async () => {
-    vi.mocked(api.fetchDealItems).mockResolvedValue([{ ...item, edit_token: undefined }]);
-    vi.mocked(api.fetchSkus).mockResolvedValue([]);
+    vi.mocked(fetchDealItemsStrict).mockResolvedValue([{ ...item, edit_token: undefined }]);
     render(<DealItems dealId="1" />);
     await screen.findByText(item.title);
     fireEvent.change(screen.getByLabelText(`Количество ${item.title}`), { target: { value: "9" } });

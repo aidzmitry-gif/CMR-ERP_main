@@ -353,7 +353,8 @@ export function DealDrawerPreview({
   // статус фильтруем ДО поиска последнего документа (latestInvoice/latestContract выше —
   // латест ВООБЩЕ, вкл. черновик/отклонённый, здесь строже — латест среди проведённых).
   const packageInvoice = [...docs]
-    .filter((d) => d.kind === "invoice" && !d.superseded_by_id && d.original_state === "issued" && (d.status === "posted" || d.status === "paid"))
+    .filter((d) => d.kind === "invoice" && !d.superseded_by_id && d.original_state === "issued"
+      && ["issued", "posted", "paid"].includes(d.status))
     .sort((a, b) => b.id - a.id)[0];
   const packageContract = [...docs]
     .filter((d) => d.kind === "contract" && !d.superseded_by_id && d.original_state === "issued" && d.status === "posted")
@@ -544,12 +545,12 @@ export function DealDrawerPreview({
     if (!deal) return;
     const dealId = deal.id;
     setDocBusy(true);
-    const { message, renderUrl } = await sendPackage(dealId);
+    const { ok, message, renderUrl } = await sendPackage(dealId);
     setDocBusy(false);
     // FIX-R6: тот же гард от гонки со сменой сделки в drawer'е, что и в issueInvoice.
     if (dealIdRef.current !== dealId) return;
     setDocMsg(message);
-    if (renderUrl) setPackageUrl(renderUrl);
+    setPackageUrl(ok ? renderUrl ?? null : null);
   }
 
   /** Слайс 9 (B): запрос одобрения РОП на скидку — гейт МЯГКИЙ (плашка только предупреждает,
@@ -997,12 +998,12 @@ export function DealDrawerPreview({
                                 {invoiceExpiry.text}
                               </span>
                             )}
-                            {latestInvoice.reserve_mode === "on_order" && (
+                            {latestInvoice.reserve_mode === "on_order" && latestInvoice.reserve_status === "unreserved" && (
                               <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">
                                 Под заказ — товар не зарезервирован
                               </span>
                             )}
-                            {latestInvoice.reserve_mode !== "on_order" && latestInvoice.reserve_status === "reserved" && (
+                            {latestInvoice.reserve_status === "reserved" && (
                               <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[11px] font-medium text-sky-600 dark:bg-sky-500/15 dark:text-sky-300">
                                 резерв
                               </span>
@@ -1046,7 +1047,7 @@ export function DealDrawerPreview({
                     {/* Слайс 8 (D): честное отсутствие — кнопки нет, пока нет проведённого
                         счёта И проведённого договора (то же условие, что у бэка send_package). */}
                     {canSendPackage && (
-                      <div className="mt-2 flex gap-2">
+                      <div className="mt-2 grid gap-2 sm:grid-cols-2">
                         <Button
                           variant="secondary"
                           size="sm"
@@ -1062,7 +1063,7 @@ export function DealDrawerPreview({
                           href={packageUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex shrink-0 items-center justify-center rounded-lg border border-line px-3 text-[12.5px] font-medium text-ink hover:bg-sunken"
+                          className="inline-flex min-w-0 items-center justify-center rounded-lg border border-line px-3 py-1.5 text-center text-[12.5px] font-medium text-ink hover:bg-sunken"
                         >
                           Открыть сохранённый пакет
                         </a>}

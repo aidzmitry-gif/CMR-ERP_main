@@ -1,6 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearPending, createShipment, findShipment, fingerprint, lineKey, loadPending, parsePreview, prepare, quantity, savePending, shipmentHistory, type Pending, type Preview, type Receipt, type StockIssue } from "./invoice-physical-shipment-api";
+import { clearPending, createShipment, fingerprint, lineKey, loadPending, parsePreview, prepare, quantity, reconcileShipment, savePending, shipmentHistory, type OriginPolicy, type Pending, type Preview, type Receipt, type StockIssue } from "./invoice-physical-shipment-api";
 
 const scope={organization_id:7,deal_id:3,document_id:11},h="a".repeat(64);
 const execution_context = { version: 2 as const, expected_principal: "app_user:5", installation_revision: 3, installation_request_id: "request-3", organization_unp: "123456789" };
@@ -18,11 +18,12 @@ describe("exact shipment adapter",()=>{
  it("persists the same request before create and reuses identical body",async()=>{const p=make();savePending(p);const saved=loadPending(scope)!;expect(saved).toEqual(p);const r=await receipt(p),f=vi.fn().mockResolvedValue(ok(r,201));vi.stubGlobal("fetch",f);await createShipment(saved);await createShipment(saved);expect(f.mock.calls[0][1].body).toBe(f.mock.calls[1][1].body);expect(loadPending({...scope,document_id:99})).toBeNull();});
  it("binds the persisted native shipment and its receipt to the preview context", async () => {
   expect(() => parsePreview({ ...preview, execution_context: undefined }, preview.identity)).toThrow();
-  const pending = make();
+  const origin_policy: OriginPolicy = { version: 1, warehouses: [{ warehouse_id: 2, name: "W", mode: "legacy" }] };
+  const pending = prepare(scope, { ...preview, origin_policy },
+   { [lineKey(preview.lines[0])]: "1" }, "2026-01-01", "Выдача товара");
   expect(pending.body.execution_context).toEqual(execution_context);
   savePending(pending);
   const original = await receipt(pending);
-  const origin_policy = { version: 1, warehouses: [{ warehouse_id: 2, name: "W", mode: "legacy" }] };
   const command = {
    organization_id: 7, document_id: 11, document_version: 2, content_sha256: h,
    execution_mode: "wms", origin_policy, data: pending.body,
@@ -37,7 +38,15 @@ describe("exact shipment adapter",()=>{
   await expect(createShipment({ ...pending, body: { ...pending.body, execution_context: wrongContext } })).rejects.toThrow();
  });
  it.each(["identity","key","quantity","hash","actor"])("rejects mismatched receipt %s",async change=>{const p=make(),r=await receipt(p);if(change==="identity")r.snapshot.organization_id=8;if(change==="key")r.source_key=crypto.randomUUID();if(change==="quantity")r.snapshot.lines[0].qty="9.00";if(change==="hash")r.digest=h;if(change==="actor")r.snapshot.actor="";vi.stubGlobal("fetch",vi.fn().mockResolvedValue(ok(r)));await expect(createShipment(p)).rejects.toThrow();});
- it("keeps unknown and forbidden responses as errors, 404 does not create",async()=>{const f=vi.fn().mockResolvedValue(ok({detail:"missing"},404));vi.stubGlobal("fetch",f);await expect(findShipment(make())).rejects.toMatchObject({status:404});expect(f).toHaveBeenCalledOnce();f.mockResolvedValue(ok({},403));await expect(createShipment(make())).rejects.toMatchObject({status:403});});
+ it("keeps unknown and forbidden responses as errors without attempting creation", async () => {
+  const f = vi.fn().mockResolvedValue(ok({ detail: "missing" }, 404));
+  vi.stubGlobal("fetch", f);
+  const pending = make();
+  await expect(reconcileShipment(pending)).rejects.toMatchObject({ status: 404 });
+  expect(f).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/\/reconcile$/), expect.objectContaining({ body: JSON.stringify(pending.body) }));
+  f.mockResolvedValue(ok({}, 403));
+  await expect(reconcileShipment(pending)).rejects.toMatchObject({ status: 403 });
+ });
 it("preserves structured shortages for physical and document shipment requests",async()=>{
  const issue:StockIssue={code:"stock_shortage",reason:"reserved_by_other_documents",message:"Недостаточно остатка",sku_code:"A",warehouse:"W",requested:"2.00",physical:"5.00",reserved:"4.00",reserved_other:"3.00",available:null,shortage:null};
  const blockedPreview={...preview,lines:[{...preview.lines[0],stock_issue:issue,blocking_reason:"stock_shortage" as const}]};
@@ -58,8 +67,8 @@ it("preserves structured shortages for physical and document shipment requests",
 it("late completion cannot clear a newer request for the same invoice",()=>{
  const first=make(),second=make();
  savePending(first);clearPending(first);savePending(second);
- clearPending(first);expect(loadPending(scope)).toEqual(second);
- clearPending({...second,body:{...second.body,evidence:"different body"}});
+ expect(() => clearPending(first)).toThrow(/другой запрос/);expect(loadPending(scope)).toEqual(second);
+ expect(() => clearPending({...second,body:{...second.body,evidence:"different body"}})).toThrow(/другой запрос/);
  expect(loadPending(scope)).toEqual(second);
  clearPending(second);expect(loadPending(scope)).toBeNull();
 });

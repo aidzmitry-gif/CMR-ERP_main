@@ -7,10 +7,14 @@ vi.mock("@/lib/instance-organization", async () => {
 });
 
 vi.mock("@/lib/procurement-machine", () => ({ organizations: vi.fn() }));
-vi.mock("@/lib/procurement-deal-demand", () => ({ fetchDealDemands: vi.fn(), createDealDemand: vi.fn() }));
+vi.mock("@/lib/procurement-deal-demand", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/procurement-deal-demand")>()),
+  fetchDealDemands: vi.fn(),
+  createDealDemand: vi.fn(),
+}));
 
 import { DealProcurementDemands } from "@/components/deal-procurement-demands";
-import { createDealDemand,fetchDealDemands } from "@/lib/procurement-deal-demand";
+import { createDealDemand,DealDemandError,fetchDealDemands } from "@/lib/procurement-deal-demand";
 import { organizations } from "@/lib/procurement-machine";
 
 const item = { id: 7, sku_id: 2, code: "AKB-60", title: "Аккумулятор", unit: "шт", qty: 2, unit_price: null, last_price: null, min_price: null };
@@ -45,7 +49,7 @@ it("передаёт только выбранную строку сделки �
 
 it("даёт честную навигацию в план без заказа и сохраняет строку для сверки заказа", async () => {
   vi.mocked(fetchDealDemands).mockResolvedValueOnce([demand]);
-  render(<DealProcurementDemands dealId="5" items={[item]} />);
+  render(<DealProcurementDemands dealId="5" items={[item]} canOpenProcurement />);
   await waitForCompany();
   expect(screen.queryByRole("option", { name: "Компания · 123456789" })).not.toBeInTheDocument();
   await waitFor(() => expect(fetchDealDemands).toHaveBeenCalledWith(1, 5));
@@ -59,8 +63,8 @@ it("даёт честную навигацию в план без заказа �
   expect(screen.queryByRole("link", { name: "Открыть план закупок юрлица #1" })).toBeNull();
 });
 
-it("при отказе сохраняет количество и повторяет команду с тем же ключом", async () => {
-  vi.mocked(createDealDemand).mockRejectedValueOnce(new Error("Не удалось создать потребность закупки (403)"));
+it("при потере связи сохраняет количество и повторяет команду с тем же ключом", async () => {
+  vi.mocked(createDealDemand).mockRejectedValueOnce(new Error("Связь прервана"));
   render(<DealProcurementDemands dealId="5" items={[item]} />);
   await waitForCompany();
   await waitForCompany();
@@ -68,13 +72,24 @@ it("при отказе сохраняет количество и повтор�
   await waitFor(() => expect(fetchDealDemands).toHaveBeenCalledWith(1, 5));
   fireEvent.change(screen.getByLabelText("Количество в потребность Аккумулятор"), { target: { value: "1.5" } });
   fireEvent.click(screen.getByRole("button", { name: "В закупки" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("403");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Связь прервана");
   expect(screen.getByLabelText("Количество в потребность Аккумулятор")).toHaveValue(1.5);
   vi.mocked(createDealDemand).mockResolvedValue(demand);
   fireEvent.click(screen.getByRole("button", { name: "В закупки" }));
   await waitFor(() => expect(createDealDemand).toHaveBeenCalledTimes(2));
   const firstKey = vi.mocked(createDealDemand).mock.calls[0][4];
   expect(vi.mocked(createDealDemand).mock.calls[1][4]).toBe(firstKey);
+});
+
+it("скрывает ранее загруженные потребности и отключает запись при потере доступа", async () => {
+  vi.mocked(fetchDealDemands).mockResolvedValueOnce([{ ...demand, qty: "1.00", free_qty: "1.00" }]);
+  vi.mocked(createDealDemand).mockRejectedValueOnce(new DealDemandError("Доступ отозван", 403));
+  render(<DealProcurementDemands dealId="5" items={[item]} canOpenProcurement />);
+  await screen.findByRole("link", { name: "Открыть план закупок юрлица #1" });
+  fireEvent.click(screen.getByRole("button", { name: "В закупки" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Потребности по этой сделке недоступны");
+  expect(screen.queryByRole("link", { name: "Открыть план закупок юрлица #1" })).toBeNull();
+  expect(screen.getByRole("button", { name: "В закупки" })).toBeDisabled();
 });
 
 configureBeforeEach(() => resetCompany(1));

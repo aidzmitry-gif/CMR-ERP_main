@@ -1,15 +1,22 @@
 "use client";
 
 import { useInstanceOrganization,withInstanceOrganization } from "@/components/instance-organization-gate";
+import { documentStatusLabels } from "@/lib/document-status-labels";
 
 import type { Scope } from "@/lib/invoice-physical-shipment-api";
-import { useEffect,useState } from "react";
+import { useEffect,useMemo,useState } from "react";
+import { AccountingWaybill } from "./accounting-waybill";
 import { InvoicePhysicalShipment } from "./invoice-physical-shipment";
 
 type Invoice = { document_id: number; deal_id: number; number: string; status: string };
- function AccountingStockIssuesWorkspace() {
+ function AccountingStockIssuesWorkspace({ initial }: {
+  initial?: { documentId: number; dealId: number; sourceKey: string };
+}) {
 
   const org = String(useInstanceOrganization().id);
+  const linkedScope = useMemo(() => initial ? {
+    organization_id: Number(org), deal_id: initial.dealId, document_id: initial.documentId,
+  } : null, [initial, org]);
   const [rows, setRows] = useState<Invoice[] | null>(null);
   const [cursor, setCursor] = useState(0);
   const [next, setNext] = useState<number | null>(null);
@@ -31,14 +38,19 @@ type Invoice = { document_id: number; deal_id: number; number: string; status: s
   }, [org, cursor]);
   return <main className="space-y-4 p-6">
     <h1 className="text-xl font-semibold">Списание по накладной</h1>
-    <p>Накладную заполняет сотрудник. Выберите организацию и исходный счёт, затем укажите оформленную накладную и фактическое количество. Режим каждого склада определяется его настройкой.</p>
+    {linkedScope && !scope ? <p>Открыт груз по ссылке со склада.</p>
+      : <p>Выберите исходный счёт. Для склада с WMS откройте «Оформление накладной». Для склада без WMS проверьте фактическое количество и подтвердите списание по оформленной накладной.</p>}
     <span className="text-sm text-muted">Юрлицо задано в настройках.</span>
     {error && <p role="alert">{error}</p>}
     {org && rows === null && !error && <p role="status">Загрузка счетов…</p>}
     {rows?.length === 0 && !error && <p>Счета с зарегистрированным складским резервом не найдены.</p>}
-    {!error && rows && <ul className="space-y-2">{rows.map(row => <li key={row.document_id}><button className="text-accent underline" onClick={() => setScope({ organization_id: Number(org), deal_id: row.deal_id, document_id: row.document_id })}>Счёт {row.number || `№ ${row.document_id}`}</button> · {row.status}</li>)}</ul>}
+    {!error && rows && <ul className="space-y-2">{rows.map(row => <li key={row.document_id}><button className="text-accent underline" onClick={() => setScope({ organization_id: Number(org), deal_id: row.deal_id, document_id: row.document_id })}>Счёт {row.number || `№ ${row.document_id}`}</button> · {documentStatusLabels[row.status] ?? "Статус требует проверки"}</li>)}</ul>}
     {next !== null && !error && <button onClick={() => { setCursor(next); setRows(null); setNext(null); setError(""); }}>Следующие счета</button>}
-    {scope && <InvoicePhysicalShipment scope={scope} remainderReadOnly />}
+    {initial && linkedScope && !scope && <AccountingWaybill scope={linkedScope} sourceKey={initial.sourceKey} />}
+    {scope && <>
+      <AccountingWaybill key={`${scope.organization_id}:${scope.deal_id}:${scope.document_id}`} scope={scope} />
+      <InvoicePhysicalShipment scope={scope} remainderReadOnly />
+    </>}
   </main>;
 }
 

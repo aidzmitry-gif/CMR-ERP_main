@@ -38,7 +38,7 @@ function validDemand(value: unknown, org: number, dealId: number): value is Deal
 
 export async function fetchDealDemands(org: number, dealId: number): Promise<DealDemand[]> {
   const response = await fetch(`/api/procurement/organizations/${org}/deals/${dealId}/demands`, { cache: "no-store" });
-  if (!response.ok) throw new Error(`Не удалось прочитать потребности закупки (${response.status})`);
+  if (!response.ok) throw new DealDemandError(`Не удалось прочитать потребности закупки (${response.status})`, response.status);
   const body = await response.json() as { organization_id?: unknown; deal_id?: unknown; demands?: unknown };
   if (body.organization_id !== org || body.deal_id !== dealId || !Array.isArray(body.demands)
       || body.demands.some(row => !validDemand(row, org, dealId))) throw new Error("Некорректный реестр потребностей закупки");
@@ -68,7 +68,8 @@ export async function createDealDemand(
     }),
   });
   const body = await response.json().catch(() => null);
-  if (!response.ok || !validDemand(body, org, dealId)) throw new Error(`Не удалось создать потребность закупки (${response.status})`);
+  if (!response.ok) throw new DealDemandError(`Не удалось создать потребность закупки (${response.status})`, response.status);
+  if (!validDemand(body, org, dealId)) throw new DealDemandError("Ответ не подтверждает создание потребности закупки.", response.status, true);
   return body;
 }
 

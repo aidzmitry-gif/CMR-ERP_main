@@ -1,6 +1,7 @@
 "use client";
 
 import { useInstanceOrganization,withInstanceOrganization } from "@/components/instance-organization-gate";
+import { warehousePreparationHref } from "@/lib/waybill-workflow-api";
 
 import { useEffect,useState } from "react";
 import { WmsReservationEditor } from "./wms-reservation-editor";
@@ -8,6 +9,15 @@ import { WmsReservationEditor } from "./wms-reservation-editor";
 type Summary = { sku_code: string; warehouse: string; qty: string; source_count: number };
 type Company = { id: number; name: string; unp: string };
 type Reservation = { id: number; organization_id: number; source: string; version: number; sku_code: string; warehouse: string; qty: string; evidence: string; actor: string };
+
+function InvoiceReservationLinks({ source }: { source: string }) {
+  const invoice = Number(/^invoice:([1-9][0-9]*):/.exec(source)?.[1]);
+  if (!Number.isSafeInteger(invoice)) return null;
+  return <>
+    <a className="ml-2 underline" href={`/api/sales/documents/${invoice}/render`}>Оригинал счёта</a>
+    <a className="ml-2 underline" href={warehousePreparationHref(invoice)}>Подготовить груз</a>
+  </>;
+}
 
 function useRows<T>(url: string | null, reload: number) {
   const [result, setResult] = useState<{ url: string; reload: number; rows: T[]; error: boolean } | null>(null);
@@ -55,7 +65,7 @@ function useRows<T>(url: string | null, reload: number) {
     {(companies.loading || reservations.loading) && <p role="status">Загрузка…</p>}
     {organization && !reservations.loading && !reservations.error && <table className="w-full text-left text-sm [&_th]:px-3 [&_th]:py-2 [&_td]:px-3">
       <thead><tr><th>Исходная строка</th><th>Номенклатура</th><th>Склад</th><th>Резерв</th><th>Версия</th><th>Действие</th></tr></thead>
-      <tbody>{reservations.rows.map((row) => <tr key={row.id} className="border-b border-line"><td className="max-w-xs break-words py-3">{row.source}</td><td>{row.sku_code}</td><td>{row.warehouse}</td><td>{row.qty}</td><td>{row.version}</td><td><button aria-label={`История ${row.source}`} disabled={busy} className="underline" type="button" onClick={() => setSource(row.source)}>История</button> {row.source.startsWith("invoice:") ? <a className="ml-2 underline" href={`/api/sales/documents/${encodeURIComponent(row.source.split(":")[1])}/render`}>Оригинал счёта</a> : <button aria-label={`Изменить ${row.source}`} disabled={busy} className="ml-2 underline" type="button" onClick={() => { setEditor({ row }); setSaved(false); }}>Изменить</button>}</td></tr>)}</tbody>
+      <tbody>{reservations.rows.map((row) => <tr key={row.id} className="border-b border-line"><td className="max-w-xs break-words py-3">{row.source}</td><td>{row.sku_code}</td><td>{row.warehouse}</td><td>{row.qty}</td><td>{row.version}</td><td><button aria-label={`История ${row.source}`} disabled={busy} className="underline" type="button" onClick={() => setSource(row.source)}>История</button> {row.source.startsWith("invoice:") ? <InvoiceReservationLinks source={row.source} /> : <button aria-label={`Изменить ${row.source}`} disabled={busy} className="ml-2 underline" type="button" onClick={() => { setEditor({ row }); setSaved(false); }}>Изменить</button>}</td></tr>)}</tbody>
     </table>}
     {organization && !reservations.loading && !reservations.error && reservations.rows.length === 0 && <p>В этом регистре резервов нет.</p>}
     {organization && <section aria-label="Сводка резервов" className="mt-6">
