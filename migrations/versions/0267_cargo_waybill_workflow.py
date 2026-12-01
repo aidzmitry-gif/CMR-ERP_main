@@ -21,5 +21,4 @@ def upgrade():
 
 def downgrade():
     if op.get_context().dialect.name == "postgresql":
-        for step in reversed(_STEPS):
-            op.execute((_SCHEMA / f"{step}_guards.down.sql").read_text(encoding="utf-8"))
+        op.execute(Path(__file__).with_suffix(".down.sql").read_text(encoding="utf-8"))
