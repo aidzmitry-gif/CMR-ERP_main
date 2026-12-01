@@ -209,6 +209,20 @@ jobs:
     name: E2E (Playwright, критический путь)
     # Playwright 1.60 cannot install Chromium on Ubuntu 26.04.
     runs-on: ubuntu-24.04
+    services:
+      invoice-db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: erp_browser_e2e
+          POSTGRES_PASSWORD: local-e2e
+          POSTGRES_DB: erp_browser_e2e
+        ports:
+          - "15446:5432"
+        options: >-
+          --health-cmd "pg_isready -U erp_browser_e2e -d erp_browser_e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@v5
         with:
@@ -227,12 +241,27 @@ jobs:
       - name: Install Playwright (chromium)
         working-directory: frontend
         run: npx playwright install --with-deps chromium
-      - name: Run E2E (поднимает FastAPI + Next через webServer)
+      - name: Install PDF renderer libraries for invoice email previews
+        run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+      - name: Run browser scenarios on synthetic SQLite
         working-directory: frontend
-        run: npm run e2e
+        run: npm run e2e -- --grep-invert @postgres-invoice
+      - name: Migrate the disposable invoice browser database
+        env:
+          AIOS_ENVIRONMENT: dev
+          AIOS_DATABASE_URL: postgresql+psycopg://erp_browser_e2e:local-e2e@127.0.0.1:15446/erp_browser_e2e
+        run: alembic upgrade head
+      - name: Run invoice browser scenarios on synthetic PostgreSQL
+        working-directory: frontend
+        env:
+          E2E_INVOICE_POSTGRES_URL: postgresql+psycopg://erp_browser_e2e:local-e2e@127.0.0.1:15446/erp_browser_e2e
+          PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-invoices
+        run: npm run e2e -- --grep @postgres-invoice
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@v5
         with:
           name: playwright-report
-          path: frontend/playwright-report/
+          path: |
+            frontend/playwright-report/
+            frontend/playwright-report-invoices/

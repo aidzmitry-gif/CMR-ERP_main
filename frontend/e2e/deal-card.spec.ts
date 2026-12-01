@@ -5,7 +5,7 @@ import { configureInstallationCompany } from "./installation-company";
 
 // Критический путь карточки: создать сделку → проверить реквизиты → выпустить счёт ERP с резервом.
 // Самодостаточно (на пустой доске CI карточек нет — создаём свою).
-test("карточка сделки: выпуск счёта ERP с резервом", async ({ page }, testInfo) => {
+test("карточка сделки: выпуск счёта ERP с резервом", { tag: "@postgres-invoice" }, async ({ page }, testInfo) => {
   const clientName = `ООО E2E-Документ ${Date.now()}`;
   const syntheticUnp = String(100_000_000 + (Date.now() % 8_000_000) * 100 + (test.info().workerIndex % 100));
   const counterparty = await page.request.post("/api/system/mdm/counterparty", { data: {
@@ -156,7 +156,7 @@ test("документы: ошибка загрузки отличается о�
   await expect(page.getByText("Документов пока нет", { exact: true })).toBeVisible();
 });
 
-test("счёт под заказ: потерянный ответ, повтор и неизменяемый оригинал", async ({ page }) => {
+test("счёт под заказ: потерянный ответ, повтор и неизменяемый оригинал", { tag: "@postgres-invoice" }, async ({ page }) => {
   test.setTimeout(120_000);
   const clientName = `ООО E2E-Документ ${Date.now()}`;
   const syntheticUnp = String(100_000_000 + (Date.now() % 8_000_000) * 100 + (test.info().workerIndex % 100));
@@ -215,33 +215,39 @@ test("счёт под заказ: потерянный ответ, повтор 
   await page.getByText("Получить предпросмотр", { exact: true }).click();
   await expect(page.getByText("Всего: 240.00 BYN", { exact: true })).toBeVisible();
   const endpoint = `/api/sales/deals/${dealId}/documents`;
-  let originalCommand: unknown;
+  const issueEndpoint = `/api/sales/deals/${dealId}/invoice-issuance-v3`;
+  let originalCommand: string | null = null;
   let originalHtml = "";
   let originalId = 0;
-  let attempts = 0;
-  await page.route(`**${endpoint}`, async route => {
+  let issueAttempts = 0;
+  let reconciliationAttempts = 0;
+  await page.route(`**${issueEndpoint}`, async route => {
     if (route.request().method() !== "POST") return route.continue();
-    const command = route.request().postDataJSON();
-    attempts += 1;
-    if (attempts === 1) {
-      originalCommand = command;
-      const response = await route.fetch();
-      expect(response.status()).toBe(201);
-      const receipt = await response.json();
-      originalId = receipt.document.id;
-      originalHtml = await (await page.request.get(`/api/sales/documents/${originalId}/render`)).text();
-      await route.abort("failed");
-    } else {
-      expect(command).toEqual(originalCommand);
-      await route.continue();
-    }
+    issueAttempts += 1;
+    expect(issueAttempts).toBe(1);
+    originalCommand = route.request().postData();
+    const response = await route.fetch();
+    expect(response.status()).toBe(201);
+    const issued = await response.json();
+    expect(issued.version).toBe(3);
+    originalId = issued.result.document.id;
+    const original = await page.request.get(`/api/sales/documents/${originalId}/render`);
+    expect(original.ok()).toBeTruthy();
+    originalHtml = await original.text();
+    await route.abort("failed");
+  });
+  await page.route(`**${issueEndpoint}/reconcile`, async route => {
+    reconciliationAttempts += 1;
+    expect(originalCommand).toBeTruthy();
+    expect(route.request().postData()).toBe(originalCommand);
+    await route.continue();
   });
   await page.getByRole("checkbox", { name: "Подтверждаю выпуск без резерва и проверенные данные счёта" }).check();
   await page.getByRole("button", { name: "Выпустить счёт под заказ", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Повторить исходный запрос", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "Повторить исходный запрос", exact: true }).click();
-  await expect(page.getByText("Подтверждён результат исходного запроса.", { exact: true })).toBeVisible();
-  expect(attempts).toBe(2);
+  await page.getByRole("button", { name: "Сверить исходный запрос", exact: true }).click();
+  await expect(page.getByRole("heading", { name: /Историческая квитанция: счёт .* выпущен/ })).toBeVisible();
+  expect(issueAttempts).toBe(1);
+  expect(reconciliationAttempts).toBe(1);
   const response = await page.request.get(endpoint);
   expect(response.ok()).toBeTruthy();
   const invoices = (await response.json()).filter((doc: { kind: string }) => doc.kind === "invoice");

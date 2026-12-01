@@ -1,4 +1,4 @@
-"""Dedicated E2E-only application: synthetic SQLite and no background integrations."""
+"""Dedicated E2E-only application with synthetic fixtures and no external connections."""
 import asyncio
 import ipaddress
 import json
@@ -41,21 +41,26 @@ def getaddrinfo(host, *args, **kwargs):
 socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.e2e_invoice_database import configure_async_postgres_loop, postgres_test_url  # noqa: E402
+
+postgres_url = postgres_test_url()
 test_directory = TemporaryDirectory(prefix='crm-playwright-')
 database_path = Path(test_directory.name) / 'synthetic.db'
 # The invoice seeder runs in a separate process; an explicit dedicated path
 # lets both processes use the same synthetic database.
-if os.environ.get('E2E_SQLITE_PATH'):
+if not postgres_url and os.environ.get('E2E_SQLITE_PATH'):
     candidate = Path(os.environ['E2E_SQLITE_PATH']).resolve()
     expected = Path(__file__).resolve().parents[2] / 'e2e.db'
     if candidate != expected or candidate.exists():
         raise RuntimeError('E2E_SQLITE_PATH must be a new workspace e2e.db')
     database_path = candidate
 os.environ.update(AIOS_ENVIRONMENT='dev', AIOS_AUTH_MODE='dev',
-                  AIOS_DATABASE_URL=f'sqlite+aiosqlite:///{database_path.as_posix()}',
+                  AIOS_DATABASE_URL=postgres_url or f'sqlite+aiosqlite:///{database_path.as_posix()}',
                   AIOS_SALES_EMAIL_ENABLED='false', AIOS_AI_ENABLED='false',
                   AIOS_SMTP_HOST='127.0.0.1', AIOS_SMTP_FROM='crm@example.test', AIOS_SMTP_TLS='false')
 # Settings and the egress guard must be installed before application imports.
+from sqlalchemy import text  # noqa: E402
+
 from config.access import USERS  # noqa: E402
 from core.domain.models import Counterparty, Sku, User  # noqa: E402
 from core.runtime.app import create_app  # noqa: E402
@@ -90,6 +95,14 @@ async def seed():
         return
     await db.connect()
     async with db.session_factory() as session:
+        if postgres_url:
+            occupied = await session.scalar(text("SELECT EXISTS (SELECT 1 FROM app_user)"))
+            if occupied:
+                raise RuntimeError("Browser invoice tests require an empty migrated PostgreSQL database")
+            await session.execute(text(
+                "CREATE TABLE browser_e2e_fixture (id integer primary key, synthetic_only boolean not null)"
+            ))
+            await session.execute(text("INSERT INTO browser_e2e_fixture VALUES (1, true)"))
         buyer = Counterparty(name='Контроль E2E — синтетический покупатель', unp='123456789')
         stocked = Sku(code='QA-STOCK', title='Контрольный аккумулятор — в наличии', unit='шт')
         ordered = Sku(code='QA-ORDER', title='Контрольный аккумулятор — под заказ', unit='шт')
@@ -121,11 +134,15 @@ async def seed():
 
 if __name__ == '__main__':
     import uvicorn
+    configure_async_postgres_loop()
     bind_host = os.environ.get('E2E_BIND_HOST', '127.0.0.1')
     if bind_host not in ('127.0.0.1', '0.0.0.0'):
         raise ValueError('Unsupported E2E bind address')
     bind_port = int(os.environ.get('E2E_BIND_PORT', '8000'))
     if not 1024 <= bind_port <= 65535:
         raise ValueError('Unsupported E2E bind port')
-    asyncio.run(seed())
-    uvicorn.run(app, host=bind_host, port=bind_port)
+    async def serve():
+        await seed()
+        await uvicorn.Server(uvicorn.Config(app, host=bind_host, port=bind_port)).serve()
+
+    asyncio.run(serve())

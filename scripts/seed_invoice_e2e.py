@@ -1,7 +1,6 @@
-"""Seed only the dedicated local e2e.db for the real browser invoice flow."""
+"""Seed the dedicated local test database for the browser invoice flow."""
 import asyncio
 import json
-import os
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -9,7 +8,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from sqlalchemy import select
-from sqlalchemy.engine import URL
 
 from core.domain.models import Counterparty, Sku, User
 from core.services.db import Database
@@ -18,13 +16,16 @@ from modules.sales.accounting_ownership import DealOwnership
 from modules.sales.client_document_register import DealClientBinding, preview_snapshot
 from modules.sales.models import Deal, DealItem, LossReason
 from modules.wms.models import StockMovement, WarehouseDirectory, WarehouseEmployeeAccess
+from scripts.e2e_invoice_database import (
+    configure_async_postgres_loop,
+    invoice_fixture_url,
+    require_browser_fixture,
+)
 
 
 async def main():
     root = Path(__file__).resolve().parents[1]
-    path = root / "e2e.db"
-    if os.environ.get("AIOS_E2E_SEED") != "1" or not path.is_file() or path.is_symlink():
-        raise RuntimeError("Only an existing dedicated e2e.db may be seeded")
+    database_url = invoice_fixture_url(root)
     command = json.load(sys.stdin)
     actor, deal_id = command["actor"], command["deal_id"]
     wms_enabled = command.get("wms_enabled", False)
@@ -34,12 +35,11 @@ async def main():
         raise ValueError("Invalid test actor")
     if type(deal_id) is not int or deal_id <= 0:
         raise ValueError("Invalid test deal")
-    db = Database(SimpleNamespace(database_url=URL.create(
-        "sqlite+aiosqlite", database=str(path)
-    ).render_as_string(hide_password=False)))
+    db = Database(SimpleNamespace(database_url=database_url))
     try:
         await db.connect()
         async with db.session_factory() as session:
+            await require_browser_fixture(session)
             deal = await session.get(Deal, deal_id)
             if not deal or not deal.number.startswith("E2E-DOC-"):
                 raise RuntimeError("Refusing to modify a non-E2E deal")
@@ -75,4 +75,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    configure_async_postgres_loop()
     asyncio.run(main())

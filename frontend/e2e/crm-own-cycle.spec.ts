@@ -1,10 +1,11 @@
 import { configureInstallationCompany } from "./installation-company";
+import { seedLegacyDealItem } from "./deal-fixtures";
 import { expect,test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-test("own: клиент → контакт → сделка → задача/история → счёт под заказ и чужой доступ", async ({ page, context, browser, baseURL }) => {
+test("own: клиент → контакт → сделка → задача/история → счёт под заказ и чужой доступ", { tag: "@postgres-invoice" }, async ({ page, context, browser, baseURL }) => {
   test.setTimeout(180_000);
   await context.clearCookies();
   await page.goto("/login");
@@ -86,15 +87,7 @@ test("own: клиент → контакт → сделка → задача/и�
   expect(historyKeys).toHaveLength(2);
   expect(historyKeys[0]).toBe(historyKeys[1]);
   expect(await (await page.request.get(`/api/sales/deals/${deal.id}/messages`)).json()).toHaveLength(1);
-  const selector = page.getByRole("combobox", { name: "Номенклатура (справочник из 1С через MDM)" });
-  const sku = selector.locator('option').filter({ hasText: 'QA-ORDER' });
-  await expect(sku).toHaveCount(1);
-  await selector.selectOption((await sku.getAttribute('value'))!);
-  await page.getByRole("spinbutton", { name: "Количество новой позиции", exact: true }).fill('2');
-  await page.getByLabel("Цена за единицу новой позиции", { exact: true }).fill('125.50');
-  const addedItem = page.waitForResponse((r) => r.url().endsWith(`/deals/${deal.id}/items`) && r.request().method() === 'POST');
-  await page.getByRole("button", { name: "Добавить", exact: true }).first().click();
-  expect((await addedItem).status()).toBe(201);
+  await seedLegacyDealItem(page.request, deal.id, "QA-ORDER");
   const actor = (await context.cookies()).find(cookie => cookie.name === "aios_actor")?.value;
   expect(actor).toBe("e2e_owner");
   const fixture = JSON.parse(execFileSync(process.env.E2E_PYTHON ?? "python", ["-m", "scripts.seed_own_cycle_e2e"], {
@@ -123,9 +116,10 @@ test("own: клиент → контакт → сделка → задача/и�
   await page.getByText("Получить предпросмотр", { exact: true }).click();
   await expect(page.getByText("Всего: 301.20 BYN", { exact: true })).toBeVisible();
   await page.getByRole("checkbox", { name: "Подтверждаю выпуск без резерва и проверенные данные счёта", exact: true }).check();
-  const issued = page.waitForResponse((r) => r.url().endsWith(`/deals/${deal.id}/documents`) && r.request().method() === "POST");
+  const issued = page.waitForResponse((r) => r.url().endsWith(`/deals/${deal.id}/invoice-issuance-v3`) && r.request().method() === "POST");
   await page.getByRole("button", { name: "Выпустить счёт под заказ", exact: true }).click();
   expect((await issued).status()).toBe(201);
+  await expect(page.getByRole("link", { name: "Открыть оригинал", exact: true })).toBeVisible();
   const documents = await (await page.request.get(`/api/sales/deals/${deal.id}/documents`)).json();
   expect(documents).toHaveLength(1);
   expect(Number(documents[0].amount)).toBe(301.2);

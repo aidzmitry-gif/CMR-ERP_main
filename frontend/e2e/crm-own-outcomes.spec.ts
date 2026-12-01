@@ -1,4 +1,5 @@
 import { configureInstallationCompany } from "./installation-company";
+import { seedLegacyDealItem } from "./deal-fixtures";
 import { expect, test, type APIResponse, type Response } from '@playwright/test';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -6,7 +7,7 @@ import { resolve } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 
 for (const mode of ['stock', 'on_order'] as const) {
-  test(`own outcomes preserve originals, tasks and ${mode} reserve`, async ({ page, context, browser, baseURL }) => {
+  test(`own outcomes preserve originals, tasks and ${mode} reserve`, { tag: "@postgres-invoice" }, async ({ page, context, browser, baseURL }) => {
     test.setTimeout(180_000);
     await context.clearCookies();
     await page.goto('/login');
@@ -42,15 +43,7 @@ for (const mode of ['stock', 'on_order'] as const) {
       text: `History ${nonce}`, channel: 'internal', request_key: `history-${nonce}`,
     } });
     expect(message.status()).toBe(201);
-    const selector = page.getByRole('combobox', { name: 'Номенклатура (справочник из 1С через MDM)' });
-    const sku = selector.locator('option').filter({ hasText: mode === 'stock' ? 'QA-STOCK' : 'QA-ORDER' });
-    await expect(sku).toHaveCount(1);
-    await selector.selectOption((await sku.getAttribute('value'))!);
-    await page.getByRole('spinbutton', { name: 'Количество новой позиции', exact: true }).fill('2');
-    await page.getByLabel('Цена за единицу новой позиции', { exact: true }).fill('125.50');
-    const added = page.waitForResponse(r => r.url().endsWith(`/deals/${deal.id}/items`) && r.request().method() === 'POST');
-    await page.getByRole('button', { name: 'Добавить', exact: true }).first().click();
-    expect((await added).status()).toBe(201);
+    await seedLegacyDealItem(page.request, deal.id, mode === "stock" ? "QA-STOCK" : "QA-ORDER");
     const actor = (await context.cookies()).find(cookie => cookie.name === 'aios_actor')?.value;
     expect(actor).toBe('e2e_owner');
     const fixture = JSON.parse(execFileSync(process.env.E2E_PYTHON ?? 'python', ['-m', 'scripts.seed_outcomes_e2e'], {
@@ -319,7 +312,7 @@ for (const mode of ['stock', 'on_order'] as const) {
       await page.goto(`/crm/deals/${deal.id}`);
       await expect(page.getByText(`Проверить ${nonce}`, { exact: true })).toBeVisible();
       const money = page.getByRole('region', { name: 'Оплата и деньги', exact: true });
-      await expect(money.getByRole('term')).toHaveText(['Сумма счёта (с НДС)', 'Оплачено', 'Остаток к оплате']);
+      await expect(money.getByRole('term')).toHaveText(['Сумма счёта (с НДС)', 'Оплачено', 'Остаток по счёту']);
       await expect(money.getByRole('definition')).toHaveText(['Нет данных', 'Нет данных', 'Нет данных']);
       await page.screenshot({ path: test.info().outputPath(`outcome-${mode}.png`), fullPage: true });
       const foreign = await browser.newContext({ baseURL });

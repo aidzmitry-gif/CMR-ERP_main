@@ -1,7 +1,6 @@
 """Synthetic-only prerequisites for existing owned CRM outcome E2E deals."""
 import asyncio
 import json
-import os
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -9,7 +8,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from sqlalchemy import select
-from sqlalchemy.engine import URL
 
 from config.access import USERS
 from core.domain.models import Counterparty, Sku
@@ -19,13 +17,16 @@ from modules.sales.accounting_ownership import DealOwnership
 from modules.sales.client_document_register import DealClientBinding, preview_snapshot
 from modules.sales.models import CrmClient, Deal, DealItem, LossReason
 from modules.wms.models import StockMovement, WarehouseDirectory, WarehouseEmployeeAccess
+from scripts.e2e_invoice_database import (
+    configure_async_postgres_loop,
+    invoice_fixture_url,
+    require_browser_fixture,
+)
 
 
 async def main():
     root = Path(__file__).resolve().parents[1]
-    path = root / "e2e.db"
-    if os.environ.get("AIOS_E2E_SEED") != "1" or not path.is_file() or path.is_symlink():
-        raise RuntimeError("Only an existing dedicated e2e.db may be seeded")
+    database_url = invoice_fixture_url(root)
     auth_state = root / "frontend/e2e/.auth/state.json"
     if not auth_state.is_file() or auth_state.is_symlink() or auth_state.stat().st_size > 16384:
         raise RuntimeError("Expected the local synthetic setup session")
@@ -38,11 +39,11 @@ async def main():
     actor, deal_id = command.get("actor"), command.get("deal_id")
     if actor != "e2e_owner" or type(deal_id) is not int or deal_id <= 0:
         raise ValueError("Invalid synthetic actor or deal")
-    db = Database(SimpleNamespace(database_url=URL.create(
-        "sqlite+aiosqlite", database=str(path)).render_as_string(hide_password=False)))
+    db = Database(SimpleNamespace(database_url=database_url))
     try:
         await db.connect()
         async with db.session_factory() as session:
+            await require_browser_fixture(session)
             deal = await session.get(Deal, deal_id)
             if not deal or not deal.number.startswith(("OUTCOME-stock-", "OUTCOME-on_order-")) or deal.owner_id != 2901:
                 raise RuntimeError("Refusing to modify a non-outcome synthetic deal")
@@ -88,4 +89,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    configure_async_postgres_loop()
     asyncio.run(main())
