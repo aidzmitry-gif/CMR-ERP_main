@@ -34,7 +34,7 @@ async def test_unconfigured_client_does_not_supply_demo_by_default():
     assert await client.fetch_stock() == []
 
 
-async def test_live_catalog_import_preserves_existing_stock_and_imports_sku(session, monkeypatch):
+async def test_live_catalog_import_preserves_existing_stock_without_creating_sku(session, monkeypatch):
     row = StockItem(sku_code="STOCK-UNKNOWN", warehouse="Verified warehouse", qty_available=7,
                     qty_reserved=2, qty_forecast=9, price=Decimal("12.50"), cost=Decimal("8.75"))
     session.add(row)
@@ -48,7 +48,7 @@ async def test_live_catalog_import_preserves_existing_stock_and_imports_sku(sess
     assert len(stocks) == 1
     assert (row.qty_available, row.qty_reserved, row.qty_forecast, row.price, row.cost, row.updated_at) == old
     sku = await session.scalar(select(Sku).where(Sku.code == "STOCK-UNKNOWN"))
-    assert sku is not None and sku.title == "Synthetic SKU"
+    assert sku is None
     assert summary["stock"] == 0
     assert summary["stock_unknown"] == 1
     assert summary["stock_source_available"] is False

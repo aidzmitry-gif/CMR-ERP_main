@@ -6,7 +6,76 @@ import pytest
 
 from core.services.registry import RegistryError
 from modules.integrations.module import IntegrationsModule
+from modules.integrations.purchase_source import purchase_original
 from modules.integrations.registry import RegistryClient
+
+
+@pytest.fixture
+def onec_service_expense():
+    document = "00000000-0000-0000-0000-000000000001"
+    organization = "00000000-0000-0000-0000-000000000002"
+    base_line = {
+        "ИдентификаторСтроки": "", "СтатьяРасходов": "00000000-0000-0000-0000-000000000003",
+        "СтатьяРасходов_Type": "Catalog_СтатьиРасходов", "АналитикаРасходов_Type": "Document_ЗаказКлиента",
+        "Подразделение_Key": "00000000-0000-0000-0000-000000000000", "СтавкаНДС": "НДС20", "Количество": "1",
+    }
+    return {
+        "Ref_Key": document, "DataVersion": "v1", "Posted": True, "DeletionMark": False,
+        "Организация_Key": organization, "Контрагент_Key": "00000000-0000-0000-0000-000000000004",
+        "Договор_Key": "00000000-0000-0000-0000-000000000005",
+        "Валюта_Key": "00000000-0000-0000-0000-000000000006",
+        "ХозяйственнаяОперация": "ЗакупкаУслуг", "НомерВходящегоДокумента": "Акт 1",
+        "ДатаВходящегоДокумента": "2026-09-10", "Date": "2026-09-11", "СуммаДокумента": "36.00",
+        "ЦенаВключаетНДС": True, "Расходы": [
+            {**base_line, "LineNumber": "2", "Ref_Key": document, "Содержание": "Доставка 2",
+             "АналитикаРасходов": "00000000-0000-0000-0000-000000000008",
+             "Цена": "24.00", "Сумма": "20.00", "СуммаНДС": "4.00", "СуммаСНДС": "24.00"},
+            {**base_line, "LineNumber": 1, "Содержание": "Доставка 1",
+             "АналитикаРасходов": "00000000-0000-0000-0000-000000000007",
+             "Цена": "12.00", "Сумма": "12.00", "СуммаНДС": "2.00", "СуммаСНДС": "12.00"},
+        ],
+    }
+
+
+def test_onec_service_expense_parses_inline_rows_in_source_order(onec_service_expense):
+    row = onec_service_expense
+    identity = (row["Ref_Key"], row["Организация_Key"], row["DataVersion"])
+    result = purchase_original(row, *identity, services_assets=True)
+
+    assert result["gross"] == "36.00"
+    assert [(line["number"], line["net"], line["vat"], line["gross"]) for line in result["lines"]] == [
+        (1, "10.00", "2.00", "12.00"), (2, "20.00", "4.00", "24.00"),
+    ]
+    assert [line["analytics"] for line in result["lines"]] == [
+        row["Расходы"][1]["АналитикаРасходов"], row["Расходы"][0]["АналитикаРасходов"],
+    ]
+    assert row["Расходы"][0]["LineNumber"] == "2"
+    row["Расходы"].reverse()
+    assert purchase_original(row, *identity, services_assets=True) == result
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("Ref_Key", "00000000-0000-0000-0000-000000000009", "другому документу"),
+    ("Ref_Key", None, "Отсутствует ссылка"),
+    ("LineNumber", 2, "последовательность"),
+    ("LineNumber", 3, "последовательность"),
+    ("Сумма", "11.00", "не совпадают с итогом"),
+])
+def test_onec_service_expense_rejects_conflicting_inline_rows(onec_service_expense, field, value, message):
+    row = onec_service_expense
+    row["Расходы"][1][field] = value
+    with pytest.raises(ValueError, match=message):
+        purchase_original(row, row["Ref_Key"], row["Организация_Key"], "v1", services_assets=True)
+
+
+def test_onec_service_expense_does_not_infer_vat_mode_or_header_version(onec_service_expense):
+    row = onec_service_expense
+    identity = (row["Ref_Key"], row["Организация_Key"])
+    with pytest.raises(ValueError, match="версия первички"):
+        purchase_original(row, *identity, "v2", services_assets=True)
+    row["ЦенаВключаетНДС"] = False
+    with pytest.raises(ValueError, match="не совпадают с итогом"):
+        purchase_original(row, *identity, "v1", services_assets=True)
 
 
 def _legal_kind_rows():
@@ -215,7 +284,14 @@ async def test_onec_ambiguous_branch_wire_is_never_treated_as_legal_entity(api, 
 async def test_1c_sync(session, api):
     from sqlalchemy import select
 
-    from core.domain.models import Counterparty, CounterpartyAlias, OutboxEvent
+    from core.domain.models import Counterparty, CounterpartyAlias, OutboxEvent, Sku
+
+    session.add_all([
+        Sku(code="AKB-60", title="Аккумулятор 60 А·ч", unit="шт"),
+        Sku(code="AKB-75", title="Аккумулятор 75 А·ч", unit="шт"),
+        Sku(code="ROLL-5", title="Лист горячекатаный 5 мм", unit="шт"),
+    ])
+    await session.flush()
 
     r = await api.post("/integrations/1c/sync")
     assert r.status_code == 200

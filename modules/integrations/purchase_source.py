@@ -205,6 +205,13 @@ def purchase_original(row, document_id, organization_ref, version, *, services_a
     goods = row["Расходы" if services_assets else "Товары"]
     if not isinstance(goods, list) or not goods:
         raise ValueError("Отсутствуют строки первичного документа.")
+    price_includes_vat = False
+    if services_assets:
+        price_includes_vat = row["ЦенаВключаетНДС"]
+        if not isinstance(price_includes_vat, bool):
+            raise ValueError("В документе 1С не указан способ учёта НДС в цене.")
+        by_number = {str(line.get("LineNumber")): line for line in goods if isinstance(line, dict)}
+        goods = [by_number.get(str(index)) for index in range(1, len(goods) + 1)]
     lines = []
     for index, line in enumerate(goods, 1):
         if not isinstance(line, dict) or str(line.get("LineNumber")) != str(index):
@@ -213,7 +220,7 @@ def purchase_original(row, document_id, organization_ref, version, *, services_a
         if gross < vat:
             raise ValueError("НДС превышает сумму строки первички.")
         if services_assets:
-            lines.append(service_expense_line(line, index, gross, vat, document_id))
+            lines.append(service_expense_line(line, index, gross, vat, document_id, price_includes_vat))
             continue
         lines.append({"number": index, "item_ref": reference(line.get("Номенклатура_Key")),
                       "article_ref": reference(line.get("СтатьяРасходов_Key"), optional=True),
@@ -230,13 +237,11 @@ def purchase_original(row, document_id, organization_ref, version, *, services_a
             "document_date": source_date(row["ДатаВходящегоДокумента"]), "operation_date": source_date(row["Date"]),
             "gross": format(total, ".2f"), "lines": lines}
     if services_assets:
-        if not isinstance(row["ЦенаВключаетНДС"], bool):
-            raise ValueError("В документе 1С не указан способ учёта НДС в цене.")
-        original["price_includes_vat"] = row["ЦенаВключаетНДС"]
+        original["price_includes_vat"] = price_includes_vat
     return original
 
 
-def service_expense_line(line, index, gross, vat, document_id):
+def service_expense_line(line, index, gross, vat, document_id, price_includes_vat):
     strings = (
         ("description", "Содержание", 300, False),
         ("source_line_id", "ИдентификаторСтроки", 128, True),
@@ -251,10 +256,12 @@ def service_expense_line(line, index, gross, vat, document_id):
         if not isinstance(value, str) or len(value) > limit or (not allow_empty and not value.strip()):
             raise ValueError(f"Строка {index}: некорректное поле «{field}».")
         details[key] = value
-    if reference(line.get("Ref_Key")) != document_id:
+    # 1C may omit the parent key on rows embedded in the verified document.
+    if "Ref_Key" in line and reference(line["Ref_Key"]) != document_id:
         raise ValueError(f"Строка {index} относится к другому документу 1С.")
-    net = money(line.get("Сумма"))
-    if net + vat != gross:
+    amount = money(line.get("Сумма"))
+    net = gross - vat
+    if amount != net and (not price_includes_vat or amount != gross):
         raise ValueError(f"Строка {index}: сумма без НДС и НДС не совпадают с итогом.")
     if vat and details["vat_rate"].strip() in {"БезНДС", "Без НДС", "НДС0", "0%"}:
         raise ValueError(f"Строка {index}: сумма НДС противоречит указанной ставке.")
