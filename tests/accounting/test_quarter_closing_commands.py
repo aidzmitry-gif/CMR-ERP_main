@@ -984,9 +984,35 @@ async def test_keeps_existing_month_and_receipt_history_after_reopening(client, 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("accounting_pg_revision", ["0267", "0270", "head"], indirect=True)
+@pytest.mark.parametrize("accounting_pg_revision", ["0267", "0270"], indirect=True)
+async def test_quarter_finalization_migration_supports_existing_close_schema(
+    pg_factory, accounting_pg_revision,  # noqa: F811
+):
+    async with pg_factory() as session:
+        if accounting_pg_revision == "0270":
+            assert await quarter_closing._can_finalize_closed_months(session)
+            return
+
+        assert not await quarter_closing._can_finalize_closed_months(session)
+        posting_validator = text("""
+            SELECT pg_get_functiondef('accounting.validate_quarter_close_packet(integer)'::regprocedure)
+        """)
+        original_validator = await session.scalar(posting_validator)
+        revision = "0268_quarter_finalization.py"
+
+        await run_migration(session, revision, "upgrade")
+        assert await quarter_closing._can_finalize_closed_months(session)
+        await run_migration(session, revision, "downgrade")
+        assert not await quarter_closing._can_finalize_closed_months(session)
+        assert await session.scalar(posting_validator) == original_validator
+        await run_migration(session, revision, "upgrade")
+        assert await quarter_closing._can_finalize_closed_months(session)
+        await session.commit()
+
+
+@pytest.mark.integration
 async def test_finalize_already_closed_months_and_preserve_both_quarter_reports(
-    pg_factory, pg_book, posting, accounting_pg_revision,  # noqa: F811
+    pg_factory, pg_book, posting,  # noqa: F811
 ):
     quarter = "2026-Q3"
     org = pg_book[0]
@@ -1009,31 +1035,6 @@ async def test_finalize_already_closed_months_and_preserve_both_quarter_reports(
                                "opening_balance_treatment": "include", "reference": "Synthetic closing instructions"},
         ))
         await session.commit()
-
-        if accounting_pg_revision != "head":
-            # Check historical readiness and the 0268 round trip on their own
-            # schemas. Report composition below needs today's VAT and service tables.
-            monthly_ids = []
-            for month in months:
-                await record_income(session, org, posting, policy, month + "-03", "40.00", f"income-{month}")
-                _, monthly = await close(session, org, month)
-                monthly_ids.append(monthly.id)
-            if accounting_pg_revision == "0267":
-                blocked = await quarter_closing.readiness(session, org, quarter)
-                assert blocked["status"] == "blocked" and "обновите схему" in blocked["blocker"]
-                await run_migration(session, "0268_quarter_finalization.py", "upgrade")
-                await session.commit()
-                assert (await quarter_closing.readiness(session, org, quarter))["status"] == "ready"
-                await run_migration(session, "0268_quarter_finalization.py", "downgrade")
-                await session.commit()
-                assert (await quarter_closing.readiness(session, org, quarter))["status"] == "blocked"
-                await run_migration(session, "0268_quarter_finalization.py", "upgrade")
-                await session.commit()
-            review = await quarter_closing.readiness(session, org, quarter)
-            assert review["status"] == "ready"
-            assert all(row["status"] == "closed" for row in review["months"])
-            assert [row["receipt_id"] for row in review["months"]] == monthly_ids
-            return
 
         catalog_receipt = await expenses.execute(session, org, "tester", "catalog", CatalogCommand(
             request_key=uuid4(), expected_revision=0, action="template", evidence="Synthetic expense catalog",
