@@ -1577,7 +1577,7 @@ export function CatalogPickerModal({
         {/* header */}
         <header className="flex items-start gap-2 border-b border-line px-3 py-2.5 sm:items-center sm:gap-3 sm:px-4">
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[14px] font-bold text-ink">
+            <div className="line-clamp-2 break-words text-[14px] font-bold text-ink sm:block sm:truncate">
               🛒 Подбор товара · {counterparty || "Контрагент не указан"}
             </div>
             <div className="text-[11px] text-faint">Выберите товары и количество → добавьте в подбор → перенесите в документ</div>

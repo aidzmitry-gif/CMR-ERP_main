@@ -166,7 +166,7 @@ export default async function DealDetailPage({ params, searchParams }: { params:
             <ShipStub />
             <DealCalls dealId={id} roles={roles} accessToken={token} />
             <DeliveryStub />
-            <DealItems dealId={id} />
+            <DealItems dealId={id} counterparty={d.company} />
             <DealTasks dealId={id} />
             <DealDocumentWorkspace key={id} dealId={id} org={documentOrg} initialDocumentId={documentId} />
             <DocumentEmailPanel dealId={id} />
