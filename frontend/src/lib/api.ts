@@ -362,7 +362,9 @@ export async function fetchDealDetail(
       stage_entered_at?: string | null;
       stage_info?: SalesStage | null;
       active_stages?: (SalesStage & { kind: "normal" | "won" | "cond_lost" | "lost" })[];
-      card_rules?: { can_edit: boolean } | null;
+      card_rules?: DealDetail["cardRules"];
+      card_edit_token?: string;
+      next_step_task?: { id: number; fingerprint?: string | null } | null;
       items?: { title: string; last_price: number | null; min_price: number | null }[];
       counterparty_ref?: {
         id: number;
@@ -386,7 +388,9 @@ export async function fetchDealDetail(
       number: d.number,
       funnelCode: d.funnel,
       tenderStages,
-      canEditTender: isTender ? d.card_rules?.can_edit : undefined,
+      cardRules: d.card_rules,
+      cardEditToken: typeof d.card_edit_token === "string" && /^[0-9a-f]{64}$/.test(d.card_edit_token)
+        ? d.card_edit_token : undefined,
       company: d.counterparty,
       // Контрагент из MDM (резолв по имени на бэке): id/УНП/источники для <SourceTag> и
       // связанных блоков. None с бэка → undefined → honest-empty (нет в витрине).
@@ -405,6 +409,9 @@ export async function fetchDealDetail(
       amount: Number(d.amount ?? 0),
       priority: toPriority(d.priority),
       nextStep: d.next_step ?? "",
+      nextStepAt: d.next_step_at ?? undefined,
+      nextStepTask: d.next_step_task && Number.isSafeInteger(d.next_step_task.id) && d.next_step_task.id > 0
+        ? { id: d.next_step_task.id, fingerprint: d.next_step_task.fingerprint ?? null } : undefined,
       contact: d.owner || "",
       datetime: stepAt && Number.isFinite(stepAt.getTime())
         ? `${stepAt.toLocaleString("ru-RU", {
@@ -1255,32 +1262,79 @@ export async function updateDeal(
 }
 
 /** Save the card editor only if its original fields are still current. */
+/** Compare the stored UTC microseconds without rounding a server deadline to browser milliseconds. */
+export function isoInstantMicros(value: string): bigint | null {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
+  if (!match || match[0] !== value) return null;
+  const [, local, fraction, zone = "Z"] = match;
+  const wall = new Date(local + "Z");
+  const utc = Date.parse(local + zone);
+  if (!Number.isFinite(utc) || !Number.isFinite(wall.getTime()) || !wall.toISOString().startsWith(local)) return null;
+  return BigInt(utc) * 1000n + BigInt((fraction ?? "").padEnd(6, "0"));
+}
+
+function customFieldReceipt(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { values, revision } = value as Record<string, unknown>;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
+      !values || typeof values !== "object" || Array.isArray(values)) return null;
+  return { revision, values: values as Record<string, unknown> };
+}
+
+function matchesCustomFieldReceipt(request: unknown, result: unknown) {
+  const expected = customFieldReceipt(request);
+  const actual = customFieldReceipt(result);
+  if (!expected || !actual || actual.revision !== expected.revision + 1) return false;
+  const entries = Object.entries(expected.values);
+  return Object.keys(actual.values).length === entries.length && entries.every(([key, value]) =>
+    (value === null || typeof value === "string") &&
+    Object.hasOwn(actual.values, key) && actual.values[key] === (typeof value === "string" ? value.trim() || null : null));
+}
+
 export async function updateDealFieldsIfCurrent(
   id: string,
   fields: Record<string, unknown>,
   editToken: string,
-): Promise<"saved" | "conflict" | "unconfirmed"> {
+  ruleVersion?: number,
+): Promise<"saved" | "conflict" | "unconfirmed" | { validationMessage: string; validationFieldId?: string }> {
   if (!/^[0-9a-f]{64}$/.test(editToken) || !/^[1-9]\d*$/.test(id)) return "unconfirmed";
   try {
     const res = await fetch(`/api/sales/deals/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...fields, expected_edit_token: editToken }),
+      body: JSON.stringify({ ...fields, expected_edit_token: editToken, expected_card_rule_version: ruleVersion }),
     });
     if (res.status === 409) return "conflict";
+    if (res.status === 422 && ruleVersion !== undefined) {
+      const detail = (await res.json().catch(() => null))?.detail;
+      const message = typeof detail === "string" ? detail : detail?.message;
+      if (typeof message !== "string" || !message.trim()) return "unconfirmed";
+      const fieldId = typeof detail?.fieldId === "string" && /^custom-[0-9a-f]{32}$/.test(detail.fieldId)
+        ? detail.fieldId : undefined;
+      return { validationMessage: message, validationFieldId: fieldId };
+    }
     if (!res.ok) return "unconfirmed";
     const receipt: unknown = await res.json();
     if (!receipt || typeof receipt !== "object") return "unconfirmed";
     const saved = receipt as Record<string, unknown>;
     if (saved.id !== Number(id) || typeof saved.edit_token !== "string"
         || !/^[0-9a-f]{64}$/.test(saved.edit_token)) return "unconfirmed";
-    const editorFields = new Set(["title", "amount", "next_step", "deal_date", "ship_deadline",
-      "penalty_rate_pct", "penalty_cap_pct", "penalty_terms"]);
-    const numbers = new Set(["amount", "penalty_rate_pct", "penalty_cap_pct"]);
+    const editorFields = new Set(["title", "amount", "next_step", "next_step_at", "deal_date", "ship_deadline",
+      "penalty_rate_pct", "penalty_cap_pct", "penalty_terms", "probability", "expected_close_date", "priority",
+      "counterparty_id", "owner_id"]);
+    const numbers = new Set(["amount", "penalty_rate_pct", "penalty_cap_pct", "probability", "counterparty_id", "owner_id"]);
     for (const [key, expected] of Object.entries(fields)) {
+      if (key === "custom_update") {
+        if (!matchesCustomFieldReceipt(expected, saved.custom_update)) return "unconfirmed";
+        continue;
+      }
       if (!editorFields.has(key)) return "unconfirmed";
       const actual = saved[key];
-      if (numbers.has(key)) {
+      if (key === "next_step_at" && expected !== null) {
+        const expectedInstant = typeof expected === "string" ? isoInstantMicros(expected) : null;
+        if (expectedInstant === null || typeof actual !== "string"
+            || isoInstantMicros(actual) !== expectedInstant) return "unconfirmed";
+      } else if (numbers.has(key)) {
         if (expected === null ? actual !== null : typeof actual !== "number"
             || !Number.isFinite(actual) || actual !== expected) return "unconfirmed";
       } else if (actual !== expected) return "unconfirmed";

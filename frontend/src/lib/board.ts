@@ -967,6 +967,8 @@ export function marginForecastResult(
   };
 }
 
+export const DEAL_NEXT_STEP_SAVED = "crm:deal-next-step-saved";
+
 export type DealTransitionSnapshot = {
   version: 1;
   funnel: string;

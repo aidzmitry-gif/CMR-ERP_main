@@ -13,6 +13,7 @@ import { DealClient360 } from "@/components/deal-client-360";
 import { DealContacts } from "@/components/deal-contacts";
 import { DealLinkedDeals } from "@/components/deal-linked-deals";
 import { DealEditButton } from "@/components/deal-edit-button";
+import { DealConfiguredEditButton } from "@/components/deal-configured-edit-button";
 import { DealFieldHistory } from "@/components/deal-field-history";
 import { DocumentEmailPanel } from "@/components/kanban/document-email-panel";
 import { DealHandoffBlock } from "@/components/deal-handoff";
@@ -46,6 +47,11 @@ export default async function DealDetailPage({ params, searchParams }: { params:
   // Активная стадия — из бэка (DealDetail.stage.idx); fallback 0 при отсутствии стадии.
   const stages = d.tenderStages ?? PROGRESSION_STAGES;
   const stageIdx = d.stage?.idx ?? (d.funnelCode === "tenders" ? -1 : 0);
+  const editor = {
+    dealId: id, title: d.description, amount: d.amount, nextStep: d.nextStep, dealDate: d.dealDate,
+    shipDeadline: d.shipDeadline ?? "", penaltyRatePct: d.penaltyRatePct ?? null,
+    penaltyCapPct: d.penaltyCapPct ?? null, penaltyTerms: d.penaltyTerms ?? "",
+  };
 
   return (
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
@@ -118,18 +124,19 @@ export default async function DealDetailPage({ params, searchParams }: { params:
               )}
             </div>
             <div className="flex flex-wrap gap-2">
-              <DealEditButton
-                dealId={id}
-                editToken={d.editToken}
-                title={d.description}
-                amount={d.amount}
-                nextStep={d.nextStep}
-                dealDate={d.dealDate}
-                shipDeadline={d.shipDeadline ?? ""}
-                penaltyRatePct={d.penaltyRatePct ?? null}
-                penaltyCapPct={d.penaltyCapPct ?? null}
-                penaltyTerms={d.penaltyTerms ?? ""}
-              />
+              {d.cardRules ? (
+                <DealConfiguredEditButton {...editor}
+                  editToken={d.cardEditToken}
+                  company={d.company}
+                  rules={d.cardRules}
+                  nextStepAt={d.nextStepAt}
+                  nextStepTaskId={d.nextStepTask?.id}
+                  nextStepTaskFingerprint={d.nextStepTask?.fingerprint ?? undefined}
+                  expectedCloseDate={d.expectedCloseDate}
+                  probability={d.probability}
+                  priority={d.cardRules.problems.some(problem => problem.field_id === "priority") ? "" : d.priority}
+                />
+              ) : <DealEditButton {...editor} editToken={d.editToken} />}
               <DealFieldHistory dealId={id} />
             </div>
           </div>
@@ -144,7 +151,8 @@ export default async function DealDetailPage({ params, searchParams }: { params:
           {stages.length > 0 && <Stages stages={stages} currentIdx={stageIdx} />}
         </Card>
 
-        {d.funnelCode === "tenders" && <DealTender key={id} dealId={id} canEdit={d.canEditTender} />}
+        {d.funnelCode === "tenders" && <DealTender key={id} dealId={id} rules={d.cardRules}
+          canEdit={d.cardRules?.can_edit} canOpenEditor={Boolean(d.cardEditToken && d.cardRules?.can_edit)} />}
 
         {/* ── ОСНОВНАЯ СЕТКА: 1.5fr / 1fr; порядок блоков как в render() прототипа. ── */}
         {/* TODO(Step B): вынести stub-карточки в frontend/src/components/deal/ —

@@ -107,11 +107,42 @@ export interface DealItemView {
   minPrice?: number;
 }
 
+export type DealCustomCardField = {
+  id: string;
+  label: string;
+  block: string;
+  type: "text" | "number" | "date" | "email" | "phone";
+  value: string | null;
+};
+
+export type DealCustomUpdate = {
+  revision: number;
+  values: Record<string, string | null>;
+};
+
+export type DealCardRules = {
+  custom_revision?: number;
+  custom_fields?: DealCustomCardField[];
+  version: number;
+  stage_available: boolean;
+  can_edit: boolean;
+  can_assign_owner?: boolean;
+  requires_task?: boolean;
+  owner_missing?: boolean;
+  step_scope?: { organization_id: number; installation_revision: number } | null;
+  required: string[];
+  hidden: string[];
+  problems: { field_id: string; message: string; task_required: boolean }[];
+};
+
 export interface DealDetail {
   number: string;
   funnelCode?: string;
   tenderStages?: SalesStage[];
-  canEditTender?: boolean;
+  cardRules?: DealCardRules | null;
+  cardEditToken?: string;
+  nextStepAt?: string;
+  nextStepTask?: { id: number; fingerprint: string | null };
   editToken?: string;
   company: string;
   description: string;

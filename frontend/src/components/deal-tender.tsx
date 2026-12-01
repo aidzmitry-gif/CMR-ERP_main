@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
 import { captureAuthGeneration } from "@/lib/auth-generation";
 import { minskManualAt, minskWallFromInstant } from "@/lib/board";
+import { DEAL_RULE_EDIT_REQUEST, dealRuleEditTarget, type DealRuleEditRequest, type TenderTaskPlan } from "@/lib/sales-stages";
+import type { DealCardRules } from "@/lib/types";
 
 type Action = "deadline" | "submit" | "correct";
 type Entry = {
@@ -86,13 +88,22 @@ function isContext(value: unknown): value is Context {
     && (row.next_before === null || Number.isSafeInteger(row.next_before) && row.next_before > 0);
 }
 
-export function DealTender({ dealId, canEdit = true }: { dealId: string; canEdit?: boolean }) {
+export function DealTender({ dealId, canEdit = true, rules, canOpenEditor }: {
+  dealId: string;
+  canEdit?: boolean;
+  rules?: DealCardRules | null;
+  canOpenEditor?: boolean;
+}) {
   const router = useRouter();
   const [context, setContext] = useState<Context | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [status, setStatus] = useState<{
     text: string;
     error?: boolean;
+    requiredField?: string;
+    requiredFieldIds?: string[];
+    tenderTask?: TenderTaskPlan;
+    hasEditableCustomFields?: boolean;
   }>();
   const [reading, setReading] = useState(true);
   const [sending, setSending] = useState(false);
@@ -102,6 +113,7 @@ export function DealTender({ dealId, canEdit = true }: { dealId: string; canEdit
   const [clockOffset, setClockOffset] = useState(0);
   const scope = useRef<{ generation: string | null } | null>(null);
   const pending = useRef(false);
+  const submitButton = useRef<HTMLButtonElement>(null);
   const fieldsetId = `tender-${dealId}`;
   const path = `/api/sales/deals/${dealId}/tender`;
 
@@ -208,9 +220,29 @@ export function DealTender({ dealId, canEdit = true }: { dealId: string; canEdit
         setRetry(null);
         const detail = value?.detail;
         if (detail?.code === "tender_late_reason_required") setRequireLateReason(true);
+        const taskScope = detail?.tenderTaskScope;
+        const tenderTask = detail?.taskRequired === true &&
+          Number.isSafeInteger(taskScope?.organization_id) && taskScope.organization_id > 0 &&
+          Number.isSafeInteger(taskScope?.installation_revision) && taskScope.installation_revision > 0 &&
+          Number.isSafeInteger(detail.ruleVersion) && detail.ruleVersion > 0
+          ? { scope: taskScope, ruleVersion: detail.ruleVersion } : undefined;
+        const requiredField = response.status === 422 && detail?.code === "crm_deal_rule_fields_required"
+          && typeof detail.fieldId === "string" && (detail.taskRequired !== true || tenderTask || rules?.requires_task === true)
+          ? detail.fieldId : undefined;
+        const requiredFieldIds: string[] = requiredField ? [requiredField] : [];
+        if (requiredField && Array.isArray(detail.fields)) {
+          for (const problem of detail.fields.slice(0, 512)) {
+            if (typeof problem?.fieldId === "string" && problem.fieldId !== requiredField) {
+              requiredFieldIds.push(problem.fieldId);
+            }
+          }
+        }
+        const editableCustomFields = rules?.custom_fields;
+        const hasEditableCustomFields = tenderTask !== undefined
+          && editableCustomFields?.some(field => requiredFieldIds.includes(field.id));
         setStatus({ text: typeof detail === "string" ? detail
           : typeof detail?.message === "string" ? detail.message : "Проверьте данные и права на изменение сделки.",
-          error: true });
+          error: true, requiredField, requiredFieldIds, tenderTask, hasEditableCustomFields });
         if (response.status === 409) await load(owner);
       } else {
         throw new Error("Tender write not observed");
@@ -318,7 +350,7 @@ export function DealTender({ dealId, canEdit = true }: { dealId: string; canEdit
             {correctionConflict && <p className="text-sm text-muted">Запись подачи изменилась. Откройте исправление заново.</p>}
             {submissionHint && <p id={`${fieldsetId}-submission-hint`} className="text-sm text-muted">{submissionHint}</p>}
             <div className="flex flex-wrap gap-2">
-              <Button type="submit" aria-describedby={submissionHint ? `${fieldsetId}-submission-hint` : undefined}
+              <Button ref={submitButton} type="submit" aria-describedby={submissionHint ? `${fieldsetId}-submission-hint` : undefined}
                 disabled={disabled || (needsReason && !draft.lateReason.trim())
                 || (draft.correction ? !actual || !draft.correctionReason.trim() || correctionConflict
                   : !context.deadline || deadlineDirty || deadlineConflict)}>
@@ -349,6 +381,24 @@ export function DealTender({ dealId, canEdit = true }: { dealId: string; canEdit
           <p role={status.error ? "alert" : "status"} className={status.error ? "text-sm text-red-700 dark:text-red-200" : "text-sm"}>
             {status.text}
           </p>
+          {canOpenEditor && status.requiredField && dealRuleEditTarget(rules, status.requiredField, status.tenderTask) &&
+            <button type="button" className="text-sm text-accent-ink underline" onClick={event => {
+              const owner = scope.current;
+              if (!owner || !active(owner) || !status.requiredField) return;
+              window.dispatchEvent(new CustomEvent<DealRuleEditRequest>(DEAL_RULE_EDIT_REQUEST, {
+                detail: {
+                  dealId, fieldId: status.requiredField, generation: owner.generation, trigger: event.currentTarget,
+                  tenderTask: status.tenderTask,
+                  requiredFieldIds: status.requiredFieldIds,
+                  onSaved: () => {
+                    if (!active(owner)) return;
+                    setStatus({ text: status.tenderTask ? "Задача запланирована." : "Поля сохранены." });
+                    submitButton.current?.focus();
+                  },
+                },
+              }));
+            }}>{status.hasEditableCustomFields ? "Запланировать шаг и заполнить поля"
+              : status.tenderTask ? "Запланировать шаг" : "Заполнить поля"}</button>}
         </div>}
         {retry && <Button variant="secondary" disabled={sending} onClick={() => void send(retry)}>Повторить подтверждение</Button>}
       </CardBody>

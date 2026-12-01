@@ -92,7 +92,7 @@ function awareTime(value: unknown): value is string {
   return offsetHour <= 23 && offsetMinute <= 59;
 }
 
-function canonicalUtc(value: unknown): string {
+export function canonicalUtc(value: unknown): string {
   if (!awareTime(value)) return fail("invalid-resolution");
   const match = wholeMatch(AWARE_TIME, value);
   if (match === null || !(match[8] === "Z" || match[8] === "+00:00")) return fail("invalid-resolution");
@@ -119,7 +119,7 @@ function canonicalJson(value: unknown): string {
   return encoded;
 }
 
-async function sha256Hex(value: unknown): Promise<string> {
+export async function sha256Hex(value: unknown): Promise<string> {
   if (!globalThis.crypto?.subtle || typeof TextEncoder === "undefined") return fail("crypto-unavailable");
   try {
     const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson(value)));

@@ -111,4 +111,25 @@ describe("DealTender", () => {
     expect(screen.getByLabelText("Срок подачи по Минску")).toHaveValue("2026-11-18T10:30");
     expect(screen.getByRole("button", { name: "Отметить подачу" })).toBeEnabled();
   });
+
+  it.each([
+    { taskRequired: true, canEdit: true, shortcut: false },
+    { taskRequired: false, canEdit: false, shortcut: false },
+    { taskRequired: false, canEdit: true, shortcut: true },
+  ])("offers an editable next step only when it resolves the refusal ($taskRequired, $canEdit)", async ({
+    taskRequired, canEdit, shortcut,
+  }) => {
+    fetchMock.mockResolvedValueOnce(response(context())).mockResolvedValueOnce(response({
+      detail: {
+        code: "crm_deal_rule_fields_required", fieldId: "nextStep", taskRequired,
+        message: taskRequired ? "Выберите действующую задачу этой сделки" : "Заполните поле «Следующий шаг»",
+      },
+    }, 422));
+    render(<DealTender dealId="42" canOpenEditor rules={{
+      version: 1, stage_available: true, can_edit: canEdit, required: [], hidden: [], problems: [],
+    }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Отметить подачу" }));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(Boolean(screen.queryByRole("button", { name: "Заполнить поля" }))).toBe(shortcut);
+  });
 });

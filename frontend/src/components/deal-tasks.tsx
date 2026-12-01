@@ -1,5 +1,7 @@
 "use client";
 
+import { DEAL_NEXT_STEP_SAVED } from "@/lib/board";
+
 import clsx from "clsx";
 import { CheckSquare, Clock, ListTodo, Plus } from "lucide-react";
 import Link from "next/link";
@@ -118,8 +120,19 @@ function ScopedDealTasks({ dealId }: { dealId: string }) {
   useEffect(() => {
     active.current = true;
     void refresh();
-    return () => { active.current = false; readVersion.current += 1; };
-  }, [refresh, revision]);
+    const onStepSaved = (event: Event) => {
+      if ((event as CustomEvent<{ dealId: number }>).detail?.dealId === Number(dealId)) {
+        setLoadError(false);
+        void refresh();
+      }
+    };
+    window.addEventListener(DEAL_NEXT_STEP_SAVED, onStepSaved);
+    return () => {
+      active.current = false;
+      readVersion.current += 1;
+      window.removeEventListener(DEAL_NEXT_STEP_SAVED, onStepSaved);
+    };
+  }, [dealId, refresh, revision]);
 
   async function onAdd() {
     if (!title.trim() || mutationInFlight.current) return;

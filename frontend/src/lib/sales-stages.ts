@@ -1,3 +1,35 @@
+import type { DealCardRules } from "@/lib/types";
+
+export const DEAL_RULE_EDIT_FIELDS = new Map([
+  ["title", "title"], ["amount", "amount"], ["nextStep", "next_step"], ["nextDate", "next_step_at"],
+  ["deadline", "ship_deadline"], ["closeDate", "expected_close_date"], ["probability", "probability"],
+  ["priority", "priority"], ["client", "counterparty_id"], ["owner", "owner_id"],
+]);
+
+export const DEAL_RULE_EDIT_REQUEST = "crm:deal-rule-edit";
+export type TenderTaskPlan = {
+  scope: NonNullable<DealCardRules["step_scope"]>;
+  ruleVersion: number;
+};
+
+export type DealRuleEditRequest = {
+  dealId: string;
+  fieldId: string;
+  generation: string | null;
+  trigger: HTMLButtonElement;
+  tenderTask?: TenderTaskPlan;
+  requiredFieldIds?: string[];
+  onSaved?: () => void;
+};
+
+export function dealRuleEditTarget(rules: DealCardRules | null | undefined, fieldId: string, tenderTask?: TenderTaskPlan) {
+  if (!rules?.can_edit) return undefined;
+  if (tenderTask) return fieldId === "nextStep" && rules.version === tenderTask.ruleVersion ? "next_step" : undefined;
+  if (rules.hidden.includes(fieldId)) return undefined;
+  if (fieldId === "owner" && (!rules.can_assign_owner || !rules.owner_missing)) return undefined;
+  return DEAL_RULE_EDIT_FIELDS.get(fieldId) ?? rules.custom_fields?.find(field => field.id === fieldId)?.id;
+}
+
 /**
  * Канон стадий воронки продаж — единый фронтовый источник (SALES-43).
  * Зеркало backend `modules/sales/stages.py` (Сделки 2.0, цена ДО встречи):
