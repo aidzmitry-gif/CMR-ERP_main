@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
 import { ROLE_COOKIE, TOKEN_COOKIE, USER_COOKIE } from "@/lib/access";
+import { prepareAuthGenerationCookie, writeAuthGenerationCookie } from "@/lib/auth-generation-cookie";
 import { defaultPathForRole, resolveAppRole } from "@/lib/app-role";
 import {
   OIDC_STATE_COOKIE,
@@ -64,6 +65,12 @@ export async function GET(req: NextRequest): Promise<Response> {
   const roles = rolesFromAccessToken(tokens.access_token);
   const role = resolveAppRole(roles);
   const display = displayNameFromAccessToken(tokens.access_token);
+
+  const authGeneration = prepareAuthGenerationCookie();
+  if (!authGeneration) {
+    return redirectTo(req, "/login?error=session_unavailable");
+  }
+  writeAuthGenerationCookie((name, value, cookieOptions) => jar.set(name, value, cookieOptions), authGeneration);
 
   const opts = { path: "/", httpOnly: true, sameSite: "lax" as const, maxAge: YEAR };
   jar.set(TOKEN_COOKIE, tokens.access_token, {

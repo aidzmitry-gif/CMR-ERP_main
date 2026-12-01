@@ -3,6 +3,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { ROLE_COOKIE, TOKEN_COOKIE } from "@/lib/access";
+import { prepareAuthGenerationCookie } from "@/lib/auth-generation-cookie";
 import { isOnboardingRole, resolveAppRole } from "@/lib/app-role";
 import { frontendAuthMode, keycloakPublicConfig } from "@/lib/auth-mode";
 import {
@@ -39,12 +40,14 @@ export async function middleware(req: NextRequest): Promise<NextResponse> {
         refreshToken: refresh,
       });
       if (tokens?.access_token) {
-        // SSR must receive the refreshed token in THIS request. Setting only
-        // response cookies leaves the page fetching with an expired token.
-        applyOidcTokenCookies(tokens, (name, value) => req.cookies.set(name, value));
-        res = NextResponse.next({ request: { headers: req.headers } });
-        applyOidcTokenCookies(tokens, (name, value, opts) => res.cookies.set(name, value, opts));
-        role = resolveAppRole(rolesFromAccessToken(tokens.access_token));
+        const authGeneration = prepareAuthGenerationCookie();
+        if (authGeneration) {
+          // SSR and the response must see the same generation after token refresh.
+          applyOidcTokenCookies(tokens, (name, value) => req.cookies.set(name, value), authGeneration);
+          res = NextResponse.next({ request: { headers: req.headers } });
+          applyOidcTokenCookies(tokens, (name, value, opts) => res.cookies.set(name, value, opts), authGeneration);
+          role = resolveAppRole(rolesFromAccessToken(tokens.access_token));
+        }
       }
     }
   }

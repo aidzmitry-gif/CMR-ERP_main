@@ -3,6 +3,7 @@
 import { cookies } from "next/headers";
 
 import { TOKEN_COOKIE } from "@/lib/access";
+import { prepareAuthGenerationCookie } from "@/lib/auth-generation-cookie";
 import { keycloakPublicConfig } from "@/lib/auth-mode";
 import {
   REFRESH_COOKIE,
@@ -29,6 +30,8 @@ export async function ensureFreshAccessToken(): Promise<string | null> {
   });
   if (!tokens?.access_token) return access;
 
-  applyOidcTokenCookies(tokens, (name, value, opts) => jar.set(name, value, opts));
+  const authGeneration = prepareAuthGenerationCookie();
+  if (!authGeneration) return access;
+  applyOidcTokenCookies(tokens, (name, value, opts) => jar.set(name, value, opts), authGeneration);
   return tokens.access_token;
 }

@@ -5,6 +5,7 @@
 import { cookies } from "next/headers";
 
 import { ACTOR_COOKIE, LOGIN_COOKIE, ROLE_COOKIE, USER_COOKIE, type UserInfo } from "@/lib/access";
+import { prepareAuthGenerationCookie, writeAuthGenerationCookie } from "@/lib/auth-generation-cookie";
 import { frontendAuthMode } from "@/lib/auth-mode";
 
 const BASE = process.env.BACKEND_URL ?? "http://127.0.0.1:8000";
@@ -24,6 +25,12 @@ export async function POST(req: Request): Promise<Response> {
   if (!user) return Response.json({ error: "неизвестный пользователь" }, { status: 404 });
 
   const jar = await cookies();
+  const authGeneration = prepareAuthGenerationCookie();
+  if (!authGeneration) {
+    return Response.json({ error: "session_unavailable" }, { status: 503 });
+  }
+  writeAuthGenerationCookie((name, value, cookieOptions) => jar.set(name, value, cookieOptions), authGeneration);
+
   const opts = { path: "/", httpOnly: true, sameSite: "lax" as const, maxAge: YEAR };
   jar.set(ROLE_COOKIE, user.role, opts);
   jar.set(ACTOR_COOKIE, user.username, opts);

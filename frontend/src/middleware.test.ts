@@ -10,16 +10,12 @@ vi.mock("@/lib/auth-mode", () => ({
 vi.mock("@/lib/keycloak-token", () => ({
   REFRESH_COOKIE: "aios_refresh_token",
   accessTokenNeedsRefresh: (token: string | undefined) => token !== "fresh-token",
+  displayNameFromAccessToken: () => "Sales user",
   refreshAccessToken: vi.fn(),
   rolesFromAccessToken: vi.fn(() => ["sales"]),
 }));
-vi.mock("@/lib/oidc-cookies", () => ({
-  applyOidcTokenCookies: (
-    tokens: { access_token: string },
-    set: (name: string, value: string, opts: { path: string }) => void,
-  ) => set("aios_access_token", tokens.access_token, { path: "/" }),
-}));
 
+import { AUTH_GENERATION_COOKIE_NAME, isCanonicalAuthGeneration } from "@/lib/auth-generation";
 import { refreshAccessToken, rolesFromAccessToken } from "@/lib/keycloak-token";
 import { middleware } from "@/middleware";
 
@@ -91,6 +87,10 @@ describe("OIDC middleware session guard", () => {
     expect(req.cookies.get("aios_access_token")?.value).toBe("fresh-token");
     expect(res.cookies.get("aios_access_token")?.value).toBe("fresh-token");
     expect(res.headers.get("x-middleware-request-cookie")).toContain("aios_access_token=fresh-token");
+    const generation = res.cookies.get(AUTH_GENERATION_COOKIE_NAME)?.value;
+    expect(isCanonicalAuthGeneration(generation)).toBe(true);
+    expect(req.cookies.get(AUTH_GENERATION_COOKIE_NAME)?.value).toBe(generation);
+    expect(res.headers.get("x-middleware-request-cookie")).toContain(`${AUTH_GENERATION_COOKIE_NAME}=${generation}`);
     expect(res.headers.get("x-middleware-request-x-request-id")).toBe("request-1");
     expect(refreshAccessToken).toHaveBeenCalledWith({
       issuer: "https://auth.belakb.by/realms/aios",

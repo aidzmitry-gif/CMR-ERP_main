@@ -3,11 +3,24 @@
 import { cookies } from "next/headers";
 
 import { ACTOR_COOKIE, LOGIN_COOKIE, ROLE_COOKIE, TOKEN_COOKIE, USER_COOKIE } from "@/lib/access";
+import { AUTH_GENERATION_COOKIE_NAME } from "@/lib/auth-generation";
+import { prepareAuthGenerationCookie, writeAuthGenerationCookie } from "@/lib/auth-generation-cookie";
 import { keycloakPublicConfig } from "@/lib/auth-mode";
 import { OIDC_STATE_COOKIE, OIDC_VERIFIER_COOKIE, REFRESH_COOKIE } from "@/lib/keycloak";
 
 export async function POST(req: Request): Promise<Response> {
   const jar = await cookies();
+  const authGeneration = prepareAuthGenerationCookie();
+  if (authGeneration) {
+    try {
+      writeAuthGenerationCookie((name, value, cookieOptions) => jar.set(name, value, cookieOptions), authGeneration);
+    } catch {
+      jar.delete(AUTH_GENERATION_COOKIE_NAME);
+    }
+  } else {
+    jar.delete(AUTH_GENERATION_COOKIE_NAME);
+  }
+
   jar.delete(ROLE_COOKIE);
   jar.delete(USER_COOKIE);
   jar.delete(ACTOR_COOKIE);
