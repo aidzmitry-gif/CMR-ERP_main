@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from core.domain.document_source import DocumentSourceMove
 from core.domain.models import CatalogSourceIdentity, Sku, SyncLink
 from modules.sales import document_registry as registry
 from modules.sales.accounting_ownership import DealOwnership
@@ -24,15 +25,17 @@ async def bind(session, org, guid):
     await session.flush()
 
 
-def source(guid=GUID_A, number='TEST', *, revision=1, key=None, entity='Document_СчетНаОплатуКлиенту', lines=None):
+def source(guid=GUID_A, number='TEST', *, revision=1, key=None, entity='Document_СчетНаОплатуКлиенту',
+           lines=None, observed='2026-08-31T10:00:00', data_version=None):
     key = key or str(uuid4())
-    value = dict(Ref_Key=key, DataVersion=str(revision), Number=number, Date='2026-08-31T10:00:00',
+    data_version = data_version or str(revision)
+    value = dict(Ref_Key=key, DataVersion=data_version, Number=number, Date=observed,
                  Posted=True, DeletionMark=False, Организация_Key=guid,
                  СуммаДокумента='12.50', Товары=lines or [])
     raw = json.dumps(value, ensure_ascii=False)
     return registry.Source(namespace='test-registry', entity=entity, source_guid=key,
                            source_scope='BOUND_ORGANIZATION', revision_no=revision,
-                           source_sha=hashlib.sha256(raw.encode()).hexdigest(), data_version=str(revision),
+                           source_sha=hashlib.sha256(raw.encode()).hexdigest(), data_version=data_version,
                            source_text=raw, holds=['FINANCIAL_POSTING_NOT_ACCEPTED', 'OPERATIONAL_DOCUMENT_MAPPING_NOT_ACCEPTED'],
                            actor='test', organization_sha256=hashlib.sha256(guid.encode()).hexdigest(),
                            period_start=datetime(2026, 7, 1), period_end=datetime(2026, 9, 1),
@@ -93,6 +96,28 @@ async def test_source_hash_and_organization_seals_reject_corruption():
     with pytest.raises(HTTPException) as invalid:
         registry.parsed_source(row, GUID_A)
     assert invalid.value.status_code == 409
+
+
+async def test_registry_lists_only_current_period_after_source_move(session):
+    await bind(session, 1, GUID_A)
+    original = source(number='OLD')
+    updated = source(number='NEW', key=original.source_guid, observed='2026-09-01T10:00:00', data_version='2')
+    updated.namespace = 'test-registry-sep'
+    updated.period_start, updated.period_end = datetime(2026, 9, 1), datetime(2026, 10, 1)
+    session.add_all([original, updated])
+    await session.flush()
+    session.add(DocumentSourceMove(previous_revision_id=original.id, next_revision_id=updated.id))
+    await session.flush()
+
+    view = await listing(session)
+    assert view['total'] == 1 and view['items'][0]['number'] == 'NEW'
+    july_august = await registry.registry(
+        1, '1c', 1, 5, '', '', '2026-07-01', '2026-08-31', (session, DIRECTOR, ALL),
+    )
+    assert july_august['total'] == 0
+    with pytest.raises(HTTPException) as obsolete:
+        await registry.source_preview(1, original.id, 1, (session, DIRECTOR, ALL))
+    assert obsolete.value.status_code == 404
 
 
 async def test_preview_is_not_posted_and_excludes_private_source_fields(session):

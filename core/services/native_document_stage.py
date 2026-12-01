@@ -11,7 +11,7 @@ from sqlalchemy import and_, func, select, text, tuple_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from core.domain.document_source import DocumentSourceRevision
+from core.domain.document_source import DocumentSourceMove, DocumentSourceRevision
 from core.services.native_catalog_import import CatalogImportConflict, _pairs, digest, guid
 
 BOUND = "BOUND_ORGANIZATION"
@@ -179,6 +179,72 @@ def _same_context(stored, context):
     return all(getattr(stored, k) == v for k, v in context.items())
 
 
+def move_document(
+    session: Session,
+    previous_namespace: str,
+    namespace: str,
+    incoming: dict,
+    *,
+    expected_previous_sha: str,
+    actor: str,
+    entity_scopes: dict[str, str],
+    organization_sha256: str,
+    period_start: datetime,
+    period_end: datetime,
+) -> int:
+    """Save a new-period source revision and its predecessor atomically."""
+    if session.new or session.dirty or session.deleted:
+        raise DocumentStageConflict("CLEAN_SESSION_REQUIRED")
+    if (not _bounded(previous_namespace, 64) or not _bounded(namespace, 64)
+            or previous_namespace == namespace or not _bounded(actor, 128)
+            or not _sha(expected_previous_sha)):
+        raise DocumentStageConflict("MOVE_IDENTITY")
+    context = _context(entity_scopes, organization_sha256, period_start, period_end)
+    parsed, _ = _parse(incoming, entity_scopes, context)
+    observed = datetime.fromisoformat(json.loads(parsed["source_text"])["Date"])
+    model = DocumentSourceRevision
+    identity = select(model).where(model.entity == parsed["entity"], model.source_guid == parsed["source_guid"])
+    latest = identity.order_by(model.revision_no.desc()).limit(1).execution_options(populate_existing=True)
+
+    try:
+        with session.begin_nested():
+            if session.get_bind().dialect.name == "postgresql":
+                for part in sorted((previous_namespace, namespace)):
+                    session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"),
+                                    {"scope": "document:" + part})
+            previous = session.scalar(latest.where(model.namespace == previous_namespace))
+            if previous is None or previous.source_sha != expected_previous_sha:
+                raise DocumentStageConflict("EXPECTED_PREVIOUS_SHA")
+            if (previous.organization_sha256 != organization_sha256 or previous.source_scope != BOUND
+                    or parsed["source_scope"] != BOUND or previous.period_start <= observed < previous.period_end
+                    or not set(previous.holds) <= set(parsed["holds"])):
+                raise DocumentStageConflict("MOVE_SCOPE")
+            move = session.get(DocumentSourceMove, previous.id)
+            if move is not None:
+                successor = session.get(model, move.next_revision_id)
+                if (successor.namespace != namespace or not _same_context(successor, context)
+                        or any(getattr(successor, key) != value for key, value in parsed.items())):
+                    raise DocumentStageConflict("MOVE_ALREADY_RECORDED")
+                return successor.id
+            if session.scalar(latest.where(model.namespace == namespace)) is not None:
+                raise DocumentStageConflict("MOVE_DESTINATION_EXISTS")
+            if session.scalar(identity.where(model.namespace == previous_namespace,
+                                             model.data_version == parsed["data_version"]).limit(1)) is not None:
+                raise DocumentStageConflict("DATA_VERSION_REUSED")
+            stage_documents(
+                session, namespace, [incoming], actor=actor, entity_scopes=entity_scopes,
+                organization_sha256=organization_sha256, period_start=period_start, period_end=period_end,
+            )
+            successor = session.scalar(latest.where(model.namespace == namespace))
+            session.add(DocumentSourceMove(previous_revision_id=previous.id, next_revision_id=successor.id))
+            session.flush()
+            return successor.id
+    except DBAPIError as error:
+        message = getattr(getattr(error.orig, "diag", None), "message_primary", "")
+        code = message if re.fullmatch(r"DOCUMENT_[A-Z_]+", message or "") else "DATABASE_STAGE_REJECTED"
+        raise DocumentStageConflict(code) from None
+
+
 def stage_documents(
     session: Session,
     namespace: str,
@@ -217,9 +283,10 @@ def stage_documents(
         raise DocumentStageConflict("EXPECTED_PREVIOUS_SCOPE")
     totals = dict(created=0, corrected=0, replayed=0, held=len(parsed))
     model = DocumentSourceRevision
+    dialect = session.get_bind().dialect.name
     try:
         with session.begin_nested():
-            if session.get_bind().dialect.name == "postgresql":
+            if dialect == "postgresql":
                 session.execute(
                     text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"),
                     {"scope": "document:" + namespace},
@@ -294,6 +361,8 @@ def stage_documents(
                             raise DocumentStageConflict("REPLAY_POLICY_CHANGED")
                         totals["replayed"] += 1
                         continue
+                    if dialect == "sqlite" and session.get(DocumentSourceMove, old.id) is not None:
+                        raise DocumentStageConflict("DOCUMENT_SOURCE_MOVED")
                     if not set(old.holds) <= set(value["holds"]):
                         raise DocumentStageConflict("SOURCE_HOLDS_WEAKENED")
                 if (key[0], key[1], value["data_version"]) in versions:

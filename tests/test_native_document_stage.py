@@ -16,6 +16,11 @@ from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.orm import Session
 
 from core.db.base import Base
+from core.domain.document_source import (
+    DocumentSourceMove,
+    previous_source_namespaces,
+    source_is_current_in_namespace,
+)
 from core.domain.document_source import DocumentSourceRevision as Revision
 from core.domain.models import (
     CatalogSourceIdentity,
@@ -32,6 +37,7 @@ from core.services.native_document_stage import (
     REQUIRED_HOLDS,
     SHARED,
     DocumentStageConflict,
+    move_document,
     stage_documents,
 )
 
@@ -92,6 +98,7 @@ def db():
         CatalogSourceIdentity.__table__,
         CatalogSourceRevision.__table__,
         Revision.__table__,
+        DocumentSourceMove.__table__,
     ]
     Base.metadata.create_all(engine, tables=tables)
     with Session(engine) as session:
@@ -133,6 +140,53 @@ def test_exact_text_replay_and_versioned_correction(db):
     assert len(revisions) == 2 and revisions[0].source_text == exact
     assert revisions[1].previous_sha == digest(exact)
     assert load(db, [corrected])["replayed"] == 1 and count(db) == 2
+
+
+def test_period_move_keeps_revisions_replays_and_retires_old_namespace(db):
+    old_namespace = "synthetic:jul-aug"
+    new_namespace = "synthetic:sep"
+    original = row()
+    corrected = row(version="v2")
+    key = (ENTITY, original["source_guid"])
+    load(db, [original], namespace=old_namespace)
+    load(db, [corrected], namespace=old_namespace, expected_previous={key: original["source_sha256"]})
+    unrelated = row(number=2)
+    load(db, [unrelated], namespace=old_namespace)
+    db.commit()
+
+    moved = row(version="v3", Date="2026-09-01T00:00:00")
+    destination_context = dict(
+        actor="synthetic-test", entity_scopes=SCOPES, organization_sha256=digest(ORG),
+        period_start=END, period_end=datetime(2026, 10, 1),
+    )
+    options = dict(expected_previous_sha=corrected["source_sha256"], **destination_context)
+    with pytest.raises(DocumentStageConflict, match="EXPECTED_PREVIOUS_SHA"):
+        move_document(db, old_namespace, new_namespace, moved,
+                      **{**options, "expected_previous_sha": original["source_sha256"]})
+    assert count(db) == 3
+
+    successor_id = move_document(db, old_namespace, new_namespace, moved, **options)
+    db.commit()
+    assert move_document(db, old_namespace, new_namespace, moved, **options) == successor_id
+    with pytest.raises(DocumentStageConflict, match="MOVE_ALREADY_RECORDED"):
+        move_document(db, old_namespace, new_namespace, row(version="v4", Date="2026-09-02"), **options)
+    with pytest.raises(DocumentStageConflict, match="DOCUMENT_SOURCE_MOVED"):
+        load(db, [row(version="stale")], namespace=old_namespace,
+             expected_previous={key: corrected["source_sha256"]})
+
+    successor = db.get(Revision, successor_id)
+    assert list(db.scalars(previous_source_namespaces(successor))) == [old_namespace]
+    assert count(db) == 4
+    current = list(db.scalars(select(Revision).where(source_is_current_in_namespace(Revision))))
+    assert {version.source_sha for version in current} == {unrelated["source_sha256"], moved["source_sha256"]}
+    archived = list(db.scalars(select(Revision).where(Revision.source_guid == key[1]).order_by(Revision.id)))
+    assert [version.source_text for version in archived] == [
+        source["source_text"] for source in (original, corrected, moved)
+    ]
+    later = row(version="v4", Date="2026-09-02")
+    stage_documents(db, new_namespace, [later], expected_previous={key: moved["source_sha256"]}, **destination_context)
+    latest = db.scalar(select(Revision).where(Revision.source_sha == later["source_sha256"]))
+    assert list(db.scalars(previous_source_namespaces(latest))) == [old_namespace]
 
 
 @pytest.mark.parametrize(
@@ -348,8 +402,9 @@ def test_resource_limits_reject_before_database_queries(db, monkeypatch, kind):
 def test_alembic_discovery_and_one_linear_head():
     config = Config("alembic.ini")
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0204"]
-    assert "crm_rel_001_native_docs_01" in {revision.revision for revision in script.walk_revisions()}
+    assert len(script.get_heads()) == 1
+    ancestry = {revision.revision for revision in script.walk_revisions()}
+    assert {"crm_rel_001_native_docs_01", "0204", "0385"} <= ancestry
     with (
         EnvironmentContext(config, script),
         patch(
@@ -365,6 +420,7 @@ def test_alembic_discovery_and_one_linear_head():
     ):
         loaded = runpy.run_path(str(Path("migrations/env.py")))
     assert loaded["target_metadata"].tables["document_source_revision"] is Revision.__table__
+    assert loaded["target_metadata"].tables["document_source_move"] is DocumentSourceMove.__table__
     assert (
         configure.call_args.kwargs["target_metadata"].tables["document_source_revision"]
         is Revision.__table__

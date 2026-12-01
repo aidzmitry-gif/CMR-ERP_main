@@ -400,6 +400,26 @@ async def pg_book(pg_factory, db, book):
     return book
 
 
+async def test_corrected_source_period_and_archive_history_are_guarded_in_postgres(pg_factory):
+    from sqlalchemy.exc import DBAPIError
+
+    from tests.test_native_document_stage import (
+        test_period_move_keeps_revisions_replays_and_retires_old_namespace,
+    )
+
+    async with pg_factory() as session:
+        await session.run_sync(test_period_move_keeps_revisions_replays_and_retires_old_namespace)
+        for statement in (
+            "UPDATE document_source_move SET next_revision_id=next_revision_id",
+            "DELETE FROM document_source_move",
+            "TRUNCATE document_source_move",
+        ):
+            with pytest.raises(DBAPIError, match="DOCUMENT_SOURCE_APPEND_ONLY"):
+                async with session.begin_nested():
+                    await session.execute(text(statement))
+        await session.rollback()
+
+
 async def test_payroll_applicability_review_postgres_guards(pg_factory, pg_book, tmp_path, monkeypatch):
     """The real migration accepts a sourced review and rejects forged history."""
     import base64

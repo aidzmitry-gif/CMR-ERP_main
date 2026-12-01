@@ -10,8 +10,13 @@ from uuid import UUID
 import pytest
 from sqlalchemy import func, select
 
-from core.domain.document_source import DocumentSourceRevision
-from core.services.native_document_stage import BOUND, REQUIRED_HOLDS, stage_documents
+from core.domain.document_source import DocumentSourceMove, DocumentSourceRevision
+from core.services.native_document_stage import (
+    BOUND,
+    REQUIRED_HOLDS,
+    move_document,
+    stage_documents,
+)
 from modules.accounting.models import AccessGrant, Entry, Line, Organization, Period, SourceControl
 from modules.accounting.onec_ledger_replay import OPERATION, entry_source
 from modules.procurement.receipt_documents import ReceiptDocument, ReceiptRevision
@@ -29,15 +34,20 @@ GUID = "00000000-0000-0000-0000-000000000001"
 ORG_GUID = "00000000-0000-0000-0000-000000000002"
 
 
-async def stage(db, row, *, namespace="synthetic-ka", holds=None, previous=None):
-    connection = await db.connection()
-    await connection.run_sync(lambda c: DocumentSourceRevision.__table__.create(c, checkfirst=True))
-    await db.commit()
+def archive_envelope(row, *, holds=None):
     raw = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     sha = hashlib.sha256(raw.encode()).hexdigest()
-    envelope = dict(entity=ENTITY, source_guid=GUID, data_version=row["DataVersion"],
-                    source_text=raw, source_sha256=sha, source_scope=BOUND,
-                    status="HELD_SOURCE_ONLY", holds=sorted(holds or REQUIRED_HOLDS))
+    return dict(entity=ENTITY, source_guid=GUID, data_version=row["DataVersion"],
+                source_text=raw, source_sha256=sha, source_scope=BOUND,
+                status="HELD_SOURCE_ONLY", holds=sorted(holds or REQUIRED_HOLDS))
+
+
+async def stage(db, row, *, namespace="synthetic-ka", holds=None, previous=None):
+    connection = await db.connection()
+    for model in (DocumentSourceRevision, DocumentSourceMove):
+        await connection.run_sync(model.__table__.create, checkfirst=True)
+    await db.commit()
+    envelope = archive_envelope(row, holds=holds)
     await db.run_sync(lambda s: stage_documents(
         s, namespace, [envelope], actor="synthetic-observer", entity_scopes={ENTITY: BOUND},
         organization_sha256=hashlib.sha256(ORG_GUID.encode()).hexdigest(),
@@ -45,7 +55,7 @@ async def stage(db, row, *, namespace="synthetic-ka", holds=None, previous=None)
         expected_previous={(ENTITY, GUID): previous} if previous else None,
     ))
     await db.commit()
-    return sha
+    return envelope["source_sha256"]
 
 
 @pytest.fixture
@@ -291,3 +301,25 @@ async def test_namespace_keys_and_lots_keep_distinct_source_identity(client, db,
     assert second.status_code == 201, second.text
     assert first.json()["key"] != second.json()["key"]
     assert first.json()["revisions"][0]["document"]["items"][0]["lot"] != second.json()["revisions"][0]["document"]["items"][0]["lot"]
+
+
+async def test_moved_source_never_creates_second_native_receipt(client, db, book, command, source_receipt):
+    first = await client.post(path(book), json=command)
+    assert first.status_code == 201, first.text
+    moved = archive_envelope({**source_receipt, "DataVersion": "synthetic-version-2",
+                              "Date": "2026-10-12T11:30:00", "OperationDate": "2026-10-12T00:00:00"})
+    await db.run_sync(lambda s: move_document(
+        s, command["namespace"], "synthetic-ka-october", moved,
+        expected_previous_sha=command["expected_source_sha256"], actor="synthetic-observer",
+        entity_scopes={ENTITY: BOUND}, organization_sha256=hashlib.sha256(ORG_GUID.encode()).hexdigest(),
+        period_start=datetime(2026, 10, 1), period_end=datetime(2026, 11, 1),
+    ))
+    await db.commit()
+
+    old = await client.post(path(book), json=command)
+    assert old.status_code == 404, old.text
+    new = await client.post(path(book), json={**command, "namespace": "synthetic-ka-october",
+                            "expected_data_version": moved["data_version"],
+                            "expected_source_sha256": moved["source_sha256"]})
+    assert new.status_code == 409, new.text
+    assert await db.scalar(select(func.count()).select_from(ReceiptDocument)) == 1
