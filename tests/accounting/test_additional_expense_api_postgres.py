@@ -6,12 +6,23 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.domain.models import OutboxEvent
 from core.domain.reference import Currency
-from modules.accounting import inventory_issues, late_cost_preview, reports, sales, service
+from core.services.eventbus import EventContext
+from core.services.onec import PeriodExpenseSource
+from modules.accounting import (
+    additional_expense_auto_post,
+    inventory_issues,
+    late_cost_preview,
+    reports,
+    sales,
+    service,
+)
 from modules.accounting.late_cost_commands import confirm as confirm_late_cost
 from modules.accounting.late_cost_posting import ExpenseAccounts, candidate
 from modules.accounting.late_cost_receipts import LateCostCommand
@@ -19,14 +30,17 @@ from modules.accounting.late_cost_receipts import verify_receipt as verify_late_
 from modules.accounting.late_cost_sources import expense_basis, expense_history
 from modules.accounting.models import (
     AccessGrant,
+    Audit,
     Entry,
     InventoryIssueReceipt,
     InventorySaleReceipt,
     Line,
     SourceControl,
 )
+from modules.accounting.onec_ledger_replay import OPERATION, entry_source
 from modules.accounting.schemas import InventoryIssueDocument, LateCostPreviewInput, PostingInput
 from modules.accounting.service import AccountingError
+from modules.integrations.purchase_source import ENTITY, SERVICE_EXPENSE_ENTITY
 from modules.procurement.additional_expenses import (
     AdditionalExpenseDocument,
     AdditionalExpenseRevision,
@@ -36,6 +50,91 @@ from tests.accounting.test_additional_expense_sources import expense
 from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.accounting.test_procurement_receipt_drafts import source_options
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+
+
+async def test_onec_expense_cannot_repost_its_historical_journal(issuance_pg, pg_book, monkeypatch):
+    api, factory = issuance_pg
+    api.headers["X-User"] = "tester"
+    org_id, policy_id = pg_book
+    endpoint = f"/procurement/organizations/{org_id}"
+    contract = await api.post(endpoint + "/supplier-contracts", json={
+        "supplier_id": 1, "number": "EXP-1", "title": "Synthetic supplier agreement",
+        "signed_on": "2026-01-01", "expires_on": "2026-12-31", "evidence": "Synthetic signed original",
+    })
+    assert contract.status_code == 201, contract.text
+    day = date(2026, 9, 12)
+    historical_day = date(2026, 9, 11)
+    queued_guid, blocked_guid = uuid4(), uuid4()
+
+    async def historical(session, kind, guid):
+        entry = Entry(
+            organization_id=org_id, source=entry_source(kind, guid, historical_day.isoformat()),
+            source_version=1, operation=OPERATION, document_date=historical_day,
+            operation_date=historical_day, posting_date=historical_day, policy_id=policy_id,
+            rule_version="onec-ledger-replay-v1:test", explanation="Historical source",
+            opening=False, digest="a" * 64, actor="historical",
+        )
+        session.add(entry)
+        await session.flush()
+        accounts = await service.accounts_on(session, org_id, historical_day)
+        for code, side in (("90.4", "debit"), ("60", "credit")):
+            account = accounts[code]
+            session.add(Line(entry_id=entry.id, account_id=account.id, account_code=code,
+                account_title=account.title, category=account.category, cash=account.cash,
+                side=side, amount=Decimal("120.00"), currency="BYN", dimensions={}))
+
+    async def original(org, guid, version, *, services_assets):
+        assert org == org_id and version == "v1" and services_assets
+        parsed = {
+            "entity": SERVICE_EXPENSE_ENTITY, "document_id": guid, "version": version,
+            "operation": "ЗакупкаУслуг", "number": f"ACT-{guid}",
+            "document_date": day.isoformat(), "operation_date": day.isoformat(), "gross": "120.00",
+            "lines": [{"number": 1, "description": "Доставка", "net": "100.00", "vat": "20.00"}],
+        }
+        mapped = {"supplier_id": 1, "contract_id": contract.json()["id"], "currency": "BYN",
+                  "articles": [1], "allocation_bases": [None]}
+        return PeriodExpenseSource(parsed, "b" * 64, lambda: mapped)
+
+    services = api._transport.app.state.core.services
+    monkeypatch.setattr(services, "onec", SimpleNamespace(fetch_period_expense_source=original))
+    async with factory.begin() as session:
+        await historical(session, ENTITY, queued_guid)
+        await historical(session, SERVICE_EXPENSE_ENTITY, blocked_guid)
+    async def register(guid):
+        return await api.post(endpoint + "/additional-expenses/from-onec",
+            headers={"X-Expected-Principal": "tester"},
+            json={"document_id": str(guid), "version": "v1", "source_kind": "services-assets"})
+
+    denied = await register(blocked_guid)
+    assert denied.status_code == 409, denied.text
+    assert "уже отражён в исторической книге 1С" in denied.json()["detail"]
+    allowed = await register(queued_guid)
+    assert allowed.status_code == 201, allowed.text
+    expense_id = allowed.json()["id"]
+
+    async with factory.begin() as session:
+        await historical(session, SERVICE_EXPENSE_ENTITY, queued_guid)
+        event = await session.scalar(select(OutboxEvent).where(
+            OutboxEvent.event_type == additional_expense_auto_post.REGISTRATION_EVENT))
+        assert event is not None
+        await additional_expense_auto_post.on_ready(event.payload, EventContext(session, services, event_id=event.id))
+        hold = await session.scalar(select(Audit).where(Audit.action == "additional_expense_auto_held"))
+        assert hold is not None and "уже отражён в исторической книге 1С" in hold.detail["reason"]
+        source = f"procurement:additional-expense:{expense_id}"
+        command = PostingInput.model_validate({
+            "source": source, "source_version": 1, "operation": "late_cost",
+            "document_date": day, "operation_date": day, "posting_date": day, "policy_id": policy_id,
+            "rule_version": "test", "explanation": "Synthetic repeat",
+            "lines": [{"account": "44", "side": "debit", "amount": "120.00"},
+                      {"account": "60", "side": "credit", "amount": "120.00"}],
+        })
+        with pytest.raises(HTTPException, match="уже отражён в исторической книге 1С") as blocked:
+            await service.post(session, org_id, command, "tester", late_cost=True)
+        assert blocked.value.status_code == 409
+        assert await session.scalar(select(func.count()).select_from(AdditionalExpenseDocument)) == 1
+        assert await session.scalar(select(func.count()).select_from(SourceControl)) == 1
+        assert await session.scalar(select(SourceControl.entry_id).where(SourceControl.source == source)) is None
+        assert await session.scalar(select(func.count()).select_from(Entry)) == 3
 
 
 @pytest.mark.parametrize("quantity,disposition", [("2.000001", "issue"), ("10", "issue"), ("10", "sale"), ("10", "sale_gateway")])

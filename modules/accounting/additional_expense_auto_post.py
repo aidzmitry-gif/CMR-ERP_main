@@ -34,6 +34,7 @@ from modules.accounting.models import (
     Policy,
     SourceControl,
 )
+from modules.accounting.onec_ledger_replay import guard_native_expense
 from modules.accounting.schemas import (
     DocumentPostingPolicyInput,
     Input,
@@ -960,6 +961,11 @@ async def on_ready(payload, ctx):
             document = source["document"]
             if _recognition_date(document) != registration.posting_date:
                 raise service.AccountingError("Дата проводки не совпадает с датой признания расхода.")
+            control = await session.scalar(select(SourceControl).where(
+                SourceControl.organization_id == org, SourceControl.source == source["source"],
+            ))
+            if control is not None and control.version == registration.version and control.entry_id is None:
+                await guard_native_expense(session, org, source["source"])
             posting_on = _effective_posting_date(document) if ready is None else registration.posting_date
             if posting_on != registration.posting_date:
                 details["effective_posting_date"] = posting_on.isoformat()
@@ -972,9 +978,6 @@ async def on_ready(payload, ctx):
                     details["dependency"] = {"kind": POLICY_DEPENDENCY}
                 service.audit(session, org, ACTOR, "additional_expense_auto_held", details)
                 return
-            control = await session.scalar(select(SourceControl).where(
-                SourceControl.organization_id == org, SourceControl.source == source["source"],
-            ))
             if control is None or control.version != registration.version:
                 raise service.AccountingError("Версия в журнале готовности изменилась.")
             if control.entry_id is not None:

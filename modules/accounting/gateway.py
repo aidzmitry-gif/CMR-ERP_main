@@ -220,10 +220,14 @@ class AccountingService:
         await post_at_confirmed_issue(session, organization_id, receipt, self.services, quantity_return=quantity_return)
 
     async def source_changed(self, session, organization_id, user, source, version, operation_date):
-        from modules.accounting.onec_ledger_replay import guard_native_purchase
+        from modules.accounting.onec_ledger_replay import (
+            guard_native_expense,
+            guard_native_purchase,
+        )
 
         actor = await self.source_member(session, organization_id, user)
         await guard_native_purchase(session, organization_id, source)
+        await guard_native_expense(session, organization_id, source)
         await self.record_source_change(session, organization_id, actor, source, version, operation_date)
 
     async def record_source_change(self, session, organization_id, actor, source, version, operation_date):

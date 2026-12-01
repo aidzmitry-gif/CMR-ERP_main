@@ -367,10 +367,12 @@ async def validate_posting(session, org_id, data: PostingInput, *, inventory_pur
                            customer_service_sale=False, customer_service_reversal=False, foreign_service_sale=False,
                            late_cost_account_roles: Literal["standard", "material"] | None = None,
                            onec_sale_import=False, historical_opening=False):
-    from modules.accounting.onec_ledger_replay import OPERATION, PREFIX, RULE
+    from modules.accounting.onec_ledger_replay import OPERATION, PREFIX, RULE, guard_native_expense
 
     if data.operation == OPERATION or data.source.strip().casefold().startswith(PREFIX) or data.rule_version.startswith(RULE):
         raise AccountingError("Историческая проводка 1С требует подтверждённого исходного пакета.")
+    if late_cost:
+        await guard_native_expense(session, org_id, data.source)
     _validate_onec_sale_posting(data, onec_sale_import)
     validate_service_reversal(data, customer_service_reversal)
     foreign_service_reversal = customer_service_reversal and data.rule_version == FOREIGN_SERVICE_REVERSAL_RULE

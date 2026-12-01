@@ -188,6 +188,42 @@ async def guard_native_purchase(session, org_id, source):
         raise HTTPException(409, "Поступление уже отражено в исторической книге 1С. Повторное проведение заблокировано.")
 
 
+async def guard_native_expense(session, org_id, source):
+    """Block fresh posting of an exchange expense already present in the book."""
+    prefix = "procurement:additional-expense:"
+    if not isinstance(source, str) or not source.startswith(prefix) or not source[len(prefix):].isdigit():
+        return
+    from modules.integrations.purchase_source import ENTITY, SERVICE_EXPENSE_ENTITY
+    from modules.procurement.additional_expenses import (
+        ONEC_PURCHASE_EXPENSE_PREFIX,
+        ONEC_SERVICES_EXPENSE_PREFIX,
+        AdditionalExpenseDocument,
+    )
+
+    key = await session.scalar(select(AdditionalExpenseDocument.source_key).where(
+        AdditionalExpenseDocument.organization_id == org_id,
+        AdditionalExpenseDocument.id == int(source[len(prefix):]),
+    ))
+    if key is None:
+        return
+    kind, separator, identity = key.partition(":")
+    entity = {
+        ONEC_PURCHASE_EXPENSE_PREFIX: ENTITY,
+        ONEC_SERVICES_EXPENSE_PREFIX: SERVICE_EXPENSE_ENTITY,
+    }.get(kind + separator)
+    if entity is None:
+        return
+    base_digest, _, ref = identity.partition(":")
+    try:
+        recorder = UUID(ref)
+        if not recorder.int or re.fullmatch(r"[a-f0-9]{64}", base_digest) is None:
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(409, "Не подтверждён исходный идентификатор акта из 1С.") from exc
+    if await historical_recorder_entry(session, org_id, entity, recorder) is not None:
+        raise HTTPException(409, "Акт уже отражён в исторической книге 1С. Повторное проведение заблокировано.")
+
+
 async def _receipt_for(session, org_id, receipt_id):
     return (await session.scalars(select(Audit).where(
         Audit.organization_id == org_id, Audit.actor == onec_ledger_intake.ACTOR, Audit.action == ACTION,
