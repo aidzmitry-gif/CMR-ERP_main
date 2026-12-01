@@ -479,7 +479,8 @@ export function CatalogPickerModal({
   // Terminal price/warehouse errors must still permit historical receipt reconciliation.
   const recoveryLoading = native.status === "loading"
     || Boolean(dealScope && contextStatus === "loading")
-    || Boolean(dealScope && ownedDraft?.warehouse && native.status === "ready" && restoredWarehouse.current !== scopeKey);
+    || Boolean(dealScope && ownedDraft?.warehouse && native.status === "ready"
+      && !native.requestedWarehouse && restoredWarehouse.current !== scopeKey);
   const pendingCount = storedPending.length + v2Pending.length;
   const transferLabel = savedCallRecovery && pendingCount ? "Сверить исходные запросы" : "Перенести в документ";
 
