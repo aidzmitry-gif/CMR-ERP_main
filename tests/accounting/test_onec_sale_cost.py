@@ -1,5 +1,6 @@
 """Verify that reconciled 1C sales keep their source lines through quarter close."""
 import os
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
@@ -9,7 +10,8 @@ from sqlalchemy import func, select, text
 
 from core.domain.models import SyncLink, User
 from modules.accounting import onec_sale_cost, service
-from modules.accounting.models import Entry, Line
+from modules.accounting.models import Entry, Line, SourceControl
+from modules.accounting.onec_ledger_replay import OPERATION, entry_source
 from tests.accounting.test_closing_policy import policy_body
 from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
@@ -51,6 +53,60 @@ async def prepare_cost_book(api, factory, org, source_organization, *, native=Fa
     result = await api.post(root + "/policies", json=settings)
     assert result.status_code == 201, result.text
     return result.json()["id"]
+
+
+async def test_historical_realization_is_held_before_observation_and_reposting(pg_book, pg_factory):  # noqa: F811
+    org, policy_id = pg_book
+    fixture = Path(__file__).parent / "fixtures" / "onec_sale_cost_sep_2026.json"
+    queued, fresh = onec_sale_cost.Export.model_validate_json(fixture.read_text(encoding="utf-8-sig")).results
+
+    async def historical(db, kind, sale):
+        on = sale.day + timedelta(days=1)
+        entry = Entry(
+            organization_id=org, source=entry_source(kind, sale.document, on.isoformat()),
+            source_version=1, operation=OPERATION, document_date=on, operation_date=on, posting_date=on,
+            policy_id=policy_id, rule_version="onec-ledger-replay-v1:test", explanation="Historical source",
+            opening=False, digest="a" * 64, actor="historical",
+        )
+        db.add(entry)
+        await db.flush()
+        accounts = await service.accounts_on(db, org, on)
+        for code, side in (("90.4", "debit"), ("60", "credit")):
+            account = accounts[code]
+            db.add(Line(entry_id=entry.id, account_id=account.id, account_code=code,
+                account_title=account.title, category=account.category, cash=account.cash,
+                side=side, amount=Decimal("100.00"), currency="BYN", dimensions={}))
+
+    async with pg_factory.begin() as db:
+        db.add(SyncLink(
+            entity_type="organization", entity_id=org, system="1c", origin="1c", direction="in",
+            state="synced", external_ref=str(queued.sale.organization),
+        ))
+        await historical(db, "Document_ВозвратТоваровОтКлиента", queued.sale)
+        await historical(db, onec_sale_cost.SALE_ENTITY, fresh.sale)
+        control = await onec_sale_cost.observe(db, org, queued.sale, "tester")
+        assert control is not None and control.entry_id is None
+
+    reason = "уже отражена в исторической книге 1С"
+    async with pg_factory.begin() as db:
+        await historical(db, onec_sale_cost.SALE_ENTITY, queued.sale)
+        with pytest.raises(service.AccountingError, match=reason):
+            await onec_sale_cost.observe(db, org, fresh.sale, "tester")
+        with pytest.raises(service.AccountingError, match=reason):
+            await onec_sale_cost.reconcile(db, org, queued, "tester")
+        day = fresh.sale.day
+        legacy = service.PostingInput(
+            source=onec_sale_cost.LEGACY_PREFIX + str(fresh.sale.document), source_version=1,
+            operation="legacy_realization", document_date=day, operation_date=day, posting_date=day,
+            policy_id=policy_id, rule_version="test", explanation="Synthetic repeat",
+            lines=[{"account": "90.4", "side": "debit", "amount": "100.00"},
+                   {"account": "60", "side": "credit", "amount": "100.00"}],
+        )
+        with pytest.raises(service.AccountingError, match=reason):
+            await service.post(db, org, legacy, "tester")
+        assert await db.scalar(select(func.count()).select_from(SourceControl)) == 1
+        assert await db.scalar(select(SourceControl.entry_id)) is None
+        assert await db.scalar(select(func.count()).select_from(Entry)) == 3
 
 
 async def test_quarter_records_pending_and_confirmed_zero_cost_exactly_once(issuance_pg, pg_book):  # noqa: F811

@@ -25,6 +25,7 @@ from modules.accounting.schemas import Input, Money, PostingInput, Quantity, exa
 
 PREFIX = "1c:sale-cost:"
 LEGACY_PREFIX = "1c:sale:"
+SALE_ENTITY = "Document_РеализацияТоваровУслуг"
 OPERATION = "onec_sale_import"
 REVERSAL = "onec_sale_reversal"
 REVERSAL_RULE = "onec-sale-reversal-v1:"
@@ -353,14 +354,29 @@ async def _reject_existing_legacy_entry(session, org_id, sale):
         raise service.AccountingError("Реализация 1С уже отражена по первоначальному ключу. Требуется сверка.")
 
 
+async def _reject_historical_sale(session, org_id, document):
+    from modules.accounting.onec_ledger_replay import historical_recorder_entry
+
+    if await historical_recorder_entry(session, org_id, SALE_ENTITY, document) is not None:
+        raise service.AccountingError(
+            "Реализация уже отражена в исторической книге 1С. Повторное проведение заблокировано."
+        )
+
+
 async def reject_legacy_post(session, org_id, source):
-    """Protect the old alias against double accounting after observation."""
-    canonical = PREFIX + source.casefold().removeprefix(LEGACY_PREFIX)
+    """Prevent re-posting a realization through the original 1C sale alias."""
+    ref = source.casefold().removeprefix(LEGACY_PREFIX)
+    canonical = PREFIX + ref
     control = await session.scalar(select(SourceControl.id).where(
         SourceControl.organization_id == org_id, SourceControl.source == canonical,
     ))
     if control is not None:
         raise service.AccountingError("Реализация 1С уже зарегистрирована для сверки себестоимости.")
+    try:
+        document = UUID(ref)
+    except ValueError:
+        return
+    await _reject_historical_sale(session, org_id, document)
 
 
 async def _verify_owner(session, org_id, sale):
@@ -513,13 +529,15 @@ async def observe(session, org_id, sale: Sale, actor):
 
     await service.lock_organization(session, org_id)
     await _verify_owner(session, org_id, sale)
+    current = await _control(session, org_id, sale)
+    if current is None or current.entry_id is None:
+        await _reject_historical_sale(session, org_id, sale.document)
     if isinstance(sale, Correction):
         await _correction_origin(session, org_id, sale)
     elif sale.revenue <= 0:
         raise service.AccountingError("Для этого импорта нужна проведённая реализация с положительной выручкой.")
     if sale.goods is not None and sum(row.revenue for row in sale.goods) != sale.revenue:
         raise service.AccountingError("Выручка товарных строк 1С расходится с реализацией.")
-    current = await _control(session, org_id, sale)
     source = PREFIX + str(sale.document)
     if current is not None:
         if await observed_sale(session, org_id, source) != sale:
@@ -576,10 +594,12 @@ async def reconcile(session, org_id, packet: FinalSale, actor, event_bus=None):
     sale = packet.sale
     await service.lock_organization(session, org_id)
     await _verify_owner(session, org_id, sale)
+    control = await _control(session, org_id, sale)
+    if control is None or control.entry_id is None:
+        await _reject_historical_sale(session, org_id, sale.document)
     cost = packet.confirmed_cost()
     items = packet.item_details()
     source = PREFIX + str(sale.document)
-    control = await _control(session, org_id, sale)
     if control is None or await observed_sale(session, org_id, source) != sale:
         raise service.AccountingError("Окончательный расчёт не совпадает с ранее загруженной реализацией 1С.")
     await _reject_existing_legacy_entry(session, org_id, sale)
