@@ -151,7 +151,7 @@ describe("invoice dialog", () => {
     const posted = fetcher.mock.calls.find(([url, init]) => url.endsWith("/documents") && init?.method === "POST");
     expect(JSON.parse(String(posted?.[1]?.body))).toMatchObject({ valid_until: "2026-09-15",
       fixed_payment_term: { due_on: "2026-09-30", basis: "Договор № 12" } });
-    fireEvent.click(screen.getByText("Повторить исходный запрос"));
+    fireEvent.click(await screen.findByRole("button", { name: "Повторить исходный запрос" }));
     await screen.findByRole("link", { name: "Открыть оригинал" });
     const writes = fetcher.mock.calls.filter(([url, init]) => url.endsWith("/documents") && init?.method === "POST");
     expect(writes).toHaveLength(2);
