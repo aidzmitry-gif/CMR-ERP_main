@@ -1,0 +1,244 @@
+"""Prepare a private migration batch from captured Bitrix24 CRM evidence."""
+
+from collections import Counter, defaultdict
+from datetime import datetime
+from typing import Any
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _index(rows, key, label: str) -> dict:
+    indexed = {}
+    for row in rows:
+        identity = key(row)
+        _require(identity not in indexed, f"Duplicate {label}")
+        indexed[identity] = row
+    return indexed
+
+
+def _card_key(row: dict) -> tuple[int, int]:
+    return row["entityType"], row["cardId"]
+
+
+def _activity_deadline(activity: dict) -> datetime | None:
+    value = activity["DEADLINE"]
+    if not value or value.startswith("9999-"):
+        return None
+    deadline = datetime.fromisoformat(value)
+    _require(deadline.utcoffset() is not None, "Activity deadline has no timezone")
+    return deadline
+
+
+def prepare_bitrix_open_cutover(
+    *,
+    cards: dict,
+    stages: dict,
+    directory: dict,
+    crm_activities: dict,
+    tasks: dict,
+    readiness: dict,
+) -> dict[str, Any]:
+    """Cross-check a captured scope and preserve typed links for a rehearsal.
+
+    The private batch contains source records. It confers no CRM permissions
+    and must not be used by the live importer as a routing or task payload.
+    """
+    captured_at = cards["summary"]["observedUTC"]
+    _require(
+        bool(captured_at)
+        and captured_at
+        == stages["summary"]["sourceScopeUTC"]
+        == directory["summary"]["sourceCardsUTC"]
+        == crm_activities["summary"]["sourceObservedUTC"]
+        == readiness["sourceCardsCapturedUTC"],
+        "Card capture timestamps differ",
+    )
+    card_rows = {}
+    for kind, plural in ((1, "leads"), (2, "deals")):
+        indexed = _index(cards[plural], lambda row: row["id"], plural)
+        _require(
+            all(card_id > 0 and row["stageSemanticId"] == "P" for card_id, row in indexed.items()),
+            "Capture contains an invalid or closed card",
+        )
+        card_rows.update(((kind, card_id), row) for card_id, row in indexed.items())
+    access_rows = _index(readiness["cards"], _card_key, "readiness card")
+    next_rows = _index(crm_activities["nextDraftByCard"], _card_key, "next activity card")
+    _require(card_rows.keys() == access_rows.keys() == next_rows.keys(), "Card scope differs")
+    _require(
+        (len(cards["leads"]), len(cards["deals"]))
+        == (cards["summary"]["sourceLeadCount"], cards["summary"]["sourceDealCount"]),
+        "Card counts differ from capture summary",
+    )
+
+    lead_stages = _index(stages["leadStageCounts"], lambda row: row["sourceStage"], "lead stage")
+    deal_stages = _index(
+        stages["dealStageCounts"], lambda row: (row["categoryId"], row["sourceStage"]), "deal stage"
+    )
+    lead_counts = Counter(row["stageId"] for row in cards["leads"])
+    deal_counts = Counter((row["categoryId"], row["stageId"]) for row in cards["deals"])
+    _require(
+        lead_counts == {key: row["cardCount"] for key, row in lead_stages.items()}
+        and deal_counts == {key: row["cardCount"] for key, row in deal_stages.items()},
+        "Stage counts differ from source dictionary",
+    )
+
+    people = _index(directory["contacts"], lambda row: int(row["ID"]), "contact")
+    companies = _index(directory["companies"], lambda row: int(row["ID"]), "company")
+    company_links = _index(directory["companyLinks"], _card_key, "card-company link")
+    contact_links = defaultdict(list)
+    for link in _index(
+        directory["contactLinks"],
+        lambda row: (*_card_key(row), row["contactId"]),
+        "card-contact link",
+    ).values():
+        contact_links[_card_key(link)].append(link)
+        contact_id = link["contactId"]
+        _require(
+            (contact_id in people) == link["sourceAvailable"]
+            and ((contact_id in people) != (str(contact_id) in directory["missingContacts"])),
+            "Contact availability differs from source directory",
+        )
+    for link in company_links.values():
+        company_id = link["companyId"]
+        _require(
+            (company_id in companies) == link["sourceAvailable"]
+            and ((company_id in companies) != (str(company_id) in directory["missingCompanies"])),
+            "Company availability differs from source directory",
+        )
+    _require(
+        company_links.keys() <= card_rows.keys() and contact_links.keys() <= card_rows.keys(),
+        "Directory link refers to a card outside the capture",
+    )
+
+    activity_rows = _index(crm_activities["activities"], lambda row: int(row["ID"]), "activity")
+    activity_links = defaultdict(list)
+    activity_cards = defaultdict(set)
+    for link in _index(
+        crm_activities["sourceBindings"],
+        lambda row: (*_card_key(row), row["activityId"]),
+        "card-activity link",
+    ).values():
+        key, activity_id = _card_key(link), link["activityId"]
+        _require(
+            key in card_rows
+            and activity_id in activity_rows
+            and activity_rows[activity_id]["COMPLETED"] == "N",
+            "Activity link has no open activity or captured card",
+        )
+        activity_links[key].append(link)
+        activity_cards[activity_id].add(key)
+    _require(activity_cards.keys() == activity_rows.keys(), "Open activity has no captured card")
+    deadlines = {activity_id: _activity_deadline(row) for activity_id, row in activity_rows.items()}
+    task_refs = _index(tasks["taskReferences"], lambda row: row["taskId"], "task reference")
+    expected_task_cards = set()
+    for task_id, reference in task_refs.items():
+        activity_ids = reference["crmActivityIds"]
+        _require(
+            bool(activity_ids) and len(activity_ids) == len(set(activity_ids)),
+            "Invalid task activity list",
+        )
+        for activity_id in activity_ids:
+            activity = activity_rows.get(activity_id)
+            _require(
+                activity is not None
+                and activity["PROVIDER_ID"] == "CRM_TASKS_TASK"
+                and int(activity["ASSOCIATED_ENTITY_ID"]) == task_id,
+                "Task reference differs from CRM activity",
+            )
+            expected_task_cards.update((task_id, key) for key in activity_cards[activity_id])
+    _require(
+        {activity_id for row in task_refs.values() for activity_id in row["crmActivityIds"]}
+        == {
+            activity_id
+            for activity_id, row in activity_rows.items()
+            if row["PROVIDER_ID"] == "CRM_TASKS_TASK"
+        },
+        "Task reference capture differs from CRM task activities",
+    )
+    task_links = _index(
+        tasks["associatedCardLinks"], lambda row: (row["taskId"], _card_key(row)), "card-task link"
+    )
+    _require(
+        task_links.keys() == expected_task_cards, "Task associations differ from activity links"
+    )
+    task_ids_by_card = defaultdict(list)
+    for task_id, key in sorted(task_links):
+        task_ids_by_card[key].append(task_id)
+
+    planned_cards = []
+    for key, row in sorted(card_rows.items()):
+        contacts = sorted(contact_links.get(key, ()), key=lambda link: link["position"])
+        company = company_links.get(key)
+        _require(
+            (row["companyId"] or None) == (company and company["companyId"]), "Card company differs"
+        )
+        _require(
+            set(row["contactIds"]) == {link["contactId"] for link in contacts}
+            and len(row["contactIds"])
+            == len(contacts)
+            == len({link["position"] for link in contacts})
+            and sum(link["primary"] for link in contacts) == bool(contacts),
+            "Card contacts differ from captured links",
+        )
+        next_activity = next_rows[key]
+        card_activities = sorted(activity_links.get(key, ()), key=lambda link: link["activityId"])
+        dated = [
+            (deadlines[link["activityId"]], link["activityId"])
+            for link in card_activities
+            if deadlines[link["activityId"]] is not None
+        ]
+        next_id = min(dated)[1] if dated else None
+        expected_states = (
+            {"pastDue", "due"}
+            if dated
+            else {"undated" if card_activities else "noVisibleOpenActivity"}
+        )
+        _require(
+            next_activity["datedNextActivityId"] == next_id
+            and next_activity["state"] in expected_states,
+            "Next activity differs from captured deadlines",
+        )
+        approval = access_rows[key]
+        _require(
+            approval["sourceOwnerId"] == row["assignedById"]
+            and approval["sourceStage"] == row["stageId"]
+            and approval["sourceCategory"] == row.get("categoryId")
+            and row["opened"] in {"Y", "N"}
+            and approval["sourceOpened"] == row["opened"]
+            and set(approval["taskReferenceIds"]) == set(task_ids_by_card[key]),
+            "Readiness evidence differs from captured card",
+        )
+        planned_cards.append(
+            {
+                "entityType": key[0],
+                "source": row,
+                "company": company,
+                "contacts": contacts,
+                "activities": card_activities,
+                "nextActivity": next_activity,
+                "taskIds": task_ids_by_card[key],
+                "readiness": approval,
+            }
+        )
+
+    return {
+        "format": 1,
+        "capturedAt": captured_at,
+        "cards": planned_cards,
+        "legacyLeads": cards["leadsLegacy"],
+        "sourceOwners": cards["owners"],
+        "stages": stages,
+        "companies": directory["companies"],
+        "contacts": directory["contacts"],
+        "requisites": directory["requisites"],
+        "unavailableCompanies": directory["missingCompanies"],
+        "unavailableContacts": directory["missingContacts"],
+        "activities": crm_activities["activities"],
+        "taskReferences": tasks["taskReferences"],
+        "taskDetailsVerified": tasks["summary"]["fullTaskApiVerified"],
+        "taskCommentActivityAssociations": tasks["taskCommentActivityAssociations"],
+        "sourcePackSha256": readiness["sourcePackSha256"],
+    }
