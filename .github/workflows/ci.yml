@@ -49,7 +49,7 @@ jobs:
   backend:
     needs: accounting-quarter-close
     name: Backend (unit + api + integration)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -60,7 +60,6 @@ jobs:
           POSTGRES_DB: aios
         ports:
           - "5432:5432"
-          - "15436:5432"
         options: >-
           --health-cmd "pg_isready -U aios -d aios"
           --health-interval 5s
@@ -100,8 +99,10 @@ jobs:
       AIOS_DATABASE_URL: postgresql+psycopg://aios:aios@localhost:5432/aios
       # CI — не прод: разрешаем dev-дефолтные креды (Settings P0-5 иначе отклоняет aios:aios)
       AIOS_ENVIRONMENT: dev
-      # Dedicated admin DB; accounting fixtures create/drop their own UUID databases.
-      ACCOUNTING_TEST_POSTGRES_URL: postgresql+psycopg://aios:aios@127.0.0.1:15436/accounting_test
+      # Historical 1C rehearsal verifies the PostgreSQL server address itself.
+      # Run these fixtures natively on loopback so Docker NAT cannot change it.
+      ACCOUNTING_TEST_POSTGRES_URL: postgresql+psycopg://accounting_ci@127.0.0.1:15436/accounting_test
+      ACCOUNTING_POSTGRES_BIN: /usr/lib/postgresql/16/bin
       # CRM lock fixtures use unique disposable schemas in this isolated service.
       CRM_JOINT_POSTGRES_ACCEPTANCE: "1"
       CRM_READY_OWNERS_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
@@ -132,12 +133,16 @@ jobs:
           AIOS_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
         run: alembic upgrade head
       - name: Create isolated accounting acceptance database
+        shell: bash
         run: |
-          python - <<'PY'
-          import psycopg
-          with psycopg.connect("postgresql://aios:aios@localhost:5432/aios", autocommit=True) as connection:
-              connection.execute("CREATE DATABASE accounting_test")
-          PY
+          data="$RUNNER_TEMP/accounting-ci-postgres"
+          "$ACCOUNTING_POSTGRES_BIN/initdb" -D "$data" -U accounting_ci -A trust -E UTF8 --no-locale
+          "$ACCOUNTING_POSTGRES_BIN/pg_ctl" -D "$data" -l "$RUNNER_TEMP/accounting-ci-postgres.log" \
+            -o '-h 127.0.0.1 -p 15436 -c unix_socket_directories=' -w start
+          "$ACCOUNTING_POSTGRES_BIN/createdb" -h 127.0.0.1 -p 15436 -U accounting_ci accounting_test
+          identity=$("$ACCOUNTING_POSTGRES_BIN/psql" -XAt -h 127.0.0.1 -p 15436 -U accounting_ci \
+            -d accounting_test -c "SELECT current_database(), current_user, host(inet_server_addr()), current_setting('data_directory')")
+          test "$identity" = "accounting_test|accounting_ci|127.0.0.1|$data"
       - name: Tests with coverage (unit + api + integration)
         env:
           PRODUCER_PG_EVIDENCE_DIR: ${{ runner.temp }}/producer-pg-evidence
@@ -146,6 +151,14 @@ jobs:
           --cov --cov-branch
           --cov-report=xml --cov-report=term-missing
           --cov-fail-under=90
+      - name: Stop isolated accounting PostgreSQL
+        if: always()
+        shell: bash
+        run: |
+          data="$RUNNER_TEMP/accounting-ci-postgres"
+          if test -f "$data/postmaster.pid"; then
+            "$ACCOUNTING_POSTGRES_BIN/pg_ctl" -D "$data" -m fast -w stop
+          fi
       - name: Coverage summary
         if: always()
         run: |
