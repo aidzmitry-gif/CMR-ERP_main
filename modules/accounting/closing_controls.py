@@ -207,6 +207,22 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
 
     pending_bank = await pending_count(session, org_id, last)
 
+    input_evidence = input_vat_register.current_evidence()
+    output_evidence = current_evidence()
+    if session.get_bind().dialect.name == "postgresql":
+        # Before the finalization migrations, every registered row was current.
+        finalization_tables = set((await session.scalars(text("""
+            SELECT c.relname FROM pg_catalog.pg_attribute AS a
+            JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+            WHERE a.attname = 'finalizes_id' AND a.attnum > 0 AND NOT a.attisdropped
+              AND a.attrelid IN (to_regclass('accounting.input_vat_register_entry'),
+                                 to_regclass('accounting.output_vat_register_entry'))
+        """))).all())
+        if "input_vat_register_entry" not in finalization_tables:
+            input_evidence = literal(True)
+        if "output_vat_register_entry" not in finalization_tables:
+            output_evidence = literal(True)
+
     # Aggregate current evidence on the ledger side, including lines with no registration.
     input_lines = _vat_line_ids(org_id, first, last, "18").subquery("month_lines")
     input_pending = or_(
@@ -221,7 +237,7 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         InputVatRegisterEntry, and_(
             InputVatRegisterEntry.organization_id == org_id,
             InputVatRegisterEntry.line_id == input_lines.c.id,
-            input_vat_register.current_evidence(),
+            input_evidence,
         ),
     ))).one()
     output_lines = _vat_line_ids(org_id, first, last, "90.2")
@@ -235,7 +251,7 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         ).where(
             OutputVatRegisterEntry.organization_id == org_id,
             OutputVatRegisterEntry.line_id.in_(output_lines),
-            current_evidence(),
+            output_evidence,
         ))).all()
         output_registered = len({line_id for line_id, *_ in output_statuses})
         output_unresolved = sum(

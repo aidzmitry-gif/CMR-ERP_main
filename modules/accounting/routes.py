@@ -646,8 +646,11 @@ async def manual_document_list(org_id: int, before_id: int | None = Query(defaul
 
 
 @router.get("/organizations/{org_id}/manual-documents/{document_id}")
-async def manual_document_detail(org_id: int, document_id: int, ctx=Depends(member)):
-    return await manual_documents.detail(ctx[0], org_id, document_id)
+async def manual_document_detail(org_id: int, document_id: int, response: Response,
+                                 expected_version: int | None = Query(default=None, ge=1), ctx=Depends(member)):
+    result = await manual_documents.detail(ctx[0], org_id, document_id, expected_version=expected_version)
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
 
 
 @router.post("/organizations/{org_id}/manual-documents", status_code=201)
@@ -1820,11 +1823,19 @@ async def close(org_id: int, month: str, data: CloseInput, ctx=Depends(member)):
 
 
 @router.get("/organizations/{org_id}/periods/{month}/financial-closing-preview")
-async def financial_closing_preview(org_id: int, month: str, ctx=Depends(member)):
+async def financial_closing_preview(org_id: int, month: str, response: Response, automatic_evidence: bool = False,
+                                    ctx=Depends(member), core=Depends(get_core)):
     from modules.accounting.financial_closing import preview
 
     chief(ctx)
     valid_month(month)
+    response.headers["Cache-Control"] = "private, no-store"
+    if automatic_evidence:
+        from modules.accounting.monthly_closing import readiness
+
+        return await readiness(ctx[0], org_id, month,
+                               procurement=getattr(core.services, "procurement_source", None),
+                               sales_source=getattr(core.services, "sales_source", None))
     result = await preview(ctx[0], org_id, month)
     return {**result, "confirmation_available": result["normative_verified"] is True}
 
@@ -3065,6 +3076,15 @@ async def import_confirm(org_id: int, data: ImportInput, ctx=Depends(member), co
 @router.get("/organizations/{org_id}/imports")
 async def opening_imports(org_id: int, ctx=Depends(member)):
     return await opening_import.list_receipts(ctx[0], org_id)
+
+
+@router.get("/organizations/{org_id}/imports/{receipt_id}")
+async def opening_import_receipt(org_id: int, receipt_id: int, response: Response, ctx=Depends(member)):
+    receipt = await opening_import.read_receipt(ctx[0], org_id, receipt_id)
+    if receipt is None:
+        raise HTTPException(404, "Квитанция импорта начальных остатков не найдена.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return receipt
 
 
 @router.get("/organizations/{org_id}/opening-stock/context")
