@@ -20,10 +20,15 @@ for (const mode of ['stock', 'on_order'] as const) {
     } });
     expect(clientReply.status()).toBe(201);
     const client = await clientReply.json();
+    const contactReply = await page.request.post(`/api/sales/clients/${client.id}/contacts`, { data: {
+      full_name: 'Контрольный контакт E2E', request_key: `contact-${nonce}`,
+    } });
+    expect(contactReply.status(), await contactReply.text()).toBe(201);
     const dealReply = await page.request.post('/api/sales/deals', { data: {
       number: `OUTCOME-${nonce}`, title: 'Synthetic outcome', counterparty: client.name,
       crm_client_id: client.id, next_step: 'Согласовать доставку',
-      next_step_at: '2026-09-20T07:00:00', ship_deadline: '2026-09-25', expected_close_date: '2026-09-23',
+      next_step_at: new Date(Date.now() + 86_400_000).toISOString(),
+      ship_deadline: '2026-09-25', expected_close_date: '2026-09-23',
     } });
     expect(dealReply.status()).toBe(201);
     const deal = await dealReply.json();
@@ -135,7 +140,8 @@ for (const mode of ['stock', 'on_order'] as const) {
       expect((await read(path)).closed_date).toBeTruthy();
       await expect(page.getByTestId('stage-column-won').getByTestId(`deal-card-${deal.id}`)).toBeVisible();
       expect((await page.request.post(path + '/win')).status()).toBe(409);
-      expect((await page.request.patch(path, { data: { stage: 'qual' } })).status()).toBe(200);
+      const reopened = await page.request.patch(path, { data: { stage: 'qual' } });
+      expect(reopened.status(), await reopened.text()).toBe(200);
       expect((await preserved()).closed_date).toBeNull();
       await page.goto(`/crm/deals/${deal.id}`);
       await page.getByRole('button', { name: 'Отказ / состояние запроса', exact: true }).click();

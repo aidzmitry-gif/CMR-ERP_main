@@ -18,7 +18,7 @@ from modules.accounting.models import AccessGrant, Organization
 from modules.sales.accounting_ownership import DealOwnership
 from modules.sales.client_document_register import DealClientBinding, preview_snapshot
 from modules.sales.models import CrmClient, Deal, DealItem, LossReason
-from modules.wms.models import StockMovement, WarehouseDirectory
+from modules.wms.models import StockMovement, WarehouseDirectory, WarehouseEmployeeAccess
 
 
 async def main():
@@ -74,7 +74,12 @@ async def main():
             reason = "e2e-" + token[:24]
             session.add(LossReason(code=reason, title="Synthetic E2E loss reason", active=True))
             if expected == "QA-STOCK":
-                session.add(WarehouseDirectory(organization_id=org.id, name="E2E-W", title="Synthetic warehouse", created_by=actor, wms_enabled=False, prohibit_negative_stock=True))
+                warehouse = WarehouseDirectory(organization_id=org.id, name="E2E-W", title="Synthetic warehouse",
+                                               created_by=actor, wms_enabled=False, prohibit_negative_stock=True)
+                session.add(warehouse)
+                await session.flush()
+                session.add(WarehouseEmployeeAccess(warehouse_id=warehouse.id, employee_id=deal.owner_id,
+                                                   can_read=True, can_select=True, can_reserve=True))
                 session.add(StockMovement(organization_id=org.id, sku_code=sku.code, warehouse="E2E-W", kind="in", qty=Decimal(10), reason="receipt"))
             await session.commit()
             print(json.dumps({"organization": org.id, "item": items[0].id, "buyer": buyer.id, "loss_reason": reason}))

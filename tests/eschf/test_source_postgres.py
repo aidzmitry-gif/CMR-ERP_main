@@ -39,6 +39,7 @@ from core.domain.models import (
     OutboxEvent,
     User,
 )
+from core.domain.reference import Currency
 from core.runtime.access import AccessControlMiddleware, build_prefix_map
 from core.runtime.contract import Role
 from core.runtime.core import Core
@@ -67,6 +68,7 @@ async def source_pg(pg):
     engine = pg.kw["bind"].execution_options(schema_translate_map={None: schema, "sales": schema, "accounting": schema})
     tables = [
         User.__table__,
+        Currency.__table__,
         Counterparty.__table__,
         CounterpartyBranch.__table__,
         CrmClient.__table__,

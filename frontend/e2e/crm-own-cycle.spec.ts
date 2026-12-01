@@ -163,7 +163,7 @@ test("own: клиент → контакт → сделка → задача/и�
   const prepared = page.waitForResponse(r => r.url().endsWith(`/deals/${deal.id}/emails/prepare`) && r.request().method()==='POST');
   await emailPanel.getByRole('button',{name:'Подготовить и проверить',exact:true}).click();
   const preparedReply = await prepared;
-  expect(preparedReply.status()).toBe(201);
+  expect(preparedReply.status(), await preparedReply.text()).toBe(201);
   const email = await preparedReply.json();
   expect(email.status).toBe('prepared');
   expect(email.attempt_count).toBe(0);
