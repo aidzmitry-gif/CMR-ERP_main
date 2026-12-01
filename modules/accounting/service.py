@@ -830,22 +830,24 @@ def _physical_shipment_blocker(org_id, source_key, month, version):
     )
 
 
-async def validate_close_sources(session, org_id, month, *, first_reviewed_month=None, plan_monthly_fx=False):
+async def validate_close_sources(session, org_id, month, *, first_reviewed_month=None, plan_monthly_fx=False,
+                                 historical_onec=False):
     """Return the applicable policies and validated month controls under the organization lock."""
     from modules.accounting.onec_ledger_replay import OPERATION
 
     period_start = date.fromisoformat(month + "-01")
     period_end = period_start.replace(day=monthrange(period_start.year, period_start.month)[1])
-    first_replayed = await session.scalar(select(Entry.posting_date).where(
-        Entry.organization_id == org_id, Entry.operation == OPERATION,
-        Entry.posting_date <= period_end,
-    ).order_by(Entry.posting_date).limit(1))
-    if first_replayed is not None:
-        raise ClosingSourceBlocked(
-            "Imported closing operations require source certification",
-            "ERP должна сверить уже выполненные операции закрытия 1С. Повторный расчёт остановлен.",
-            blocking_month=first_replayed.strftime("%Y-%m"),
-        )
+    if not historical_onec:
+        first_replayed = await session.scalar(select(Entry.posting_date).where(
+            Entry.organization_id == org_id, Entry.operation == OPERATION,
+            Entry.posting_date <= period_end,
+        ).order_by(Entry.posting_date).limit(1))
+        if first_replayed is not None:
+            raise ClosingSourceBlocked(
+                "Imported closing operations require source certification",
+                "ERP должна сверить уже выполненные операции закрытия 1С. Повторный расчёт остановлен.",
+                blocking_month=first_replayed.strftime("%Y-%m"),
+            )
     pending = (await session.execute(select(Inbox.id, Inbox.event_key, Inbox.month).where(
         Inbox.organization_id == org_id, Inbox.month <= month, Inbox.entry_id.is_(None),
     ).order_by(Inbox.month, Inbox.id).limit(1))).one_or_none()
@@ -1061,6 +1063,9 @@ async def reopen_period(session, org_id, month, reason, actor):
 
 async def _reopen_period(session, org_id, month, reason, actor):
     await lock_organization(session, org_id)
+    from modules.accounting.onec_ledger_close import require_reopening_supported
+
+    await require_reopening_supported(session, org_id, month)
     active = await session.scalar(select(FinancialCloseReceipt.id).outerjoin(FinancialReopenItem,
         FinancialReopenItem.close_receipt_id == FinancialCloseReceipt.id).where(
         FinancialCloseReceipt.organization_id == org_id, FinancialCloseReceipt.month >= month,

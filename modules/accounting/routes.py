@@ -2591,6 +2591,23 @@ async def quarter_closing_saved_report(org_id: int, quarter: str, receipt_id: in
     return report
 
 
+@router.get("/organizations/{org_id}/quarters/{quarter}/historical-onec-report/{receipt_id}")
+async def historical_onec_saved_report(org_id: int, quarter: str, receipt_id: int, response: Response,
+                                      ctx=Depends(member)):
+    from modules.accounting.onec_ledger_close import saved_report
+
+    chief(ctx)
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        report = await saved_report(ctx[0], org_id, quarter, receipt_id)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    if report is None:
+        raise HTTPException(404, "Сохранённая ОСВ по книге 1С не найдена.", headers=headers)
+    response.headers.update(headers)
+    return report
+
+
 @router.get("/organizations/{org_id}/onec-sale-cost/{document}/source/{month}/{version}")
 async def onec_sale_cost_source(org_id: int, document: UUID, month: str, version: int, response: Response,
                                ctx=Depends(member)):

@@ -119,8 +119,11 @@ def _plan(book, currencies):
                 for direction in SIDES if row["sides"][direction] is not None
             )
         for day, expected in sorted(by_day.items()):
-            source = f"{PREFIX}{checksum(kind)[:16]}:{recorder}:{day.isoformat()}"
-            yield source, day, expected
+            yield entry_source(kind, recorder, day.isoformat()), day, expected
+
+
+def entry_source(kind, recorder, day):
+    return f"{PREFIX}{checksum(kind)[:16]}:{recorder}:{day}"
 
 
 async def _receipt_for(session, org_id, receipt_id):
@@ -128,6 +131,13 @@ async def _receipt_for(session, org_id, receipt_id):
         Audit.organization_id == org_id, Audit.actor == onec_ledger_intake.ACTOR, Audit.action == ACTION,
         Audit.detail["receipt_id"].as_integer() == receipt_id,
     ))).one_or_none()
+
+
+async def booked_source(session, org_id, receipt_id, digest):
+    booked = await _receipt_for(session, org_id, receipt_id)
+    if booked is None or booked.detail["source_digest"] != digest:
+        raise service.AccountingError("Сначала проведите сверенную книгу 1С.")
+    return booked.detail
 
 
 async def book_source(session, org_id, receipt_id, digest, currencies):

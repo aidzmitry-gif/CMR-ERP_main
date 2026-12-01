@@ -183,6 +183,9 @@ async def confirm(session, org_id, month, data, actor, event_bus=None, *, quarte
 async def preview_reopening(session, org_id, month):
     """Describe the authenticated cascade under the organization lock, without writes."""
     await service.lock_organization(session, org_id)
+    from modules.accounting.onec_ledger_close import require_reopening_supported
+
+    await require_reopening_supported(session, org_id, month)
     certified = await authenticated_entries(session, org_id)
     periods = (await session.scalars(select(Period).where(
         Period.organization_id == org_id, Period.month >= month).order_by(Period.month))).all()
@@ -241,7 +244,10 @@ async def reopen(session, org_id, month, data, actor, event_bus=None):
 
 
 async def _reopen(session, org_id, month, data, actor, event_bus=None):
+    from modules.accounting.onec_ledger_close import require_reopening_supported
+
     org = await service.lock_organization(session, org_id)
+    await require_reopening_supported(session, org_id, month)
     command = {"from_month": month, **data.model_dump(mode="json")}
     existing = await session.scalar(select(FinancialReopenReceipt).where(
         FinancialReopenReceipt.organization_id == org_id, FinancialReopenReceipt.request_key == str(data.request_key)))

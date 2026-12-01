@@ -77,12 +77,21 @@ def _receipt_binding_ids(receipts) -> tuple[set[int], int]:
 
 
 def _vat_line_ids(org_id: int, first: date, last: date, prefix: str):
+    account_match = or_(Line.account_code == prefix, Line.account_code.like(prefix + ".%"))
+    if prefix == "90.2":
+        from modules.accounting.onec_ledger_replay import OPERATION
+
+        account_match = or_(account_match, and_(
+            Entry.operation == OPERATION,
+            or_(Line.account_code == "90.02", Line.account_code.like("90.02.%")),
+        ))
     return select(Line.id).join(Entry, Entry.id == Line.entry_id).where(
         Entry.organization_id == org_id,
         Entry.posting_date >= first,
         Entry.posting_date <= last,
+        Entry.opening.is_(False),
         Entry.operation.not_in(("period_close", "period_reopen")),
-        or_(Line.account_code == prefix, Line.account_code.like(prefix + ".%")),
+        account_match,
     )
 
 

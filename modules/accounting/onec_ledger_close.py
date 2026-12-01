@@ -1,0 +1,174 @@
+"""Certify a historical quarter using the already booked 1C operations."""
+
+from calendar import monthrange
+from collections import Counter, defaultdict
+from datetime import date
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import select
+
+from modules.accounting import (
+    onec_ledger_intake,
+    onec_ledger_replay,
+    opening_import,
+    reports,
+    service,
+)
+from modules.accounting.closing_commands import checksum
+from modules.accounting.models import Audit, Period
+from modules.accounting.onec_ledger_source import CLOSING_CLASSES
+
+ACTION = "onec_ledger_quarter_certified"
+ACTOR = onec_ledger_intake.ACTOR
+
+
+class HistoricalReportPending(service.AccountingError):
+    """The report still has controls to complete before saving the closed version."""
+
+
+async def require_reopening_supported(session, org_id, month):
+    protected = await session.scalar(select(Audit.id).where(
+        Audit.organization_id == org_id, Audit.action == ACTION, Audit.actor == ACTOR,
+        Audit.detail["through_month"].as_string() >= month,
+    ).limit(1))
+    if protected is not None:
+        raise service.AccountingError("Квартал закрыт по данным 1С. Для исправления требуется новая сверка источника.")
+
+
+def _monthly_checks(ledger, certificate, report, months):
+    totals, movements, entries = Counter(), defaultdict(Counter), {}
+    accounts = ledger["accountMetaByRef"]
+    for row in report["movements"]:
+        if not row["source"].startswith(onec_ledger_replay.PREFIX):
+            raise service.AccountingError("В квартале есть проводки вне сверенного пакета 1С.")
+        original = row.get("storno", row)
+        side, amount = original["side"], int(Decimal(original["amount"]) * 100)
+        month = row["date"][:7]
+        category = "offBalance" if accounts[row["dimensions"]["onec_account"]]["OffBalance"] else "onBalance"
+        totals[month, "Dr" if side == "debit" else "Cr", category] += amount
+        movements[month][row["account"]] += amount if side == "debit" else -amount
+        entries[row["source"]] = row["entry_id"]
+    expected = {(month, side, category): cents for month, side, category, cents in ledger["monthDrCr"]
+                if month in months}
+    if totals != expected:
+        raise service.AccountingError("Обороты закрываемого квартала в ERP и в книге 1С расходятся.")
+
+    balances = Counter()
+    for row in report["opening_movements"]:
+        amount = int(Decimal(row["amount"]) * 100)
+        balances[row["account"]] += amount if row["side"] == "debit" else -amount
+    operations = defaultdict(list)
+    for operation in certificate["sourceOperations"]:
+        member = operation["month"]
+        if member not in months:
+            continue
+        source_ids = {onec_ledger_replay.entry_source(
+            operation["recorderType"], UUID(operation["recorder"]), row["period"][:10],
+        ) for row in operation["lines"]}
+        if not source_ids or not source_ids <= entries.keys():
+            raise service.AccountingError("В ERP отсутствуют проведённые операции закрытия 1С.")
+        operations[member].append({"class": operation["class"], "line_count": len(operation["lines"]),
+                                   "entry_ids": sorted(entries[key] for key in source_ids)})
+    result = []
+    for month in months:
+        balances.update(movements[month])
+        control = certificate["months"][month]["closingWithAllSourceMovementsCents"]
+        if (not control or any(balances[account] != amount for account, amount in control.items())
+                or {item["class"] for item in operations[month]} != CLOSING_CLASSES):
+            raise service.AccountingError(f"В ERP не подтверждены контрольное сальдо или операции 1С за {month}.")
+        result.append({"month": month, "closing_balances_cents": control, "operations": operations[month],
+                       "turnover_cents": {f"{side}.{category}": amount
+                                          for (period, side, category), amount in totals.items() if period == month}})
+    return result
+
+
+def _result(saved):
+    snapshot = saved.detail["snapshot"]
+    if (checksum(snapshot) != saved.detail["digest"] or snapshot["organization_id"] != saved.organization_id
+            or snapshot["quarter"] != saved.detail["quarter"]):
+        raise service.AccountingError("Контрольная сумма сохранённой ОСВ не совпадает с протоколом.")
+    org_id, quarter = saved.organization_id, snapshot["quarter"]
+    return {
+        "organization_id": org_id, "quarter": quarter, "receipt_id": saved.id, "digest": saved.detail["digest"],
+        "status": "closed", "months": snapshot["months"],
+        "report_path": f"/accounting/organizations/{org_id}/quarters/{quarter}/historical-onec-report/{saved.id}",
+    }
+
+
+async def saved_report(session, org_id, quarter, receipt_id):
+    from modules.accounting.onec_cost_intake import is_fixture
+
+    if not await is_fixture(session):
+        return None
+    saved = await session.scalar(select(Audit).where(
+        Audit.organization_id == org_id, Audit.id == receipt_id, Audit.action == ACTION, Audit.actor == ACTOR,
+        Audit.detail["quarter"].as_string() == quarter,
+    ))
+    if saved is not None:
+        return {**_result(saved), "report": saved.detail["snapshot"]["report"]}
+    return None
+
+
+async def finalize(session, org_id, quarter, receipt_id, digest):
+    from modules.accounting.quarter_closing import quarter_months
+
+    receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
+    await service.lock_organization(session, org_id)
+    previous = (await session.scalars(select(Audit).where(
+        Audit.organization_id == org_id, Audit.action == ACTION, Audit.actor == ACTOR,
+        Audit.detail["quarter"].as_string() == quarter,
+    ))).one_or_none()
+    if previous is not None:
+        if previous.detail["snapshot"]["source_receipt_id"] != receipt_id or previous.detail["snapshot"]["source_digest"] != digest:
+            raise service.AccountingError("Квартал уже закрыт по другому пакету 1С.")
+        return _result(previous)
+    months = quarter_months(quarter)
+    start, last = (date.fromisoformat(month + "-01") for month in (months[0], months[-1]))
+    end = last.replace(day=monthrange(last.year, last.month)[1])
+    certificate = payload["closing"]
+    if receipt["cutover"] != start.isoformat() or receipt["through"] < end.isoformat() or not set(months) <= certificate["months"].keys():
+        raise service.AccountingError("Исходный пакет 1С не покрывает весь квартал и дату начальных остатков.")
+    booked = await onec_ledger_replay.booked_source(session, org_id, receipt_id, digest)
+    opening = await opening_import.read_receipt(session, org_id, booked["result"]["opening_receipt_id"])
+    if opening is None or opening["source_digest"] != checksum(payload["opening"]):
+        raise service.AccountingError("Начальные остатки не подтверждены квитанцией ERP по исходному пакету.")
+    before = await reports.report(session, org_id, start, end)
+    checks = _monthly_checks(payload["book"]["source"], certificate, before, months)
+    if before["pending_documents"] or len(before["opening_movements"]) != opening["control_totals"]["line_count"]:
+        raise service.AccountingError("До закрытия нужно сверить начальные остатки и провести оставшиеся документы.")
+    periods = {row.month: row for row in await session.scalars(select(Period).where(
+        Period.organization_id == org_id, Period.month.in_(months),
+    ))}
+    if periods.keys() != set(months) or any(row.closed for row in periods.values()):
+        raise service.AccountingError("Для подтверждения книги 1С все три месяца должны быть открыты.")
+    for checked in checks:
+        month = checked["month"]
+        await service.validate_close_sources(session, org_id, month, historical_onec=True)
+        period = periods[month]
+        period.closed = True
+        period.closed_generation = period.generation
+        evidence = f"1С · сверка книги {digest} и принятых операций за {month}"
+        period.evidence = {step: evidence for step in service.CLOSE_STEPS}
+        checked["closed_generation"] = period.closed_generation
+        await session.flush()
+    after = await reports.report(session, org_id, start, end)
+    if after["trial_balance"] != before["trial_balance"]:
+        raise service.AccountingError("После подтверждения закрытия изменились суммы ОСВ.")
+    if after["status"] != "closed_periods":
+        remaining = ", ".join(f"{item['code']} ({item['count']})" for item in after["review_items"])
+        raise HistoricalReportPending(
+            f"ОСВ остаётся предварительной. Открытые проверки — {remaining or 'нет'}, "
+            f"непроведённых документов — {after['pending_documents']}."
+        )
+    snapshot = {"organization_id": org_id, "quarter": quarter, "source_receipt_id": receipt_id, "source_digest": digest,
+                "opening_receipt_id": opening["receipt_id"], "months": checks,
+                "report": {key: after[key] for key in (
+                    "from", "to", "status", "pending_documents", "trial_balance", "statutory_certified",
+                )}}
+    saved = Audit(organization_id=org_id, action=ACTION, actor=ACTOR, detail={
+        "quarter": quarter, "through_month": months[-1], "snapshot": snapshot, "digest": checksum(snapshot),
+    })
+    session.add(saved)
+    await session.flush()
+    return _result(saved)

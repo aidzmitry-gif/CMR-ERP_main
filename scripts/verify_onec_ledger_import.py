@@ -22,11 +22,12 @@ def load_verified(path, expected_digest):
     return json.loads(contents)
 
 
-async def stage_in_rehearsal(organization, package, currencies=None):
+async def stage_in_rehearsal(organization, package, currencies=None, *, close_quarter=None):
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from modules.accounting.closing_commands import checksum
+    from modules.accounting.onec_ledger_close import finalize
     from modules.accounting.onec_ledger_intake import admit
     from modules.accounting.onec_ledger_replay import book_source
 
@@ -34,12 +35,18 @@ async def stage_in_rehearsal(organization, package, currencies=None):
     if target.drivername != "postgresql+psycopg" or target.host != "127.0.0.1":
         raise ValueError("The rehearsal database must use local PostgreSQL")
     engine = create_async_engine(target, hide_parameters=True)
+    factory = async_sessionmaker(engine)
     try:
-        async with async_sessionmaker(engine).begin() as session:
+        async with factory.begin() as session:
             receipt = await admit(session, organization, package, checksum(package))
             if currencies is None:
                 return receipt
-            return await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies)
+            booked = await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies)
+        if close_quarter is None:
+            return booked
+        async with factory.begin() as session:
+            closed = await finalize(session, organization, close_quarter, receipt["receipt_id"], receipt["digest"])
+        return {**booked, "historical_close": closed}
     finally:
         await engine.dispose()
 
@@ -57,6 +64,7 @@ def main():
     parser.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
     parser.add_argument("--rehearsal-currencies", type=Path, help="Post rehearsal using the verified 1C reference-to-ISO map")
     parser.add_argument("--rehearsal-currencies-sha256")
+    parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
     args = parser.parse_args()
     if bool(args.replay) != bool(args.replay_sha256):
         parser.error("--replay and --replay-sha256 are required together")
@@ -67,6 +75,8 @@ def main():
     if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
             or (args.rehearsal_currencies is not None and args.stage_org is None)):
         parser.error("--rehearsal-currencies requires its SHA-256 and --stage-org")
+    if args.close_quarter and args.rehearsal_currencies is None:
+        parser.error("--close-quarter requires --rehearsal-currencies")
     try:
         book = load_verified(args.book, args.book_sha256)
         certificate = load_verified(args.closing, args.closing_sha256)
@@ -77,13 +87,19 @@ def main():
         if args.stage_org is None:
             result = review(book["source"], certificate, replay, opening=opening)
         else:
+            from modules.accounting.onec_ledger_close import HistoricalReportPending
+
             if sys.platform == "win32":
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             currencies = (load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
                           if args.rehearsal_currencies else None)
-            result = asyncio.run(stage_in_rehearsal(
-                args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
-            ))
+            try:
+                result = asyncio.run(stage_in_rehearsal(
+                    args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
+                    close_quarter=args.close_quarter,
+                ))
+            except HistoricalReportPending as error:
+                parser.exit(1, f"{error}\n")
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"Ledger preflight rejected: {type(error).__name__}\n")
     print(json.dumps(result, indent=2))
