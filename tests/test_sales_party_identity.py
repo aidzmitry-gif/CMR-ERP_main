@@ -230,7 +230,8 @@ async def test_patch_cannot_erase_resolved_identity(api, session, patch):
     deal = Deal(number="KEEP-PARTY", title="Keep", counterparty=cp.name, counterparty_id=cp.id)
     session.add(deal)
     await session.commit()
+    expected_party = (cp.id, cp.name)
     response = await api.patch(f"/sales/deals/{deal.id}", json=patch)
     assert response.status_code == 422, response.text
     await session.refresh(deal)
-    assert deal.counterparty_id == cp.id and deal.counterparty == cp.name
+    assert (deal.counterparty_id, deal.counterparty) == expected_party

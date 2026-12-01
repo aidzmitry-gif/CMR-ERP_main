@@ -124,8 +124,9 @@ async def test_month_preview_keeps_exact_blocking_document(client, db, book, kin
     if kind == "additional_expense":
         reason = "Ожидается курс НБРБ USD на 01.10.2026."
 
-        async def waiting_status(session, organization_id, expense_id, version, *, require_evidence):
+        async def waiting_status(session, organization_id, expense_id, version, *, require_evidence, procurement):
             assert (organization_id, expense_id, version, require_evidence) == (org, 48, 1, True)
+            assert procurement is not None
             return {"state": "waiting", "reason": reason}
 
         monkeypatch.setattr(additional_expense_auto_post, "registration_status", waiting_status)

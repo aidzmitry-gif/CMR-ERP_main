@@ -117,7 +117,7 @@ async def connect_source(monkeypatch, organization_id, source_key, digest="a" * 
 
     monkeypatch.setattr(routes, "verified_shipment_source", verified)
 
-    async def source_recipient(session, _org, _receipt):
+    async def source_recipient(session):
         counterparty = await session.get(Counterparty, 1)
         if counterparty is None:
             return {
@@ -135,6 +135,22 @@ async def connect_source(monkeypatch, organization_id, source_key, digest="a" * 
             "source_document_version": 2,
         }
 
+    async def source_invoice(session, org, source, *, include_contract=False):
+        assert org == organization_id
+        assert source["snapshot"]["document_id"] == 81
+        invoice = {
+            "source_recipient": await source_recipient(session),
+            "source_invoice_lines": {
+                1: {"sku_code": "A", "name": "Товар из счёта", "unit": "шт", "price": "12.50",
+                    "vat_basis": "20%", "currency": "BYN"},
+            },
+        }
+        if include_contract:
+            invoice["source_contract_basis"] = {
+                "status": "verified", "contract_id": 12, "contract_number": "Договор 12", "contract_version": 3,
+            }
+        return invoice
+
     async def verified_contract(_session, _org, dimensions):
         if (dimensions.get("counterparty_id") != "1"
                 or dimensions.get("contract_source") != "sales"
@@ -146,7 +162,7 @@ async def connect_source(monkeypatch, organization_id, source_key, digest="a" * 
             raise AccountingError("Contract directory record changed; select it again")
         return SimpleNamespace(id=12, number="Договор 12", version=3)
 
-    monkeypatch.setattr(routes.shipment_document_drafts, "verified_shipment_recipient", source_recipient)
+    monkeypatch.setattr(routes.shipment_document_drafts, "verified_shipment_invoice", source_invoice)
     monkeypatch.setattr(routes.shipment_document_drafts.contract_snapshot,
                         "verified_contract_snapshot", verified_contract)
 
@@ -166,6 +182,7 @@ async def test_tn_ttn_draft_versions_replay_history_and_conflict_without_posting
         "name": "Synthetic test company", "unp": "999999999",
     }
     assert initial.json()["directory_identity_status"] == "verified"
+    assert initial.json()["prefilled"]["items"][0]["name"] == "Товар из счёта"
     first_body = body()
     first = await client.post(url, json=first_body)
     assert first.status_code == 200, first.text
@@ -309,7 +326,8 @@ async def test_open_listed_number_matches_trimmed_legacy_identity(client, book, 
         "saved_fields": {"document_number": " TN-003 "},
     }
 
-    async def verified(_session, _org, _key, _core):
+    async def verified(_session, _org, _key, _core, *, include_batches):
+        assert include_batches
         return receipt(organization_id, source_key)
 
     async def history(*_args):
@@ -398,5 +416,5 @@ async def test_tn_ttn_recipient_and_contract_are_bound_to_source_buyer(client, d
     wrong_contract = body(contract_number="Договор другого покупателя")
     rejected_contract = await client.post(url, json=wrong_contract)
     assert rejected_contract.status_code == 409
-    assert "Contract directory record changed" in rejected_contract.text
+    assert "Используйте договор из сохранённого комплекта исходного счёта" in rejected_contract.text
     assert await db.scalar(select(func.count()).select_from(ShipmentPreparationDraft)) == 0
