@@ -73,3 +73,7 @@ a1967b5a571b598d0d1a29e7e26ec245d18b28be:frontend/src/components/kanban/deal-dra
 # Synthetic shipment identifiers in the browser component tests.
 394658cd9e8aef2880d4992a4c2a47fa7a944bad:frontend/src/components/erp/accounting-waybill.test.tsx:generic-api-key:460
 394658cd9e8aef2880d4992a4c2a47fa7a944bad:frontend/src/components/erp/wms-waybill-issue.test.tsx:generic-api-key:5
+
+# Public IANA timezone Europe/Minsk in the next-step wire contract.
+0d28ead5e94774b5faa6ad2680ae123f84c5da39:frontend/src/lib/deal-next-step-command-api.ts:generic-api-key:12
+0d28ead5e94774b5faa6ad2680ae123f84c5da39:frontend/src/lib/deal-next-step-command-api.ts:generic-api-key:143
