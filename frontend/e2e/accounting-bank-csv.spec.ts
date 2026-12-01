@@ -25,11 +25,14 @@ test("CSV проверяется и сохраняется без повторн
   await expect(page.getByText("Корректных строк: 2.", { exact: false })).toContainText("100.00 BYN; списания: 20.50 BYN");
   await page.getByRole("button", { name: "Сохранить строки выписки", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Обработано строк:" })).toContainText("Обработано строк: 2");
-  await expect(page.getByRole("row").filter({ hasText: `CSV-IN-${stamp}` })).toHaveCount(1);
+  const receipt = page.getByRole("region", { name: "Поступления BYN" })
+    .getByRole("button", { name: new RegExp(`CSV-IN-${stamp}`) });
+  await expect(receipt).toHaveCount(1);
   await expect(page.getByRole("row").filter({ hasText: `CSV-OUT-${stamp}` })).toHaveCount(1);
   await page.getByRole("button", { name: "Проверить CSV", exact: true }).click();
   await page.getByRole("button", { name: "Сохранить строки выписки", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "Обработано строк:" })).toContainText("Обработано строк: 2");
-  await expect(page.getByRole("row").filter({ hasText: `CSV-IN-${stamp}` })).toHaveCount(1);
+  await expect(receipt).toHaveCount(1);
+  await expect(page.getByRole("row").filter({ hasText: `CSV-OUT-${stamp}` })).toHaveCount(1);
   await page.screenshot({ path: testInfo.outputPath("bank-csv-import.png"), fullPage: true });
 });

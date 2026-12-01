@@ -12,6 +12,7 @@ type Source = {
   payer_name: string | null;
   payer_unp: string | null;
   purpose: string | null;
+  ext_id?: string;
   source_external_id?: string;
 };
 export type BynReceiptRow = {
@@ -69,6 +70,7 @@ export function AccountingBynReceipts({ rows, ...shared }: Shared & { rows: BynR
         <Select value={id} disabled={shared.disabled || saving} onChange={event => setSelection(Number(event.target.value))}>
           {rows.map(({ source_snapshot: source }) => <option key={source.transaction_id} value={source.transaction_id}>
             {money(source.amount)} · {dateText(source.occurred_on)} · {source.payer_name || "Без плательщика"}
+            {(source.source_external_id || source.ext_id) && ` · ${source.source_external_id || source.ext_id}`}
           </option>)}
         </Select>
       </label>
@@ -82,6 +84,8 @@ export function AccountingBynReceipts({ rows, ...shared }: Shared & { rows: BynR
             <span className="block break-words">{source.payer_name || "Плательщик не указан"}</span>
             <span className="block text-xs text-muted">{dateText(source.occurred_on)} · {item.byn_allocation
               ? "Распределено" : item.imported ? "Проводка записана" : "К проверке"}</span>
+            {(source.source_external_id || source.ext_id) &&
+              <span className="block break-words text-xs text-muted">{source.source_external_id || source.ext_id}</span>}
           </button></li>;
         })}
       </ul>

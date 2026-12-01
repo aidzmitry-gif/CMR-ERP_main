@@ -98,6 +98,16 @@ async function chooseWarehouse() {
   return selector;
 }
 
+async function readyRecoveryButton() {
+  return waitFor(() => {
+    expect(screen.queryByText("Проверяем условия сделки…")).toBeNull();
+    expect(screen.queryByText("Проверяем склад…")).toBeNull();
+    const buttons = screen.getAllByRole("button", { name: "Сверить исходные запросы" });
+    for (const button of buttons) expect(button).toBeEnabled();
+    return buttons[0];
+  });
+}
+
 function choice(source_movement_id: number, receipt_line_id: number, free: string): OriginChoice {
   return {
     source_movement_id, receipt_line_id, free,
@@ -390,14 +400,6 @@ describe("CatalogPickerModal — saved-call strict row handoff", () => {
   afterEach(() => { for (const undo of restore) undo(); });
   async function openConfirmed() {
     const view = render(<SavedHarness />); await chooseWarehouse(); await confirmPricesAndOrigins(); return view;
-  }
-  async function readyRecoveryButton() {
-    await waitFor(() => {
-      expect(screen.queryByText("Проверяем условия сделки…")).toBeNull();
-      expect(screen.queryByText("Проверяем склад…")).toBeNull();
-      for (const button of screen.getAllByRole("button", { name: "Сверить исходные запросы" })) expect(button).toBeEnabled();
-    });
-    return screen.getAllByRole("button", { name: "Сверить исходные запросы" })[0];
   }
   async function unknownWithAvailableReceipt() {
     const view = await openConfirmed(), rows = latest.rows;
@@ -1016,8 +1018,9 @@ describe("CatalogPickerModal — deal catalog protocol", () => {
     const stored = seedLegacyPending(shape === "wrapped" ? "original-row" : null);
     render(<Harness />); await chooseWarehouse();
     expect(screen.queryByTitle("Изменить количество/цену")).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" })); });
-    expect(sessionStorage.getItem(stored.key)).toBeNull();
+    const recover = await readyRecoveryButton();
+    await act(async () => { fireEvent.click(recover); });
+    await waitFor(() => expect(sessionStorage.getItem(stored.key)).toBeNull());
     expect(catalogItemApi.getCatalogDealItemReceipt).toHaveBeenCalledWith(1, stored.command.requestKey);
     expect(priceApi.prepareCatalogAddFromCurrentPrice).not.toHaveBeenCalled();
     expect(catalogItemApi.addOriginDealItem).not.toHaveBeenCalled(); expect(catalogItemApi.addCombinedCatalogOriginDealItem).not.toHaveBeenCalled();
@@ -3162,7 +3165,8 @@ describe("CatalogPickerModal — цена подбора", () => {
     const onItemsCommitted = vi.fn();
     render(<Harness dealId="1" initialQty={5} onItemsCommitted={onItemsCommitted} />);
     await chooseWarehouse();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" })); });
+    const recover = await readyRecoveryButton();
+    await act(async () => { fireEvent.click(recover); });
     expect(catalogItemApi.getCatalogDealItemReceipt).toHaveBeenCalledExactlyOnceWith(1, stored.command.requestKey);
     expect(catalogItemApi.addOriginDealItem).not.toHaveBeenCalled();
     expect(catalogItemApi.addCombinedCatalogOriginDealItem).not.toHaveBeenCalled();
@@ -3179,7 +3183,8 @@ describe("CatalogPickerModal — цена подбора", () => {
     vi.mocked(originApi.fetchCatalogOriginChoices).mockRejectedValue(new originApi.CatalogOriginError("unavailable", 503));
     vi.mocked(priceApi.prepareCatalogAddFromCurrentPrice).mockRejectedValue(new catalogItemApi.DealItemCatalogApiError("unavailable", 503));
     render(<Harness dealId="1" initialQty={5} />); await chooseWarehouse();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" })); });
+    const recover = await readyRecoveryButton();
+    await act(async () => { fireEvent.click(recover); });
     expect(catalogItemApi.getCatalogDealItemReceipt).toHaveBeenCalledExactlyOnceWith(1, stored.command.requestKey);
     expect(originApi.fetchCatalogOriginChoices).not.toHaveBeenCalled(); expect(priceApi.prepareCatalogAddFromCurrentPrice).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(stored.key)).toBeNull();
@@ -3192,7 +3197,8 @@ describe("CatalogPickerModal — цена подбора", () => {
     const stored = seedLegacyPending("old-row", 125);
     vi.mocked(catalogItemApi.fetchDealItemsStrict).mockResolvedValue([{ ...stored.saved.currentItem, unit_price: 126 } as never]);
     render(<Harness dealId="1" initialQty={5} />); await chooseWarehouse();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" })); });
+    const recover = await readyRecoveryButton();
+    await act(async () => { fireEvent.click(recover); });
     expect(screen.getByRole("alert")).toHaveTextContent("текущая позиция отличается");
     expect(sessionStorage.getItem(stored.key)).toBe(stored.raw);
     expect(catalogItemApi.addOriginDealItem).not.toHaveBeenCalled(); expect(catalogItemApi.addCombinedCatalogOriginDealItem).not.toHaveBeenCalled();
@@ -3225,7 +3231,7 @@ describe("CatalogPickerModal — цена подбора", () => {
     else vi.mocked(catalogItemApi.fetchDealItemsStrict).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
     const onItemsCommitted = vi.fn();
     const { rerender } = render(<Harness dealId="1" initialQty={5} onItemsCommitted={onItemsCommitted} />); await chooseWarehouse();
-    fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" }));
+    fireEvent.click(await readyRecoveryButton());
     await waitFor(() => expect(stage === "receipt" ? catalogItemApi.getCatalogDealItemReceipt : catalogItemApi.fetchDealItemsStrict).toHaveBeenCalledTimes(1));
     rerender(<Harness dealId="2" onItemsCommitted={onItemsCommitted} />);
     await act(async () => { release((stage === "receipt" ? savedOriginReceipt(stored.command) : [stored.saved.currentItem]) as never); });
@@ -3296,8 +3302,8 @@ describe("CatalogPickerModal — owned raw quantity guards", () => {
     const view = render(<Harness initialQty={5} onState={picker => { latest = picker; }} />); await chooseWarehouse();
     const key = latest.rows[0].rowKey!, stored = seedLegacyPending(key);
     act(() => latest.setRowQtyText(latest.rows[0], "5,"));
-    await screen.findByRole("button", { name: "Сверить исходные запросы" });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Сверить исходные запросы" })); });
+    const recover = await readyRecoveryButton();
+    await act(async () => { fireEvent.click(recover); });
     expect(catalogItemApi.getCatalogDealItemReceipt).toHaveBeenCalledWith(1, stored.command.requestKey);
     expect(catalogItemApi.fetchDealItemsStrict).toHaveBeenCalledWith(1);
     expect(sessionStorage.getItem(stored.key)).toBe(stored.raw);

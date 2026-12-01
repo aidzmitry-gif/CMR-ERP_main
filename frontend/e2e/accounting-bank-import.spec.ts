@@ -14,9 +14,13 @@ test("импорт выписки сохраняет аналитику из ф�
   await expect(page.getByLabel("Организация", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Банк и платежи", exact: true }).click();
   await page.getByRole("button", { name: "Импорт выписки", exact: true }).click();
-  const row = page.getByRole("row").filter({ hasText: `E2E-BANK-${org.id}` });
+  const receipts = page.getByRole("region", { name: "Поступления BYN" });
+  const receiptRow = receipts.getByRole("button", { name: new RegExp(`E2E-BANK-${org.id}`) });
+  await receiptRow.click();
+  const allocation = receipts.getByRole("region", { name: "Распределение поступления" });
+  await allocation.getByText("Другая банковская операция", { exact: true }).click();
+  await allocation.getByRole("button", { name: "Открыть ручную проводку", exact: true }).click();
   await page.getByLabel("Выбрать счета вручную").check();
-  await row.getByRole("button", { name: "Выбрать", exact: true }).click();
   await page.getByLabel("Счёт расчётов импорта").selectOption("62");
   await page.getByLabel("Расчёты: counterparty").fill("BUYER-E2E");
   await page.getByLabel("Расчёты: contract").fill("CONTRACT-E2E");
@@ -32,8 +36,8 @@ test("импорт выписки сохраняет аналитику из ф�
   expect(entryResponse.ok(), await entryResponse.text()).toBeTruthy();
   const entry = await entryResponse.json();
   expect(entry.lines.find((line: { account_code: string }) => line.account_code === "62").dimensions).toMatchObject({ counterparty: "BUYER-E2E", contract: "CONTRACT-E2E" });
-  await expect(row).toContainText("Проведено");
-  await row.getByRole("button", { name: "Открыть проводку" }).click();
+  await expect(receiptRow).toContainText("Проводка записана");
+  await allocation.getByRole("button", { name: `Открыть проводку № ${receipt.entry_id}`, exact: true }).click();
   const card = page.getByRole("region", { name: "Карточка проводки" });
   await expect(card.getByRole("heading", { name: `Операция № ${receipt.entry_id}` })).toBeVisible();
   await expect(card).toContainText("CONTRACT-E2E");

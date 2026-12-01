@@ -339,7 +339,9 @@ it("clears an old untouched FIFO draft after repeated refresh confirms a positiv
 
   fireEvent.click(screen.getByText("Проверить партии"));
   await screen.findByText("Складские данные устарели. Повторите проверку доступности и партий.");
-  fireEvent.click(screen.getByText("Проверить партии"));
+  const recheck = screen.getByRole("button", { name: "Проверить партии", exact: true });
+  await waitFor(() => expect(recheck).toBeEnabled());
+  fireEvent.click(recheck);
   await waitFor(() => expect(screen.queryByText("Складские данные устарели. Повторите проверку доступности и партий.")).toBeNull());
   fireEvent.click(screen.getByText("Изменить партии"));
   expect(screen.getByLabelText("Количество партии 1 W 101")).toHaveValue("");
@@ -415,7 +417,9 @@ it("keeps a user's complete manual origin selection through refreshed unknown-da
 
   fireEvent.click(screen.getByText("Проверить партии"));
   await screen.findByText("Складские данные устарели. Повторите проверку доступности и партий.");
-  fireEvent.click(screen.getByText("Проверить партии"));
+  const recheck = screen.getByRole("button", { name: "Проверить партии", exact: true });
+  await waitFor(() => expect(recheck).toBeEnabled());
+  fireEvent.click(recheck);
   await waitFor(() => expect(screen.queryByText("Складские данные устарели. Повторите проверку доступности и партий.")).toBeNull());
   expect(screen.getByLabelText("Количество партии 1 W 101")).toHaveValue("1.00");
   expect(screen.getByLabelText("Количество партии 1 W 102")).toHaveValue("1.00");
