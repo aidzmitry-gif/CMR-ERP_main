@@ -2,12 +2,13 @@ import { fetchRegisterDocument } from "./document-register-api";
 
 export type Scope = { organization_id: number; deal_id: number; document_id: number };
 export type Identity = { organization_id: number; document_id: number; document_version: number; content_sha256: string };
+type ExecutionContext = { version: 2; expected_principal: string; installation_revision: number; installation_request_id: string; organization_unp: string };
 export type ExecutionMode = "document" | "wms";
 export type StockIssueReason = "unknown_stock" | "reserved_by_other_documents" | "insufficient_stock";
 export type StockIssue = { code: "stock_shortage"; reason: StockIssueReason; message: string; sku_code: string; warehouse: string; requested: string; physical: string | null; reserved: string; reserved_other: string; available: string | null; shortage: string | null };
 export type Line = { execution_mode?: ExecutionMode; prohibit_negative_stock?: boolean; stock_issue?: StockIssue | null; line_no: number; sku_code: string; warehouse: string; original_qty: string; remaining_qty: string; physical: string | null; reserved: string | null; free: string | null; blocking_reason: null | "fully_shipped" | "remainder_released" | "physical_stock_unknown" | "physical_reserves_exceed_stock" | "stock_shortage" };
-export type Preview = { identity: Identity; lines: Line[]; reservation_digest: string; remaining_digest: string; physical_digest: string };
-export type Body = { source_key: string; expected_version: number; expected_content_sha256: string; expected_reservation_digest: string; expected_remaining_digest: string; expected_physical_digest: string; operation_date: string; evidence: string; lines: { line_no: number; warehouse: string; qty: string }[] };
+export type Preview = { identity: Identity; execution_context: ExecutionContext; lines: Line[]; reservation_digest: string; remaining_digest: string; physical_digest: string };
+export type Body = { source_key: string; execution_context?: ExecutionContext; expected_version: number; expected_content_sha256: string; expected_reservation_digest: string; expected_remaining_digest: string; expected_physical_digest: string; operation_date: string; evidence: string; lines: { line_no: number; warehouse: string; qty: string }[] };
 export type Pending = { execution_mode?: ExecutionMode; scope: Scope; body: Body; skus: { line_no: number; warehouse: string; sku_code: string }[] };
 export type Receipt = { act_id: number; source_key: string; digest: string; request_hash: string; snapshot: { organization_id: number; document_id: number; document_version: number; content_sha256: string; source_key: string; request_hash: string; reservation_digest: string; kind: string; operation_date: string; evidence: string; actor: string; lines: { line_no: number; warehouse: string; sku_code: string; qty: string; movement_id: number; before_id: number; after_id: number; source: string }[] } };
 const obj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -15,6 +16,13 @@ const id = (x: unknown): x is number => typeof x === "number" && Number.isSafeIn
 const hash = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{64}$/.test(x);
 const uuid = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(x);
 const amount = (x: unknown): x is string => typeof x === "string" && /^-?\d{1,12}\.\d{2}$/.test(x);
+function validExecutionContext(x: unknown): x is ExecutionContext {
+  return obj(x) && Object.keys(x).length === 5 && x.version === 2
+    && typeof x.expected_principal === "string" && /^app_user:[1-9]\d*$/.test(x.expected_principal)
+    && id(x.installation_revision)
+    && typeof x.installation_request_id === "string" && x.installation_request_id.length > 0 && x.installation_request_id.length <= 36
+    && typeof x.organization_unp === "string" && x.organization_unp.length > 0 && x.organization_unp.length <= 9;
+}
 export const lineKey = (x: { line_no: number; warehouse: string }) => JSON.stringify([x.line_no, x.warehouse]);
 export function units(x: string): bigint {
   if (!/^\d{1,12}(?:\.\d{1,2})?$/.test(x)) throw new Error("Укажите количество с точностью до сотых.");
@@ -91,6 +99,7 @@ async function json(url: string, body?: unknown) {
 }
 export function parsePreview(x: unknown, expected: Identity): Preview {
   if (!obj(x) || !obj(x.identity) || Object.entries(expected).some(([k,v]) => x.identity && (x.identity as Record<string,unknown>)[k] !== v)
+    || !validExecutionContext(x.execution_context)
     || ![x.reservation_digest,x.remaining_digest,x.physical_digest].every(hash) || !Array.isArray(x.lines) || !x.lines.length) invalid();
   const seen = new Set<string>();
   for (const r of x.lines) {
@@ -146,7 +155,7 @@ export function prepare(s: Scope, p: Preview, values: Record<string,string>, dat
     }
     return { line_no:l.line_no,warehouse:l.warehouse,qty };
   });
-  return { execution_mode, scope:s, body: { source_key:crypto.randomUUID(),expected_version:p.identity.document_version,expected_content_sha256:p.identity.content_sha256,expected_reservation_digest:p.reservation_digest,expected_remaining_digest:p.remaining_digest,expected_physical_digest:p.physical_digest,operation_date:date,evidence:evidence.trim(),lines }, skus:selected.map(l => ({line_no:l.line_no,warehouse:l.warehouse,sku_code:l.sku_code})) };
+  return { execution_mode, scope:s, body: { source_key:crypto.randomUUID(), execution_context:p.execution_context, expected_version:p.identity.document_version,expected_content_sha256:p.identity.content_sha256,expected_reservation_digest:p.reservation_digest,expected_remaining_digest:p.remaining_digest,expected_physical_digest:p.physical_digest,operation_date:date,evidence:evidence.trim(),lines }, skus:selected.map(l => ({line_no:l.line_no,warehouse:l.warehouse,sku_code:l.sku_code})) };
 }
 function canonical(x: unknown): string {
   if (Array.isArray(x)) return `[${x.map(canonical).join(",")}]`;
@@ -170,7 +179,17 @@ export async function verifyReceipt(x: unknown, p: Pending): Promise<Receipt> {
     if (!expected || !sku || seen.has(key) || l.qty !== expected.qty || l.sku_code !== sku.sku_code || ![l.movement_id,l.before_id,l.after_id].every(id) || typeof l.source !== "string" || !l.source || movementIds.has(l.movement_id as number)) invalid();
     seen.add(key); movementIds.add(l.movement_id as number);
   }
-  if (await fingerprint(snap) !== x.digest || await fingerprint({ organization_id:p.scope.organization_id, document_id:p.scope.document_id, data:p.body }) !== x.request_hash) invalid();
+  const command = snap.command;
+  if (command !== undefined) {
+    if (!obj(command) || snap.command_digest !== x.request_hash || !obj(snap.origin_policy)) invalid();
+    const expectedCommand = {
+      organization_id: p.scope.organization_id, document_id: p.scope.document_id,
+      document_version: p.body.expected_version, content_sha256: p.body.expected_content_sha256,
+      execution_mode: p.execution_mode ?? "wms", origin_policy: snap.origin_policy, data: p.body,
+    };
+    if (await fingerprint(expectedCommand) !== x.request_hash || await fingerprint(command) !== x.request_hash) invalid();
+  } else if (await fingerprint({ organization_id:p.scope.organization_id, document_id:p.scope.document_id, data:p.body }) !== x.request_hash) invalid();
+  if (await fingerprint(snap) !== x.digest) invalid();
   return x as Receipt;
 }
 export async function createShipment(p: Pending) { return verifyReceipt(await json(base(p.scope, p.execution_mode),p.body),p); }
@@ -183,7 +202,8 @@ export function loadPending(s: Scope): Pending | null {
   if (!obj(p) || !obj(p.scope) || Object.entries(s).some(([k,v])=>(p.scope as Record<string,unknown>)[k]!==v) || !obj(p.body) || !Array.isArray(p.skus)) invalid();
   if (p.execution_mode !== undefined && !["document", "wms"].includes(p.execution_mode as string)) invalid();
   const b=p.body;
-  if (!uuid(b.source_key) || !id(b.expected_version) || ![b.expected_content_sha256,b.expected_reservation_digest,b.expected_remaining_digest,b.expected_physical_digest].every(hash)
+  if (!uuid(b.source_key) || (b.execution_context !== undefined && !validExecutionContext(b.execution_context))
+    || !id(b.expected_version) || ![b.expected_content_sha256,b.expected_reservation_digest,b.expected_remaining_digest,b.expected_physical_digest].every(hash)
     || typeof b.operation_date!=="string" || typeof b.evidence!=="string" || !Array.isArray(b.lines) || !b.lines.length || b.lines.length!==p.skus.length) invalid();
   const keys=new Set<string>();
   for(const l of b.lines) { if(!obj(l)||!id(l.line_no)||typeof l.warehouse!=="string"||!l.warehouse||!amount(l.qty)||quantity(l.qty)!==l.qty) invalid(); const k=lineKey(l as Body["lines"][number]); if(keys.has(k)) invalid(); keys.add(k); if(!p.skus.some(v=>obj(v)&&v.line_no===l.line_no&&v.warehouse===l.warehouse&&typeof v.sku_code==="string"&&v.sku_code)) invalid(); }

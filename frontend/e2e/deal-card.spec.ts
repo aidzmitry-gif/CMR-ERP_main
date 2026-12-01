@@ -87,21 +87,18 @@ test("карточка сделки: выпуск счёта ERP с резерв
   await expect(clientRegister.getByRole("article", { name: `Документ клиента ${invoices[0].id}`, exact: true })).toBeVisible();
   await clientRegister.screenshot({ path: testInfo.outputPath("client-document-register.png") });
   // Partial shipment and release use the same invoice; released stock is not a full shipment.
-  const identity = { expected_version: invoices[0].version, expected_content_sha256: invoices[0].content_sha256 };
-  const warehousePath = `/api/wms/organizations/${fixture.organization}/invoices/${invoices[0].id}`;
-  const shipmentPreview = await page.request.post(`${warehousePath}/physical-shipments/preview`, { data: identity });
-  expect(shipmentPreview.ok()).toBeTruthy();
-  const basis = await shipmentPreview.json();
-  const shipped = await page.request.post(`${warehousePath}/physical-shipments`, { data: {
-    ...identity, source_key: crypto.randomUUID(), expected_reservation_digest: basis.reservation_digest,
-    expected_remaining_digest: basis.remaining_digest, expected_physical_digest: basis.physical_digest,
-    operation_date: new Date().toISOString().slice(0, 10), evidence: "Synthetic partial shipment",
-    lines: [{ line_no: basis.lines[0].line_no, warehouse: basis.lines[0].warehouse, qty: "1.00" }],
-  } });
-  expect(shipped.status(), await shipped.text()).toBe(201);
   await page.goto(`/crm/deals/${dealId}?org=${fixture.organization}&invoice=${invoices[0].id}#document-register`);
   await page.getByRole("button", { name: "Фактическая отгрузка и акты", exact: true }).click();
   const shipmentPanel = page.getByRole("region", { name: "Фактическая отгрузка счёта", exact: true });
+  await shipmentPanel.getByLabel("Отгрузить строку 1, склад E2E-W", { exact: true }).fill("1");
+  await shipmentPanel.getByLabel("Основание отгрузки", { exact: true }).fill("Synthetic partial shipment");
+  await shipmentPanel.getByRole("button", { name: "Проверить выбранную отгрузку", exact: true }).click();
+  const shipmentResponse = page.waitForResponse(response => response.url().endsWith("/physical-shipments")
+    && response.request().method() === "POST");
+  await shipmentPanel.getByRole("button", { name: "Подтвердить фактическую отгрузку", exact: true }).click();
+  const shipped = await shipmentResponse;
+  expect(shipped.status(), await shipped.text()).toBe(201);
+  await expect(shipmentPanel.getByText("Складское движение подтверждено внутренним актом; бухгалтерские проводки требуют отдельной сверки.")).toBeVisible();
   await shipmentPanel.getByLabel("Причина снятия остатка", { exact: true }).fill("Synthetic customer declined unshipped remainder");
   await shipmentPanel.getByRole("button", { name: "Рассчитать снятие остатка", exact: true }).click();
   await expect(shipmentPanel.getByText(/снять 1.00/)).toBeVisible();
