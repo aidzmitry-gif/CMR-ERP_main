@@ -35,6 +35,9 @@ export type DocumentRegisterPage = {
 export class DocumentRegisterError extends Error {
   constructor(message: string, readonly status?: number) { super(message); }
 }
+export class DocumentRegisterOrganizationPending extends DocumentRegisterError {
+  constructor() { super("Юрлицо сделки ещё не подтверждено. Реестр откроется после подтверждения.", 404); }
+}
 export function registerId(value: string): boolean { return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)); }
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -43,18 +46,28 @@ const hash = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.t
 const uuid = (value: unknown): value is string => typeof value === "string"
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
-async function response(path: string): Promise<Response> {
+type RegisterScope = { organizationId: number; dealId: number };
+
+async function response(path: string, register?: RegisterScope): Promise<Response> {
   let result: Response;
   try { result = await fetch(path, { cache: "no-store", method: "GET" }); }
   catch { throw new DocumentRegisterError("Сеть недоступна. Повторите загрузку реестра."); }
   if (!result.ok) {
+    if (result.status === 404 && register) {
+      let value: unknown;
+      try { value = await result.json(); } catch { /* Use the generic error for an unverified response. */ }
+      if (object(value) && object(value.detail) && value.detail.code === "deal_organization_pending"
+        && value.detail.organization_id === register.organizationId && value.detail.deal_id === register.dealId) {
+        throw new DocumentRegisterOrganizationPending();
+      }
+    }
     const labels: Record<number, string> = { 401: "Войдите в систему.", 403: "Недостаточно прав для выбранной книги и сделки.", 404: "Документ или сделка недоступны в выбранном юрлице.", 409: "Требуется сверка версии или оригинала.", 422: "Некорректные параметры реестра.", 503: "Сервис юридических лиц недоступен." };
     throw new DocumentRegisterError(`${result.status}: ${labels[result.status] || "Не удалось загрузить документы."}`, result.status);
   }
   return result;
 }
-async function json(path: string): Promise<unknown> {
-  const result = await response(path);
+async function json(path: string, register?: RegisterScope): Promise<unknown> {
+  const result = await response(path, register);
   try { return await result.json(); }
   catch { throw new DocumentRegisterError("Сервис вернул некорректный ответ."); }
 }
@@ -136,7 +149,7 @@ export async function fetchDocumentRegister(org: string, dealId: string, kind = 
   if (!Number.isSafeInteger(after) || after < 0 || !["", "invoice", "contract", "order"].includes(kind)) invalid();
   const params = new URLSearchParams({ after_id: String(after), limit: "50" });
   if (kind) params.set("kind", kind);
-  const value = await json(`${base}/document-register?${params}`);
+  const value = await json(`${base}/document-register?${params}`, { organizationId: Number(org), dealId: Number(dealId) });
   if (!object(value) || value.organization_id !== Number(org) || value.deal_id !== Number(dealId) || !Array.isArray(value.items)
     || !(value.next_after_id === null || positive(value.next_after_id))
     || !validClientIdentity(value.client_identity)

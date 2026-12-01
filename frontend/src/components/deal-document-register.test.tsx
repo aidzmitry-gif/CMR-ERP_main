@@ -13,6 +13,26 @@ afterEach(() => vi.unstubAllGlobals());
 const row = { id: 100, deal_id: 501, organization_id: 7, kind: "invoice", number: "TEST-100", version: 1, status: "paid", amount: "1200.01", currency: "BYN", payment_terms: null, delivery_terms: null, draft_edit_token: null, created_at: null, issued_at: "2026-09-09", valid_until: null, reserve_status: "consumed", onec_ref: null, original_state: "issued", content_sha256: "sha", replacement_reason: null, supersedes_id: null, superseded_by_id: 101, original_available: true, preview_available: false };
 const page = { organization_id: 7, deal_id: 501, client_identity: { status: "unresolved", counterparty_id: null }, coverage: { sales_documents: "available", settlements: "separate_chief_register", shipments: "unavailable", tn_ttn: "not_connected" }, shipment_documents: [], items: [row], next_after_id: null };
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data });
+it.each([
+  { organization_id: 7, deal_id: 501, pending: true },
+  { organization_id: 8, deal_id: 501, pending: false },
+  { organization_id: 7, deal_id: 502, pending: false },
+])("shows pending ownership only for the selected organization and deal", async ({ organization_id, deal_id, pending }) => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({
+    detail: { code: "deal_organization_pending", organization_id, deal_id },
+  }) }));
+  render(<DealDocumentRegister dealId="501" org="7" />);
+
+  if (pending) {
+    expect(await screen.findByText(/Юрлицо сделки ещё не подтверждено/)).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  } else {
+    expect(await screen.findByRole("alert")).toHaveTextContent("404: Документ или сделка недоступны");
+    expect(screen.queryByText(/Юрлицо сделки ещё не подтверждено/)).not.toBeInTheDocument();
+  }
+  expect(screen.queryByText("В этом реестре документы по фильтру не найдены.")).not.toBeInTheDocument();
+});
+
 it("opens exact cancellation scope and refreshes selected invoice plus register after success",async()=>{let canceled=false;const fetchMock=vi.fn().mockImplementation((url:string)=>{const current={...row,status:canceled?"cancelled":"posted",reserve_status:canceled?"released":"reserved"};return Promise.resolve(ok(url.includes("document-register?")?{...page,items:[current]}:current));});vi.stubGlobal("fetch",fetchMock);render(<DealDocumentRegister dealId="501" org="7"/>);
   await waitForCompany();fireEvent.click(await screen.findByRole("button",{name:"Открыть версию ID 100"}));fireEvent.click(await screen.findByRole("button",{name:"Аннулирование счёта"}));expect(screen.getByTestId("cancellation-scope")).toHaveTextContent("7/501/100");canceled=true;fireEvent.click(screen.getByRole("button",{name:"Тестовое подтверждение отмены"}));await screen.findAllByText(/Аннулирован · Резерв снят/);expect(fetchMock.mock.calls.filter(([url])=>url.includes("document-register?")).length).toBe(2);expect(fetchMock.mock.calls.filter(([url])=>url.endsWith("document-register/100")).length).toBe(2);});
 it("opens the invoice notice after confirmed cancellation but never sends automatically", async () => {

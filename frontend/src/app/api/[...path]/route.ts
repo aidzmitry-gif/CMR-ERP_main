@@ -82,7 +82,8 @@ async function proxy(req: NextRequest, segments: string[]): Promise<Response> {
     out.set("connection", "keep-alive");
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out });
   }
-  const body = await res.arrayBuffer();
+  const bodyForbidden = res.status === 204 || res.status === 205 || res.status === 304;
+  const body = bodyForbidden ? null : await res.arrayBuffer();
   return new Response(body, { status: res.status, statusText: res.statusText, headers: out });
 }
 

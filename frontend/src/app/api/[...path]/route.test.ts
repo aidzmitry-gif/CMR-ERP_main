@@ -144,6 +144,18 @@ describe("backend download proxy", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
   });
 
+  it.each([204, 205, 304])("forwards a bodyless upstream response with status %i", async (status) => {
+    const upstream = new Response(null, { status });
+    const buffered = vi.spyOn(upstream, "arrayBuffer");
+    vi.stubGlobal("fetch", vi.fn(async () => upstream));
+
+    const response = await get(["sales", "calls", "stream"]);
+
+    expect(response.status).toBe(status);
+    expect(response.body).toBeNull();
+    expect(buffered).not.toHaveBeenCalled();
+  });
+
   it("keeps the existing event stream path and no-cache policy", async () => {
     const upstream = new Response("data: hello\n\n", { headers: { "content-type": "text/event-stream" } });
     const buffered = vi.spyOn(upstream, "arrayBuffer");

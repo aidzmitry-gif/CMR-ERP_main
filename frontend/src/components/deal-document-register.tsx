@@ -15,6 +15,7 @@ import { InvoiceNotificationRegister } from "@/components/invoice-notification-r
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/input";
 import {
+DocumentRegisterOrganizationPending,
 fetchDocumentRegister,fetchRegisterDocument,
 fetchRegisterOriginal,registerId,
 type DocumentRegisterItem,type DocumentRegisterPage
@@ -58,14 +59,27 @@ function RegisterPage({ org, dealId, kind, initialDocumentId }: { org: string; d
   const [cursor, setCursor] = useState(0);
   const [revision, setRevision] = useState(0);
   const [error, setError] = useState("");
+  const [organizationPending, setOrganizationPending] = useState("");
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<number | null>(initialDocumentId ?? null);
   const pageClick = useRef(false);
   useEffect(() => {
     let active = true;
     void fetchDocumentRegister(org, dealId, kind, cursor).then((data) => {
-      if (active) setPage((previous) => cursor && previous ? { ...data, items: [...previous.items, ...data.items], shipment_documents: [...previous.shipment_documents, ...data.shipment_documents.filter((row) => !previous.shipment_documents.some((old) => old.act_id === row.act_id))] } : data);
-    }).catch((e: unknown) => { if (active) setError(message(e)); })
+      if (!active) return;
+      setOrganizationPending("");
+      setPage((previous) => cursor && previous ? { ...data, items: [...previous.items, ...data.items], shipment_documents: [...previous.shipment_documents, ...data.shipment_documents.filter((row) => !previous.shipment_documents.some((old) => old.act_id === row.act_id))] } : data);
+    }).catch((e: unknown) => {
+      if (!active) return;
+      if (e instanceof DocumentRegisterOrganizationPending) {
+        setPage(null);
+        setSelected(null);
+        setOrganizationPending(e.message);
+      } else {
+        setOrganizationPending("");
+        setError(message(e));
+      }
+    })
       .finally(() => { if (active) { setLoading(false); pageClick.current = false; } });
     return () => { active = false; };
   }, [org, dealId, kind, cursor, revision]);
@@ -75,6 +89,7 @@ function RegisterPage({ org, dealId, kind, initialDocumentId }: { org: string; d
   }
   return <div className="space-y-3">
     {loading && <p role="status">Загрузка реестра…</p>}
+    {organizationPending && <p role="status" className="text-sm text-muted">{organizationPending}</p>}
     {error && <><p role="alert" className="text-red-700">{error}</p><Button variant="secondary" disabled={loading} onClick={() => { setLoading(true); setError(""); setRevision((n) => n + 1); }}>Повторить загрузку реестра</Button></>}
     {page?.client_identity.status === "unresolved" && !loading && !error && <DealClientBinding org={org} dealId={dealId} onBound={() => { setPage(null); setCursor(0); setLoading(true); setRevision(n => n + 1); }} />}
     {page?.client_identity.status === "confirmed" && <p className="text-sm">Подтверждённый клиент ID {page.client_identity.counterparty_id} · {page.client_identity.snapshot.name} · УНП {page.client_identity.snapshot.unp || "не указан"}. Реквизиты на момент подтверждения.</p>}
