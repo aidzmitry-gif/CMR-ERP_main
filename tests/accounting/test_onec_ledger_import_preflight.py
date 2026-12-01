@@ -1,8 +1,15 @@
+import asyncio
 from copy import deepcopy
 
 import pytest
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import DBAPIError
 
-from scripts.verify_onec_ledger_import import EMPTY_REF, review
+from modules.accounting import onec_ledger_intake, service
+from modules.accounting.closing_commands import checksum
+from modules.accounting.models import Audit, Entry, Organization
+from modules.accounting.onec_ledger_source import EMPTY_REF, review
+from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
 
 @pytest.fixture
@@ -82,3 +89,49 @@ def test_preflight_checks_opening_plus_turnover_against_saved_closing(workbook):
     opening["positions"][0]["amountBynCents"] = 101
     with pytest.raises(ValueError, match="differ from the 1C closing balances"):
         review(book, certificate, opening=opening)
+
+
+async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, workbook):  # noqa: F811
+    book, closing = workbook
+    unp = "123456789"
+    controls = closing["months"]["2026-07"]
+    controls["closingWithAllSourceMovementsCents"] = {"41.ДР ": 386}
+    controls["closingWithoutCurrentMonthResultTransferCents"] = {"41.ДР ": 386}
+    package = {
+        "book": {"source": book, "scope": {"authorizedUNP": unp, "through": "2026-07-31"}},
+        "closing": closing,
+        "opening": {"organizationUNP": unp, "cutover": "2026-07-01", "positions": [{
+            "scope": "balance", "accountCode": "41.ДР ", "amountBynCents": 100,
+        }]},
+    }
+    digest = checksum(package)
+    async with pg_factory.begin() as session:
+        org = Organization(name="Rehearsal", unp=unp)
+        other = Organization(name="Other company", unp="987654321")
+        session.add_all([org, other])
+        await session.flush()
+        org_id, other_id = org.id, other.id
+
+    async def stage(payload, fingerprint=digest, organization=org_id):
+        async with pg_factory.begin() as session:
+            return await onec_ledger_intake.admit(session, organization, payload, fingerprint)
+
+    with pytest.raises(service.AccountingError, match="выбранному юрлицу"):
+        await stage(package, organization=other_id)
+    with pytest.raises(service.AccountingError, match="контрольная сумма"):
+        await stage(package, "0" * 64)
+    first, repeated = await asyncio.gather(stage(package), stage(deepcopy(package)))
+    assert first == repeated and first["posted"] is False
+    changed = deepcopy(package)
+    changed["book"]["scope"]["source_revision"] = "changed"
+    with pytest.raises(service.AccountingError, match="уже принят другой пакет"):
+        await stage(changed, checksum(changed))
+
+    async with pg_factory() as session:
+        assert await onec_ledger_intake.read_source(session, org_id, first["receipt_id"], digest) == (first, package)
+        with pytest.raises(service.AccountingError, match="Квитанция"):
+            await onec_ledger_intake.read_source(session, other_id, first["receipt_id"], digest)
+        assert await session.scalar(select(func.count(Audit.id)).where(Audit.action == onec_ledger_intake.ACTION)) == 1
+        assert await session.scalar(select(func.count(Entry.id))) == 0
+        with pytest.raises(DBAPIError, match="immutable"):
+            await session.execute(update(Audit).where(Audit.id == first["receipt_id"]).values(actor="changed"))
