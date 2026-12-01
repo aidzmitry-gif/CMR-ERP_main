@@ -81,7 +81,7 @@ async def _sale(session, *, second_available=10):
 
 
 async def _owned_basket(api, session, second_available=10):
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     second = Sku(code="B", title="Second basket item", unit="шт")
     session.add(second)
     await session.flush()

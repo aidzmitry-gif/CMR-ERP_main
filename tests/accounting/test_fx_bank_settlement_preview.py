@@ -1,10 +1,13 @@
 from datetime import date
 
 import pytest
+from sqlalchemy import func, select
 
-from modules.accounting import bank_import, service
-from modules.accounting.models import Organization, Policy, SourceBinding
+from modules.accounting import bank_account_mapping, bank_import, service
+from modules.accounting.models import BankImportReceipt, Entry, Organization, Policy, SourceBinding
+from modules.accounting.schemas import BankAccountMappingInput
 from modules.finance.models import BankTransaction
+from tests.accounting.test_bank_account_mapping import account, payload
 from tests.accounting.test_fx_revaluation import _foreign_posting, _policy
 
 
@@ -22,6 +25,11 @@ async def configured_book(db, book):
     await db.flush()
     receivable = _foreign_posting(policy.id, source="foreign-receivable")
     await service.post(db, book[0], receivable, "tester")
+    ledger_account = await account(db, book[0])
+    mapping = BankAccountMappingInput.model_validate(payload(
+        ledger_account.id, external_account="USD-ACCOUNT", currency="USD",
+    ))
+    await bank_account_mapping.create(db, book[0], mapping, "tester")
     await db.commit()
     return policy.id
 
@@ -72,6 +80,7 @@ async def test_foreign_bank_preview_quotes_valid_receipt_or_payment(
     policy = await configured_book(db, book)
     await cash_position(db, book, policy, source=f"cash-{direction}")
     row = await source(db, book[0], direction=direction)
+    entries = await db.scalar(select(func.count()).select_from(Entry))
     response = await client.post(f"/accounting/organizations/{book[0]}/fx-bank-settlement/preview",
                                  json=command(policy, row, settlement_account=settlement_account))
     assert response.status_code == 200, response.text
@@ -81,7 +90,9 @@ async def test_foreign_bank_preview_quotes_valid_receipt_or_payment(
     assert result["source_digest"] == command(policy, row)["source_digest"]
     assert result["basis"]["settlement_basis_digest"] == result["settlement"]["basis_digest"]
     assert result["basis"]["cash_basis_digest"]
-    assert set(result["unavailable"]) == {"cash_valuation", "bank_posting", "foreign_source_import"}
+    assert set(result["unavailable"]) == {"cash_valuation", "bank_posting"}
+    assert await db.scalar(select(func.count()).select_from(Entry)) == entries
+    assert await db.scalar(select(func.count()).select_from(BankImportReceipt)) == 0
 
 
 async def test_foreign_bank_preview_rejects_source_from_other_organization(client, db, book):
