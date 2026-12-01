@@ -8,22 +8,22 @@ type VatRow = OutputVatRegisterRow & { source: string; source_version: number; o
 type Worksheet = { totals: Record<string, string>; rows: VatRow[]; rows_needing_metadata_review: number; rows_needing_register_review: number };
 const text = (value: unknown) => typeof value === "string" || typeof value === "number" ? String(value) : "—";
 
-export function AccountingOutputVat({ org, start, end, onEntry }: { org: string; start: string; end: string; onEntry: (id: number) => void }) {
+export function AccountingOutputVat({ org, start, end, review, onEntry }: { org: string; start: string; end: string; review?: "unregistered" | "incomplete"; onEntry: (id: number) => void }) {
   const [reload, setReload] = useState(0);
   const [result, setResult] = useState<{ key: string; data?: Worksheet; error?: boolean } | null>(null);
   const valid = Boolean(org && start && end && start <= end);
-  const key = `${org}/${start}/${end}/${reload}`;
+  const key = `${org}/${start}/${end}/${review ?? ""}/${reload}`;
   useEffect(() => {
     if (!valid) return;
     let active = true;
     const controller = new AbortController();
-    fetch(`/api/accounting/organizations/${org}/output-vat-lines?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`, { cache: "no-store", signal: controller.signal }).then(async (response) => {
+    fetch(`/api/accounting/organizations/${org}/output-vat-lines?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}${review ? `&review=${review}` : ""}`, { cache: "no-store", signal: controller.signal }).then(async (response) => {
       if (!response.ok) throw new Error("Unable to load worksheet");
       const data = await response.json();
       if (active) setResult({ key, data });
     }).catch(() => { if (active) setResult({ key, error: true }); });
     return () => { active = false; controller.abort(); };
-  }, [org, start, end, valid, key]);
+  }, [org, start, end, review, valid, key]);
   const current = result?.key === key ? result : null;
   return <section aria-label="Ведомость исходящего НДС" className="space-y-4 rounded-xl border border-line bg-surface p-4">
     <div className="flex flex-wrap justify-between gap-3"><h2 className="font-semibold">Исходящий НДС — проверка проводок</h2><Button variant="secondary" disabled={!valid} onClick={() => setReload((value) => value + 1)}>Обновить ведомость</Button></div>
@@ -40,7 +40,7 @@ export function AccountingOutputVat({ org, start, end, onEntry }: { org: string;
         {row.review_issues.length > 0 && <p className="text-sm text-amber-700">Проверьте аналитические данные и сторону проводки.</p>}
         <AccountingOutputVatRegister org={org} start={start} row={row} disabled={row.review_issues.length > 0} onRegistered={() => setReload((value) => value + 1)} />
       </article>)}
-      {!current.data.rows.length && <p>Проводок по счёту 90.2 за выбранный период нет.</p>}
+      {!current.data.rows.length && <p>{review ? "Нет строк НДС, требующих обработки по этой проверке." : "Проводок по счёту 90.2 за выбранный период нет."}</p>}
     </>}
   </section>;
 }

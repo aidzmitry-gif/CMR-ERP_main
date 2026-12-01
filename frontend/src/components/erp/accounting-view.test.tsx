@@ -171,9 +171,9 @@ describe("AccountingView", () => {
     expect(screen.getByRole("navigation", { name: "Страницы раздела Зарплата" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Рабочее место", exact: true }));
     fireEvent.click(screen.getByRole("button", { name: "Открыть: План счетов" }));
-    expect(screen.getByRole("button", { name: "Закрытие месяца", exact: true })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("navigation", { name: "Страницы раздела Закрытие месяца" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Закрытие месяца", exact: true }));
+    expect(screen.getByRole("button", { name: "Закрытие периода", exact: true })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("navigation", { name: "Страницы раздела Закрытие периода" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Закрытие периода", exact: true }));
     expect(screen.getByText("Раздел контроля: periods")).toBeInTheDocument();
   });
 

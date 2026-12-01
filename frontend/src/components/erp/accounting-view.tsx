@@ -27,6 +27,7 @@ import { AccountingForeignTrade } from "./accounting-foreign-trade";
 import { AccountingInputVat } from "./accounting-input-vat";
 import { AccountingInventoryIssue } from "./accounting-inventory-issue";
 import { AccountingOutputVat } from "./accounting-output-vat";
+import { AccountingQuarterClosing, type QuarterVatReview } from "./accounting-quarter-closing";
 import { AccountingPayrollAccrualImport } from "./accounting-payroll-accrual-import";
 import { AccountingPayrollControl } from "./accounting-payroll-control";
 import { AccountingPayrollRuleSet } from "./accounting-payroll-rule-set";
@@ -148,8 +149,9 @@ const accountingSections: AccountingSection[] = [
     { id: "expenses", label: "Контроль расходов" },
     { id: "shipment-profit", label: "Прибыль по отгрузкам" },
   ] },
-  { id: "closing", label: "Закрытие месяца", pages: [
-    { id: "controls", label: "Управление книгой" }, { id: "accounts", label: "План счетов" },
+  { id: "closing", label: "Закрытие периода", pages: [
+    { id: "controls", label: "Управление книгой" }, { id: "quarter-closing", label: "Закрытие квартала" },
+    { id: "accounts", label: "План счетов" },
     { id: "fx-revaluation", label: "Валюты" },
     { id: "seller-profiles", label: "Реквизиты продавца" },
   ] },
@@ -744,7 +746,9 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
   </div>;
 }
 
- function AccountingViewWorkspace({ suggestedOrg, suggestedEntry }: { suggestedOrg?: string; suggestedEntry?: string }) {
+ type AccountingViewProps = { suggestedOrg?: string; suggestedEntry?: string; suggestedQuarter?: string };
+
+ function AccountingViewWorkspace({ suggestedOrg, suggestedEntry, suggestedQuarter }: AccountingViewProps) {
   const today = businessDate();
   const organization = useInstanceOrganization();
   const org = String(organization.id);
@@ -754,7 +758,9 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
   const [policies, setPolicies] = useState<Policy[]>([]);
   const [report, setReport] = useState<Report | null>(null);
   const [accountActivity, setAccountActivity] = useState<Trial | null>(null);
-  const [tab, setTab] = useState("home");
+  const [tab, setTab] = useState(suggestedQuarter ? "quarter-closing" : "home");
+  const [closingQuarter, setClosingQuarter] = useState(suggestedQuarter);
+  const [vatReview, setVatReview] = useState<QuarterVatReview>();
   const [reportFavoriteState, setReportFavoriteState] = useState<ReportFavoriteState>({ ids: [], loaded: false });
   const [shipmentSource, setShipmentSource] = useState("");
   const [controlSection, setControlSection] = useState("setup");
@@ -925,6 +931,7 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
   }
   function changeDate(kind: "start" | "end" | "operation", value: string) {
     generation.current += 1; invalidatePreview(); setReport(null); setAccountActivity(null); setDetail(null); setNotice("");
+    if (kind !== "operation") setVatReview(undefined);
     if (kind === "start") setStart(value);
     else if (kind === "end") setEnd(value);
     else { setAccounts([]); setPolicies([]); setOperationDate(value); }
@@ -1135,8 +1142,19 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
 
   function openWorkspace(destination: AccountingDestination) {
     if (!confirmDiscard()) return;
+    setVatReview(undefined);
     if (["setup", "periods", "inbox", "import"].includes(destination)) { setControlSection(destination); setTab("controls"); }
     else setTab(destination);
+  }
+
+  function openQuarterVat(review: QuarterVatReview) {
+    const [year, month] = review.month.split("-").map(Number);
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    changeDate("start", `${review.month}-01`);
+    setEnd(`${review.month}-${lastDay}`);
+    setClosingQuarter(review.quarter);
+    setVatReview(review);
+    setTab(`${review.side}-vat`);
   }
 
   const currentSection = accountingSections.find((section) =>
@@ -1148,17 +1166,17 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
     {manualCreateRecovery.status === "pending" && <section role="status" aria-label="Восстановление создания справки" className="space-y-2 rounded-xl border border-amber-300 bg-surface p-3 text-sm"><p className="font-semibold">Результат создания справки неизвестен · организация {manualCreateRecovery.journal.organization_id}</p><p>Создание и сохранение новой справки заблокированы. Повтор отправит сохранённые ключ и тело команды (digest {manualCreateRecovery.journal.reviewed_digest}).</p><Button variant="secondary" disabled={locked} onClick={() => void retryManualCreate()}>Повторить создание справки</Button></section>}
     {manualCreateRecovery.status === "blocked" && <section role="alert" aria-label="Создание справки заблокировано" className="rounded-xl border border-red-300 bg-surface p-3 text-sm text-red-700">{manualCreateRecovery.reason} Журнал не очищен автоматически.</section>}
     {notice && <p role="status" className="text-money">{notice}</p>}
-    <div className="flex flex-wrap gap-4 rounded-xl border border-line bg-surface p-4">
+    {tab !== "quarter-closing" && <div className="flex flex-wrap gap-4 rounded-xl border border-line bg-surface p-4">
       <span className="text-sm text-muted">Юрлицо задано в настройках.</span>
       <label className="text-sm">С<Input aria-label="Начало периода" type="date" value={start} disabled={locked} onChange={(e) => changeDate("start", e.target.value)} /></label>
       <label className="text-sm">По<Input aria-label="Конец периода" type="date" value={end} disabled={locked} onChange={(e) => changeDate("end", e.target.value)} /></label>
       <Button variant="secondary" disabled={locked || !org} onClick={() => void refresh()}>Обновить</Button>
-    </div>
+    </div>}
     <nav aria-label="Разделы бухгалтерии" className="flex flex-wrap gap-2">{accountingSections.map((section) =>
-      <Button key={section.id} disabled={locked} aria-pressed={currentSection.id === section.id} variant={currentSection.id === section.id ? "primary" : "secondary"} onClick={() => { if (section.pages[0].id !== tab && !confirmDiscard()) return; if (section.id === "closing") setControlSection("periods"); setTab(section.pages[0].id); }}>{section.label}</Button>
+      <Button key={section.id} disabled={locked} aria-pressed={currentSection.id === section.id} variant={currentSection.id === section.id ? "primary" : "secondary"} onClick={() => { if (section.pages[0].id !== tab && !confirmDiscard()) return; setVatReview(undefined); if (section.id === "closing") setControlSection("periods"); setTab(section.pages[0].id); }}>{section.label}</Button>
     )}</nav>
     {currentSection.pages.length > 1 && <nav aria-label={`Страницы раздела ${currentSection.label}`} className="flex flex-wrap gap-2 rounded-xl border border-line bg-surface p-3">{currentSection.pages.map((page) =>
-      <Button key={page.id} disabled={locked} aria-pressed={tab === page.id} variant={tab === page.id ? "primary" : "secondary"} onClick={() => { if (page.id === tab || confirmDiscard()) setTab(page.id); }}>{page.label}</Button>
+      <Button key={page.id} disabled={locked} aria-pressed={tab === page.id} variant={tab === page.id ? "primary" : "secondary"} onClick={() => { if (page.id !== tab && !confirmDiscard()) return; setVatReview(undefined); setTab(page.id); }}>{page.label}</Button>
     )}</nav>}
     {tab === "expenses" && <ExpenseControl org={org} onEntry={(id) => void openEntry(id)} />}
     {tab === "crm-sales" && <section aria-label="Продажи из CRM" className="space-y-3 rounded-xl border border-line bg-surface p-4"><h2 className="font-semibold">Продажа через сделку и отгрузку</h2><p>Счёт и резерв создаются в CRM, товар отгружается со склада по акту. Проводки выручки, НДС и себестоимости бухгалтер готовит по этому акту в очереди документов. Повторно вводить продажу здесь не нужно.</p><div className="flex flex-wrap gap-3"><Link className="text-accent underline" href="/crm/deals">Открыть сделки CRM</Link><Button variant="secondary" disabled={!org} onClick={() => { setControlSection("inbox"); setTab("controls"); }}>Отгрузки, ожидающие проводок</Button></div></section>}
@@ -1166,8 +1184,9 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
     {tab === "seller-profiles" && <AccountingSellerProfiles org={org} organization={organization} onBusyChange={setControlsBusy} />}
     {tab === "invoice-settlements" && <AccountingInvoiceSettlements org={org} onBusyChange={setControlsBusy} />}
     {tab === "reconciliation" && <AccountingReconciliation key={org} org={org} start={start} end={end} />}
-    {tab === "input-vat" && <AccountingInputVat org={org} start={start} end={end} onEntry={(id) => void openEntry(id)} />}
-    {tab === "output-vat" && <AccountingOutputVat org={org} start={start} end={end} onEntry={(id) => void openEntry(id)} />}
+    {vatReview && tab === `${vatReview.side}-vat` && <Button variant="secondary" onClick={() => { setVatReview(undefined); setTab("quarter-closing"); }}>Вернуться к закрытию квартала</Button>}
+    {tab === "input-vat" && <AccountingInputVat org={org} start={start} end={end} review={vatReview?.side === "input" ? vatReview.review : undefined} onEntry={(id) => void openEntry(id)} />}
+    {tab === "output-vat" && <AccountingOutputVat org={org} start={start} end={end} review={vatReview?.side === "output" ? vatReview.review : undefined} onEntry={(id) => void openEntry(id)} />}
     {tab === "foreign-trade" && <AccountingForeignTrade org={org} start={start} end={end} onEntry={(id) => void openEntry(id)} />}
     {tab === "fx-revaluation" && <AccountingFxRevaluation org={org} month={operationDate.slice(0, 7)} date={operationDate} policy={policies.filter((p) => p.effective_from <= operationDate).sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]} disabled={locked} onEntry={(id) => void openEntry(id)} />}
     {tab === "fixed-assets" && <AccountingFixedAssets org={org} month={operationDate.slice(0, 7)} policyId={String(policies.filter((p) => p.effective_from <= operationDate).sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]?.id || "")} onEntry={(id) => void openEntry(id)} disabled={locked} />}
@@ -1187,6 +1206,9 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
     {tab === "bank-import" && <AccountingBankImport key={org} org={org} accounts={accounts} policyId={policies.filter((p) => p.effective_from <= operationDate).sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]?.id} date={operationDate} onDate={(value) => changeDate("operation", value)} onPosted={() => void refresh()} onEntry={(id) => void openEntry(id)} />}
     {tab === "shipment-preview" && <AccountingShipmentPreview key={`${org}/${shipmentSource}`} org={org} source={shipmentSource} accounts={accounts} date={operationDate} policyId={policies.filter((p) => p.effective_from <= operationDate).sort((a, b) => b.effective_from.localeCompare(a.effective_from))[0]?.id} disabled={locked} onDate={(value) => changeDate("operation", value)} onPosted={async () => { setNotice("Отгрузка проведена."); await refresh(); }} />}
     {tab === "controls" && <AccountingControls onEntry={id => void openEntry(id)} onShipment={(source) => { setShipmentSource(source); setTab("shipment-preview"); }} key={`${org}/${controlSection}`} org={org} initialSection={controlSection} onBusyChange={setControlsBusy} onChanged={() => { void refresh(); }} />}
+    {tab === "quarter-closing" && <AccountingQuarterClosing key={org} org={org} initialQuarter={closingQuarter}
+      onMonth={() => { setControlSection("periods"); setTab("controls"); }} onBusyChange={setControlsBusy}
+      onVatReview={openQuarterVat} />}
     {busy && <p role="status">Загрузка…</p>}
     {tab === "trade-settlements" && <AccountingTradeSettlements org={org} start={start} end={end} onEntry={(id) => void openEntry(id)} />}
     {tab === "reports" && <AccountingReportCatalog onOpen={setTab} reportReady={!!org && !!report} favoriteState={reportFavoriteState} setFavoriteState={setReportFavoriteState} />}
@@ -1252,7 +1274,7 @@ function FixedAssetDimensionPicker({ org, index, dimensions, assets, assetsOrg, 
   </div>;
 }
 
-function AccountingViewScope(props: { suggestedOrg?: string; suggestedEntry?: string }) {
+function AccountingViewScope(props: AccountingViewProps) {
   const org = useInstanceOrganization();
   if (props.suggestedOrg && props.suggestedOrg !== String(org.id)) return <p role="alert">Юрлицо ссылки не совпадает с настройкой установки.</p>;
   return <AccountingViewWorkspace {...props} />;

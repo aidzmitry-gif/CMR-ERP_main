@@ -20,22 +20,22 @@ export function inputVatCsv(org: string, start: string, end: string, data: Works
   const rows = data.rows.map(row => [row.entry_id, row.line_id, row.source, row.source_version, row.posting_date, row.side, row.account_code, row.amount, row.opening, row.correction_of ?? "", row.registered, row.deduction_status ?? "", row.review_issues.join(", "), JSON.stringify(row.dimensions)]);
   return [...metadata, [], header, ...rows].map(row => row.map(csv).join(";")).join("\r\n");
 }
-export function AccountingInputVat({ org, start, end, onEntry }: { org: string; start: string; end: string; onEntry: (id: number) => void }) {
+export function AccountingInputVat({ org, start, end, review, onEntry }: { org: string; start: string; end: string; review?: "unregistered" | "incomplete"; onEntry: (id: number) => void }) {
   const [reload, setReload] = useState(0);
   const [result, setResult] = useState<{ key: string; data?: Worksheet; error?: boolean } | null>(null);
   const valid = Boolean(org && start && end && start <= end);
-  const key = `${org}/${start}/${end}/${reload}`;
+  const key = `${org}/${start}/${end}/${review ?? ""}/${reload}`;
   useEffect(() => {
     if (!valid) return;
     let active = true;
     const controller = new AbortController();
-    fetch(`/api/accounting/organizations/${org}/input-vat-lines?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`, { cache: "no-store", signal: controller.signal }).then(async (response) => {
+    fetch(`/api/accounting/organizations/${org}/input-vat-lines?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}${review ? `&review=${review}` : ""}`, { cache: "no-store", signal: controller.signal }).then(async (response) => {
       if (!response.ok) throw new Error("Unable to load worksheet");
       const data = await response.json();
       if (active) setResult({ key, data });
     }).catch(() => { if (active) setResult({ key, error: true }); });
     return () => { active = false; controller.abort(); };
-  }, [org, start, end, valid, key]);
+  }, [org, start, end, review, valid, key]);
   const current = result?.key === key ? result : null;
   const download = () => { if (!current?.data) return; const url = URL.createObjectURL(new Blob(["\uFEFF" + inputVatCsv(org, start, end, current.data)], { type: "text/csv;charset=utf-8" })); const link = document.createElement("a"); link.href = url; link.download = "input-vat-" + org + "-" + start + "-" + end + ".csv"; link.click(); URL.revokeObjectURL(url); };
   return <section aria-label="Ведомость входного НДС" className="space-y-4 rounded-xl border border-line bg-surface p-4">
@@ -54,7 +54,7 @@ export function AccountingInputVat({ org, start, end, onEntry }: { org: string; 
         {row.review_issues.length > 0 && <p className="text-sm text-amber-700">Проверьте ставку и основание в аналитике проводки.</p>}
         <AccountingInputVatRegister org={org} start={start} row={row} onRegistered={() => setReload((value) => value + 1)} />
       </article>)}
-      {!current.data.rows.length && <p>Проводок по счёту 18 за выбранный период нет.</p>}
+      {!current.data.rows.length && <p>{review ? "Нет строк НДС, требующих обработки по этой проверке." : "Проводок по счёту 18 за выбранный период нет."}</p>}
     </>}
   </section>;
 }
