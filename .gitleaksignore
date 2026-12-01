@@ -69,3 +69,7 @@ e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-rfq.test.t
 2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/lib/invoice-issuance-api-v3.test.ts:generic-api-key:1661
 2aff2517594e9c973adbb93a66506d12ea3e1424:frontend/src/components/kanban/deals-workspace.test.tsx:generic-api-key:157
 a1967b5a571b598d0d1a29e7e26ec245d18b28be:frontend/src/components/kanban/deal-drawer-preview.test.tsx:generic-api-key:613
+
+# Synthetic shipment identifiers in the browser component tests.
+394658cd9e8aef2880d4992a4c2a47fa7a944bad:frontend/src/components/erp/accounting-waybill.test.tsx:generic-api-key:460
+394658cd9e8aef2880d4992a4c2a47fa7a944bad:frontend/src/components/erp/wms-waybill-issue.test.tsx:generic-api-key:5
