@@ -1,13 +1,14 @@
 import asyncio
 from copy import deepcopy
+from datetime import date
 
 import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
 
-from modules.accounting import onec_ledger_intake, service
+from modules.accounting import onec_ledger_intake, onec_ledger_replay, reports, service
 from modules.accounting.closing_commands import checksum
-from modules.accounting.models import Audit, Entry, Organization
+from modules.accounting.models import Account, Audit, Entry, Organization, Policy
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
@@ -16,6 +17,8 @@ from tests.accounting.test_postgres import pg_factory  # noqa: F401
 def workbook():
     dr = {"account": "41.ДР ", "accountRef": "source-inventory", "dimensions": [[None, "", None]]}
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": [["product", "SKU", "A"]]}
+    for side in (dr, cr):
+        side.update(foreignAmount=None, quantity=None, currencyRef=None, departmentRef=None, activityRef=None)
     closing = {
         "recorderType": "Document_Costing", "recorder": "f281c809-7913-4a05-87cf-2b9781d9e556",
         "line": 2, "period": "2026-07-31T23:59:59", "bynCents": -714,
@@ -135,3 +138,29 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
         assert await session.scalar(select(func.count(Entry.id))) == 0
         with pytest.raises(DBAPIError, match="immutable"):
             await session.execute(update(Audit).where(Audit.id == first["receipt_id"]).values(actor="changed"))
+
+    start = date.fromisoformat(first["cutover"])
+    async with pg_factory.begin() as session:
+        session.add(Policy(
+            organization_id=org_id, effective_from=start, reference="Rehearsal",
+            inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
+            normative_reference="Training", normative_verified=True, approved_by="tester",
+        ))
+        for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense")):
+            session.add(Account(
+                organization_id=org_id, code=code, valid_from=start, title=code, category=category,
+                cash=False, currency_tracking=False, quantity_tracking=False,
+                required_dimensions=[], normative_ref="Training",
+            ))
+    async with pg_factory.begin() as session:
+        posted = await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {})
+        assert (posted["entries"], posted["lines"]) == (2, 4)
+    async with pg_factory.begin() as session:
+        assert await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {}) == posted
+        end = date.fromisoformat(first["through"])
+        rendered = await reports.report(session, org_id, start, end)
+        stock = next(row for row in rendered["trial_balance"] if row["account"] == "41.ДР ")
+        assert (stock["debit"], stock["credit"], stock["closing"]) == ("2.86", "0.00", "2.86")
+        with pytest.raises(service.ClosingSourceBlocked) as hold:
+            await service.validate_close_sources(session, org_id, "2026-07")
+        assert "выполненные операции закрытия" in hold.value.message

@@ -40,6 +40,7 @@ def _trial_bucket(trial, account, title, dimensions, currency, *, off_balance=Fa
 async def report(session, org_id, start, end, *, verified_closed_cost_months=()):
     from modules.accounting.closing_commands import authenticated_entries
     from modules.accounting.fx_revaluation import valuation_currencies
+    from modules.accounting.onec_ledger_replay import verified_lines
     from modules.accounting.onec_sale_cost import (
         OPERATION,
         PREFIX,
@@ -61,6 +62,7 @@ async def report(session, org_id, start, end, *, verified_closed_cost_months=())
         Entry.organization_id == org_id, Entry.posting_date <= end
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
     storno_by_line = await verified_storno(session, org_id, rows)
+    historical_by_line = await verified_lines(session, org_id, rows, end)
     opening_sources = await opening_import.sources_for_entries(session, org_id, {
         entry.id for entry, _ in rows if entry.opening
     })
@@ -87,13 +89,16 @@ async def report(session, org_id, start, end, *, verified_closed_cost_months=())
         bucket = _trial_bucket(trial, line.account_code, line.account_title, line.dimensions, position_currency,
                                off_balance=line.category == "off_balance")
         before = entry.posting_date < start or (entry.opening and entry.posting_date <= start)
-        storno = storno_by_line.get(line.id)
+        historical = historical_by_line.get(line.id)
+        storno = historical if historical and historical[1] < 0 else storno_by_line.get(line.id)
         turnover_side, turnover_amount = storno[:2] if storno else (line.side, line.amount)
         column = "opening" if before else turnover_side
         sign = -1 if before and line.side == "credit" else 1
         bucket[column] += signed if before else turnover_amount
-        bucket["original_" + column] += sign * (line.original_amount or Decimal("0"))
-        bucket["quantity_" + column] += sign * (line.quantity or Decimal("0"))
+        bucket["original_" + column] += (historical[3] if historical and not before
+                                         else sign * (line.original_amount or Decimal("0")))
+        bucket["quantity_" + column] += (historical[4] if historical and not before
+                                         else sign * (line.quantity or Decimal("0")))
         balances[line.category] += signed
         is_pnl_movement = (
             entry.id not in technical and not before and not entry.opening

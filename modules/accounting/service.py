@@ -367,6 +367,10 @@ async def validate_posting(session, org_id, data: PostingInput, *, inventory_pur
                            customer_service_sale=False, customer_service_reversal=False, foreign_service_sale=False,
                            late_cost_account_roles: Literal["standard", "material"] | None = None,
                            onec_sale_import=False, historical_opening=False):
+    from modules.accounting.onec_ledger_replay import OPERATION, PREFIX, RULE
+
+    if data.operation == OPERATION or data.source.strip().casefold().startswith(PREFIX) or data.rule_version.startswith(RULE):
+        raise AccountingError("Историческая проводка 1С требует подтверждённого исходного пакета.")
     _validate_onec_sale_posting(data, onec_sale_import)
     validate_service_reversal(data, customer_service_reversal)
     foreign_service_reversal = customer_service_reversal and data.rule_version == FOREIGN_SERVICE_REVERSAL_RULE
@@ -828,6 +832,20 @@ def _physical_shipment_blocker(org_id, source_key, month, version):
 
 async def validate_close_sources(session, org_id, month, *, first_reviewed_month=None, plan_monthly_fx=False):
     """Return the applicable policies and validated month controls under the organization lock."""
+    from modules.accounting.onec_ledger_replay import OPERATION
+
+    period_start = date.fromisoformat(month + "-01")
+    period_end = period_start.replace(day=monthrange(period_start.year, period_start.month)[1])
+    first_replayed = await session.scalar(select(Entry.posting_date).where(
+        Entry.organization_id == org_id, Entry.operation == OPERATION,
+        Entry.posting_date <= period_end,
+    ).order_by(Entry.posting_date).limit(1))
+    if first_replayed is not None:
+        raise ClosingSourceBlocked(
+            "Imported closing operations require source certification",
+            "ERP должна сверить уже выполненные операции закрытия 1С. Повторный расчёт остановлен.",
+            blocking_month=first_replayed.strftime("%Y-%m"),
+        )
     pending = (await session.execute(select(Inbox.id, Inbox.event_key, Inbox.month).where(
         Inbox.organization_id == org_id, Inbox.month <= month, Inbox.entry_id.is_(None),
     ).order_by(Inbox.month, Inbox.id).limit(1))).one_or_none()

@@ -1,0 +1,180 @@
+"""Book original 1C journal rows in the marked PostgreSQL rehearsal."""
+
+import re
+from collections import defaultdict
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from modules.accounting import onec_ledger_intake, service
+from modules.accounting.closing_commands import checksum
+from modules.accounting.financial_closing import canonical
+from modules.accounting.models import Account, Audit, Entry, Line, Period, Policy
+from modules.accounting.onec_ledger_source import original_row, source_register
+
+OPERATION = "onec_ledger_replay"
+PREFIX = "1c:ledger:"
+RULE = "onec-ledger-replay-v1:"
+ACTION = "onec_ledger_source_booked"
+SIDES = {"Dr": "debit", "Cr": "credit"}
+OPPOSITE = {"debit": "credit", "credit": "debit"}
+
+
+def _decimal(value, scale):
+    if value is None:
+        return None
+    result = Decimal(value)
+    if not result.is_finite() or result != result.quantize(Decimal(1).scaleb(-scale)):
+        raise service.AccountingError("Точность исходного числа 1С превышает точность регистра ERP.")
+    return result
+
+
+def _line_fields(row, direction, side, currencies):
+    native_side = SIDES[direction]
+    cents = row["bynCents"]
+    factor = -1 if cents < 0 else 1
+    nominal = _decimal(side["foreignAmount"], 2)
+    quantity = _decimal(side["quantity"], 6)
+    currency = "BYN" if nominal is None else currencies.get(side["currencyRef"], "")
+    if not re.fullmatch(r"[A-Z]{3}", currency) or (nominal is not None and currency == "BYN"):
+        raise service.AccountingError("Для валютного номинала 1С отсутствует подтверждённое соответствие валюты.")
+    return {
+        "account_code": side["account"],
+        "side": native_side if factor == 1 else OPPOSITE[native_side],
+        "amount": Decimal(abs(cents)).scaleb(-2),
+        "quantity": quantity * factor if quantity is not None else None,
+        "currency": currency,
+        "original_amount": nominal * factor if nominal is not None else None,
+        "rate_source": "onec-ledger-v1:recorded-value" if nominal is not None else None,
+        "dimensions": {
+            "onec_analytics": canonical(original_row(row)["sides"][direction]["dimensions"]),
+            **{name: side[key] for name, key in (
+                ("onec_currency", "currencyRef"), ("onec_department", "departmentRef"),
+                ("onec_activity", "activityRef"), ("onec_account", "accountRef"),
+            ) if side[key]},
+        },
+    }
+
+
+def _plan(book, currencies):
+    indexed, _ = source_register(book)
+    for (kind, recorder), numbered in sorted(indexed.items()):
+        by_day = defaultdict(list)
+        for number, row in sorted(numbered.items()):
+            day = date.fromisoformat(row["period"][:10])
+            by_day[day].extend(
+                (number, direction, _line_fields(row, direction, row["sides"][direction], currencies))
+                for direction in SIDES if row["sides"][direction] is not None
+            )
+        for day, expected in sorted(by_day.items()):
+            source = f"{PREFIX}{checksum(kind)[:16]}:{recorder}:{day.isoformat()}"
+            yield source, day, expected
+
+
+async def _receipt_for(session, org_id, receipt_id):
+    return (await session.scalars(select(Audit).where(
+        Audit.organization_id == org_id, Audit.actor == onec_ledger_intake.ACTOR, Audit.action == ACTION,
+        Audit.detail["receipt_id"].as_integer() == receipt_id,
+    ))).one_or_none()
+
+
+async def book_source(session, org_id, receipt_id, digest, currencies):
+    receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
+    org = await service.lock_organization(session, org_id)
+    previous = await _receipt_for(session, org_id, receipt_id)
+    if previous is not None:
+        if previous.detail["source_digest"] != digest or previous.detail["currencies"] != currencies:
+            raise service.AccountingError("Повтор переноса книги 1С содержит другие исходные данные.")
+        return previous.detail["result"]
+    cutover = date.fromisoformat(receipt["cutover"])
+    await service.require_open_posting_period(session, org_id, cutover)
+    if await session.scalar(select(Entry.id).where(
+        Entry.organization_id == org_id, Entry.posting_date >= cutover, Entry.opening.is_(False),
+    ).limit(1)) is not None:
+        raise service.AccountingError("Для репетиции требуется книга без операций с даты переноса.")
+    book = payload["book"]["source"]
+    accounts = defaultdict(list)
+    for account in await session.scalars(select(Account).where(
+        Account.organization_id == org_id,
+    ).order_by(Account.valid_from.desc())):
+        accounts[account.code].append(account)
+    policies = (await session.scalars(select(Policy).where(
+        Policy.organization_id == org_id,
+    ).order_by(Policy.effective_from.desc()))).all()
+
+    pending = []
+    for source, day, fields in _plan(book, currencies):
+        policy = next((policy for policy in policies if policy.effective_from <= day), None)
+        if policy is None or not policy.normative_verified:
+            raise service.AccountingError("В книге репетиции отсутствует применимая подтверждённая учётная политика.")
+        lines = []
+        for _, _, item in fields:
+            account = next((row for row in accounts[item["account_code"]] if row.valid_from <= day), None)
+            source_account = book["accountMetaByRef"][item["dimensions"]["onec_account"]]
+            if account is None or (account.category == "off_balance") != source_account["OffBalance"]:
+                raise service.AccountingError(f"В книге репетиции отсутствует исходный счёт {item['account_code']}.")
+            lines.append({**item, "account_id": account.id, "account_title": account.title,
+                          "category": account.category, "cash": account.cash})
+        entry = Entry(organization_id=org_id, source=source, source_version=1, operation=OPERATION,
+                      document_date=day, operation_date=day, posting_date=day, policy_id=policy.id,
+                      rule_version=RULE + digest, explanation="1С · исторические записи по регистратору",
+                      opening=False, digest=checksum([source, day.isoformat(), digest]), actor=onec_ledger_intake.ACTOR)
+        pending.append((entry, lines))
+
+    session.add_all(entry for entry, _ in pending)
+    await session.flush()
+    session.add_all(Line(entry_id=entry.id, **item) for entry, lines in pending for item in lines)
+    for month in receipt["review"]["months"]:
+        await service.period_for(session, org_id, month)
+    for period in await session.scalars(select(Period).where(
+        Period.organization_id == org_id, Period.month >= receipt["cutover"][:7],
+    )):
+        period.generation += 1
+        period.evidence = {}
+    org.generation += 1
+    result = {"receipt_id": receipt_id, "digest": digest, "entries": len(pending),
+              "lines": sum(len(lines) for _, lines in pending)}
+    service.audit(session, org_id, onec_ledger_intake.ACTOR, ACTION, {
+        "receipt_id": receipt_id, "source_digest": digest, "currencies": dict(currencies), "result": result,
+    })
+    await session.flush()
+    return result
+
+
+async def verified_lines(session, org_id, rows, through):
+    grouped = defaultdict(dict)
+    for entry, line in rows:
+        if entry.operation == OPERATION:
+            grouped[entry.rule_version].setdefault(entry.source, (entry, []))[1].append(line)
+    if not grouped:
+        return {}
+    records = (await session.scalars(select(Audit).where(
+        Audit.organization_id == org_id, Audit.actor == onec_ledger_intake.ACTOR, Audit.action == ACTION,
+    ))).all()
+    proofs = {RULE + row.detail["source_digest"]: row.detail for row in records}
+    if not grouped.keys() <= proofs.keys() or len(proofs) != len(records):
+        raise service.AccountingError("Историческим проводкам 1С не соответствует подтверждённая загрузка.")
+    result = {}
+    for rule, entries in grouped.items():
+        proof = proofs[rule]
+        _, payload = await onec_ledger_intake.read_source(session, org_id, proof["receipt_id"], proof["source_digest"])
+        for source, day, expected in _plan(payload["book"]["source"], proof["currencies"]):
+            if day > through:
+                continue
+            if source not in entries:
+                raise service.AccountingError("В книге ERP отсутствует часть исторических проводок 1С.")
+            entry, lines = entries.pop(source)
+            if (day != entry.posting_date or len(lines) != len(expected)
+                    or entry.digest != checksum([source, day.isoformat(), proof["source_digest"]])):
+                raise service.AccountingError("Состав исторической проводки ERP отличается от 1С.")
+            for line, (number, direction, fields) in zip(sorted(lines, key=lambda value: value.id), expected, strict=True):
+                if any(getattr(line, key) != value for key, value in fields.items()):
+                    raise service.AccountingError("Строка исторической проводки ERP отличается от 1С.")
+                native_side = SIDES[direction]
+                factor = -1 if native_side != line.side else 1
+                result[line.id] = (native_side, line.amount * factor, number,
+                                   (line.original_amount or Decimal(0)) * factor, (line.quantity or Decimal(0)) * factor)
+        if entries:
+            raise service.AccountingError("В книге ERP есть лишняя историческая проводка.")
+    return result

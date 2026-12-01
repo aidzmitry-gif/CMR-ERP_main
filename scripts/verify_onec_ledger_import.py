@@ -22,12 +22,13 @@ def load_verified(path, expected_digest):
     return json.loads(contents)
 
 
-async def stage_in_rehearsal(organization, package):
+async def stage_in_rehearsal(organization, package, currencies=None):
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from modules.accounting.closing_commands import checksum
     from modules.accounting.onec_ledger_intake import admit
+    from modules.accounting.onec_ledger_replay import book_source
 
     target = make_url(os.environ["ONEC_REHEARSAL_DB_URL"])
     if target.drivername != "postgresql+psycopg" or target.host != "127.0.0.1":
@@ -35,7 +36,10 @@ async def stage_in_rehearsal(organization, package):
     engine = create_async_engine(target, hide_parameters=True)
     try:
         async with async_sessionmaker(engine).begin() as session:
-            return await admit(session, organization, package, checksum(package))
+            receipt = await admit(session, organization, package, checksum(package))
+            if currencies is None:
+                return receipt
+            return await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies)
     finally:
         await engine.dispose()
 
@@ -51,6 +55,8 @@ def main():
     parser.add_argument("--opening", type=Path)
     parser.add_argument("--opening-sha256")
     parser.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
+    parser.add_argument("--rehearsal-currencies", type=Path, help="Post rehearsal using the verified 1C reference-to-ISO map")
+    parser.add_argument("--rehearsal-currencies-sha256")
     args = parser.parse_args()
     if bool(args.replay) != bool(args.replay_sha256):
         parser.error("--replay and --replay-sha256 are required together")
@@ -58,6 +64,9 @@ def main():
         parser.error("--opening and --opening-sha256 are required together")
     if args.stage_org is not None and (args.stage_org < 1 or args.opening is None or args.replay is not None):
         parser.error("--stage-org requires a positive organization ID and --opening")
+    if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
+            or (args.rehearsal_currencies is not None and args.stage_org is None)):
+        parser.error("--rehearsal-currencies requires its SHA-256 and --stage-org")
     try:
         book = load_verified(args.book, args.book_sha256)
         certificate = load_verified(args.closing, args.closing_sha256)
@@ -70,8 +79,10 @@ def main():
         else:
             if sys.platform == "win32":
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+            currencies = (load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
+                          if args.rehearsal_currencies else None)
             result = asyncio.run(stage_in_rehearsal(
-                args.stage_org, {"book": book, "closing": certificate, "opening": opening},
+                args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
             ))
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"Ledger preflight rejected: {type(error).__name__}\n")
