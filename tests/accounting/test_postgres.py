@@ -1765,8 +1765,8 @@ async def test_report_snapshot_serializes_concurrent_post_and_close(pg_factory, 
         def __getattr__(self, name):
             return getattr(self.session, name)
 
-        async def execute(self, statement):
-            result = await self.session.execute(statement)
+        async def execute(self, statement, *args, **kwargs):
+            result = await self.session.execute(statement, *args, **kwargs)
             rows_read.set()
             await release_reader.wait()
             return result
