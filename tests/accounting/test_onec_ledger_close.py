@@ -205,10 +205,14 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     assert first.status_code == 200 and first.json()["report"]["status"] == "closed_periods"
     assert first.headers["Cache-Control"] == "private, no-store"
     assert first.json()["months"][-1]["closing_balances_cents"] == {"41": 1600}
+    saved_report = first.json()["report"]
+    assert saved_report["statutory_certified"] is False
+    assert saved_report["balance"]["difference"] == "0.00"
+    assert {row["period_bucket"] for row in saved_report["balance_movements"]} == {"opening", "movement"}
+    assert all(row["entry_id"] > 0 and row["line_id"] > 0 for row in saved_report["balance_movements"])
     if case == "historical-evidence":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         assert vat_receipt["signed_cents"] == {"output_accrual": 100}
-        assert first.json()["report"]["statutory_certified"] is False
     if case == "bank-cashflow":
         cashflow = first.json()["report"]["historical_cashflow"]
         assert cashflow["opening_cents"] == 0 and cashflow["closing_cents"] == 100

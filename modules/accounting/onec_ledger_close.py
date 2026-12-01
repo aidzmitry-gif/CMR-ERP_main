@@ -87,7 +87,7 @@ def _result(saved):
     snapshot = saved.detail["snapshot"]
     if (checksum(snapshot) != saved.detail["digest"] or snapshot["organization_id"] != saved.organization_id
             or snapshot["quarter"] != saved.detail["quarter"]):
-        raise service.AccountingError("Контрольная сумма сохранённой ОСВ не совпадает с протоколом.")
+        raise service.AccountingError("Контрольная сумма сохранённого отчёта не совпадает с протоколом.")
     org_id, quarter = saved.organization_id, snapshot["quarter"]
     return {
         "organization_id": org_id, "quarter": quarter, "receipt_id": saved.id, "digest": saved.detail["digest"],
@@ -172,8 +172,9 @@ async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_c
         checked["closed_generation"] = period.closed_generation
         await session.flush()
     after = await reports.report(session, org_id, start, end)
-    if after["trial_balance"] != before["trial_balance"]:
-        raise service.AccountingError("После подтверждения закрытия изменились суммы ОСВ.")
+    balance_keys = ("trial_balance", "balance", "balance_movements")
+    if any(after[key] != before[key] for key in balance_keys):
+        raise service.AccountingError("После подтверждения закрытия изменились ОСВ или баланс бухгалтерской книги.")
     if after["status"] != "closed_periods":
         remaining = ", ".join(f"{item['code']} ({item['count']})" for item in after["review_items"])
         raise HistoricalReportPending(
@@ -183,7 +184,7 @@ async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_c
     snapshot = {"organization_id": org_id, "quarter": quarter, "source_receipt_id": receipt_id, "source_digest": digest,
                 "opening_receipt_id": opening["receipt_id"], "months": checks,
                 "report": {key: after[key] for key in (
-                    "from", "to", "status", "pending_documents", "trial_balance", "statutory_certified",
+                    "from", "to", "status", "pending_documents", "statutory_certified", *balance_keys,
                 )}}
     if historical_vat is not None:
         snapshot["report"]["historical_vat"] = historical_vat
