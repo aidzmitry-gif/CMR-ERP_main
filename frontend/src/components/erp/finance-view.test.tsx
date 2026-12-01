@@ -79,6 +79,7 @@ beforeEach(() => {
   // Безопасные значения по умолчанию для всех эндпоинтов (summary-таб стреляет на маунте).
   responders = {
     "system/instance-organization": { configuration: "platform_settings", revision: 1, organization: { id: 7, name: "Организация", unp: "123456789" } },
+    "accounting/organizations": [{ id: 7, name: "Организация", unp: "123456789" }],
     "finance/summary": SUMMARY,
     "finance/payments": [],
     "finance/aging": { as_of: "2026-07-18", currency: "BYN", ar: { buckets: {}, total: "0.00" }, ap: { buckets: {}, total: "0.00" } },
