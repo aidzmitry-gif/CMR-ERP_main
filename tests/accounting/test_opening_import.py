@@ -98,17 +98,22 @@ async def test_opening_v2_validates_separate_off_balance_totals(client, db, book
     assert read.json()["control_totals"] == receipt["control_totals"]
 
 
-async def test_opening_v2_preserves_separate_inventory_quantity_and_value(client, db, book, posting, opening_package):
-    db.add(Account(organization_id=book[0], code="41.01", title="Synthetic stock", category="asset",
-                   valid_from=date(2026, 1, 1), required_dimensions=["sku", "warehouse"],
-                   currency_tracking=False, quantity_tracking=True, cash=False, normative_ref="synthetic"))
+async def test_opening_v2_preserves_separate_quantity_and_value(client, db, book, posting, opening_package):
+    db.add_all([
+        Account(organization_id=book[0], code="41.01", title="Synthetic stock", category="asset",
+                valid_from=date(2026, 1, 1), required_dimensions=["sku", "warehouse"],
+                currency_tracking=False, quantity_tracking=True, cash=False, normative_ref="synthetic"),
+        Account(organization_id=book[0], code="80.01", title="Synthetic equity", category="equity",
+                valid_from=date(2026, 1, 1), required_dimensions=[],
+                currency_tracking=False, quantity_tracking=True, cash=False, normative_ref="synthetic"),
+    ])
     await db.commit()
     prefix = f"/accounting/organizations/{book[0]}/imports"
     dimensions = {"sku": "SYNTHETIC", "warehouse": "warehouse1"}
     entry = posting("opening-inventory", opening=True, lines=[
         {"account": "41.01", "side": "debit", "amount": "0.00", "quantity": "7", "dimensions": dimensions},
         {"account": "41.01", "side": "debit", "amount": "0.01", "dimensions": dimensions},
-        {"account": "80", "side": "credit", "amount": "0.01"},
+        {"account": "80.01", "side": "credit", "amount": "0.01"},
     ])
     package = opening_package([entry])
     assert (await client.post(f"{prefix}/confirm", json=package)).status_code == 422
@@ -120,6 +125,8 @@ async def test_opening_v2_preserves_separate_inventory_quantity_and_value(client
     assert [(row.amount, row.quantity, row.dimensions) for row in inventory] == [
         (0, 7, dimensions), (Decimal("0.01"), None, dimensions),
     ]
+    equity = await db.scalar(select(Line).where(Line.account_code == "80.01"))
+    assert (equity.amount, equity.quantity) == (Decimal("0.01"), None)
 
 
 async def test_opening_v2_preserves_recorded_foreign_valuation_without_inventing_rate(

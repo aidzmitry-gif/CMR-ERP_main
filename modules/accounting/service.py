@@ -627,13 +627,16 @@ async def validate_posting(session, org_id, data: PostingInput, *, inventory_pur
             if account.category != "asset" or account.cash or line.currency != "BYN":
                 raise AccountingError("Output cost correction requires owned BYN inventory")
             cost_only = True
+        imported_opening = historical_opening and data.opening and account.quantity_tracking
+        owned_inventory = account.category == "asset" and line.account.split(".")[0] in {"10", "41"}
         imported_inventory = (
-            historical_opening and data.opening and account.quantity_tracking
-            and account.category == "asset" and not account.cash and line.currency == "BYN"
-            and line.account.split(".")[0] in {"10", "41"}
+            imported_opening and owned_inventory and not account.cash and line.currency == "BYN"
             and {"sku", "warehouse"} <= line.dimensions.keys()
         )
-        cost_only |= imported_inventory and line.amount > 0 and line.quantity is None
+        cost_only |= (
+            imported_opening and (imported_inventory or not owned_inventory)
+            and line.amount > 0 and line.quantity is None
+        )
         if not cost_only and account.quantity_tracking != (line.quantity is not None):
             raise AccountingError(f"Account {line.account}: quantity tracking mismatch")
         cash_valuation = account.cash and fx_revaluation

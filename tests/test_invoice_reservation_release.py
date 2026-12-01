@@ -45,7 +45,15 @@ from modules.wms.invoice_reservations import (
 )
 from modules.wms.invoice_reservations import _digest as package_digest
 from modules.wms.invoice_shipments import PhysicalShipmentAct, PhysicalShipmentLine
-from modules.wms.models import Location, ReservationVersion, StockMovement, Task, WarehouseDirectory
+from modules.wms.models import (
+    Location,
+    Receipt,
+    ReceiptLine,
+    ReservationVersion,
+    StockMovement,
+    Task,
+    WarehouseDirectory,
+)
 from modules.wms.reservation_events import ReservationEventState, ReservationPick, apply
 
 
@@ -66,7 +74,7 @@ class Proof(ProofBase):
 SCOPES = ("wms_issue", "wms_pick", "logistics_shipment", "accounting_issue", "legacy_fulfillment")
 TABLES = [m.__table__ for m in (Organization, Counterparty, CrmClient, CrmClientContact,
     Deal, DealDocument, Stage, DealLossRequest, DealLossResolution,
-    InvoiceIssuanceReceipt, DealOwnership, Location, WarehouseDirectory,
+    InvoiceIssuanceReceipt, DealOwnership, Location, WarehouseDirectory, Receipt, ReceiptLine,
     StockMovement, Task, ReservationVersion, InvoiceReservation, ReservationEventState,
     ReservationPick, InvoiceReservationRelease, InvoiceReservationReleaseLine, PhysicalShipmentAct, PhysicalShipmentLine, RemainderRelease, RemainderReleaseLine, Proof)]
 
