@@ -1,17 +1,19 @@
 """Book original 1C journal rows in the marked PostgreSQL rehearsal."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
+from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import select
 
-from modules.accounting import onec_ledger_intake, service
+from modules.accounting import onec_ledger_intake, opening_import, service
 from modules.accounting.closing_commands import checksum
 from modules.accounting.financial_closing import canonical
 from modules.accounting.models import Account, Audit, Entry, Line, Period, Policy
-from modules.accounting.onec_ledger_source import original_row, source_register
+from modules.accounting.onec_ledger_source import EMPTY_REF, source_register
+from modules.accounting.schemas import OPENING_RECORDED_VALUATION, ImportInput
 
 OPERATION = "onec_ledger_replay"
 PREFIX = "1c:ledger:"
@@ -19,6 +21,61 @@ RULE = "onec-ledger-replay-v1:"
 ACTION = "onec_ledger_source_booked"
 SIDES = {"Dr": "debit", "Cr": "credit"}
 OPPOSITE = {"debit": "credit", "credit": "debit"}
+
+
+def _dimensions(row):
+    refs = {name: row[key] for name, key in (
+        ("onec_currency", "currencyRef"), ("onec_department", "departmentRef"),
+        ("onec_activity", "activityRef"), ("onec_account", "accountRef"),
+    ) if row[key] and row[key] != EMPTY_REF}
+    aliases = {"Catalog_Номенклатура": "sku", "Catalog_Склады": "warehouse"}
+    for index, (kind, label, value) in enumerate(row["dimensions"], 1):
+        if kind is not None and kind != EMPTY_REF:
+            refs[f"onec_analytic_{index}"] = canonical([kind, label, value])
+        if label in aliases and value and value != EMPTY_REF:
+            refs[aliases[label]] = value
+    return refs
+
+
+def _opening_command(opening, policy_id, currencies):
+    cutover = opening["cutover"]
+    source_digest = checksum(opening)
+    lines, totals = [], Counter()
+    for row in opening["positions"]:
+        cents, nominal, quantity = (row[key] for key in ("amountBynCents", "foreignAmountCents", "quantityMilliunits"))
+        polarity = {value > 0 for value in (cents, nominal, quantity) if value}
+        if len(polarity) > 1:
+            raise service.AccountingError("Стороны суммы, валютного номинала и количества в остатках 1С различаются.")
+        side = "debit" if (cents or nominal or quantity) >= 0 else "credit"
+        line = {"account": row["accountCode"], "side": side, "amount": Decimal(abs(cents)).scaleb(-2),
+                "dimensions": _dimensions(row)}
+        if nominal:
+            currency = currencies.get(row["currencyRef"], "")
+            if not re.fullmatch(r"[A-Z]{3}", currency) or currency == "BYN":
+                raise service.AccountingError("Для начальных валютных остатков 1С нет подтверждённого соответствия.")
+            line.update(currency=currency, original_amount=Decimal(abs(nominal)).scaleb(-2),
+                        rate_source=OPENING_RECORDED_VALUATION)
+        if quantity:
+            line["quantity"] = Decimal(abs(quantity)).scaleb(-3)
+        lines.append(line)
+        totals[row["scope"], side] += abs(cents)
+
+    entry = {
+        "source": f"1c:opening:{cutover}", "source_version": 1, "operation": "opening",
+        "document_date": cutover, "operation_date": cutover, "posting_date": cutover, "policy_id": policy_id,
+        "rule_version": "onec-opening-replay-v1", "explanation": "Начальные остатки по сверенной книге 1С",
+        "opening": True, "lines": lines,
+    }
+    return ImportInput(
+        batch="1С · начальные остатки", request_key=uuid5(NAMESPACE_URL, entry["source"] + ":" + source_digest),
+        protocol_version="opening-balance-v2", source_system="1c:ledger", source_digest=source_digest,
+        cutover_date=cutover, evidence="Сверенная книга 1С и контрольные остатки на дату перехода",
+        expected_entry_count=1, expected_line_count=len(lines), entries=[entry],
+        expected_debit_byn=Decimal(totals["balance", "debit"]).scaleb(-2),
+        expected_credit_byn=Decimal(totals["balance", "credit"]).scaleb(-2),
+        expected_off_balance_debit_byn=Decimal(totals["offBalance", "debit"]).scaleb(-2),
+        expected_off_balance_credit_byn=Decimal(totals["offBalance", "credit"]).scaleb(-2),
+    )
 
 
 def _decimal(value, scale):
@@ -47,13 +104,7 @@ def _line_fields(row, direction, side, currencies):
         "currency": currency,
         "original_amount": nominal * factor if nominal is not None else None,
         "rate_source": "onec-ledger-v1:recorded-value" if nominal is not None else None,
-        "dimensions": {
-            "onec_analytics": canonical(original_row(row)["sides"][direction]["dimensions"]),
-            **{name: side[key] for name, key in (
-                ("onec_currency", "currencyRef"), ("onec_department", "departmentRef"),
-                ("onec_activity", "activityRef"), ("onec_account", "accountRef"),
-            ) if side[key]},
-        },
+        "dimensions": _dimensions(side),
     }
 
 
@@ -102,6 +153,9 @@ async def book_source(session, org_id, receipt_id, digest, currencies):
     policies = (await session.scalars(select(Policy).where(
         Policy.organization_id == org_id,
     ).order_by(Policy.effective_from.desc()))).all()
+    initial = next((policy for policy in policies if policy.effective_from <= cutover), None)
+    if initial is None or not initial.normative_verified:
+        raise service.AccountingError("В книге репетиции отсутствует применимая подтверждённая учётная политика.")
 
     pending = []
     for source, day, fields in _plan(book, currencies):
@@ -122,6 +176,9 @@ async def book_source(session, org_id, receipt_id, digest, currencies):
                       opening=False, digest=checksum([source, day.isoformat(), digest]), actor=onec_ledger_intake.ACTOR)
         pending.append((entry, lines))
 
+    opening = await opening_import.confirm(
+        session, org_id, _opening_command(payload["opening"], initial.id, currencies), onec_ledger_intake.ACTOR,
+    )
     session.add_all(entry for entry, _ in pending)
     await session.flush()
     session.add_all(Line(entry_id=entry.id, **item) for entry, lines in pending for item in lines)
@@ -133,7 +190,8 @@ async def book_source(session, org_id, receipt_id, digest, currencies):
         period.generation += 1
         period.evidence = {}
     org.generation += 1
-    result = {"receipt_id": receipt_id, "digest": digest, "entries": len(pending),
+    result = {"receipt_id": receipt_id, "digest": digest, "opening_receipt_id": opening["receipt_id"],
+              "opening_lines": opening["control_totals"]["line_count"], "entries": len(pending),
               "lines": sum(len(lines) for _, lines in pending)}
     service.audit(session, org_id, onec_ledger_intake.ACTOR, ACTION, {
         "receipt_id": receipt_id, "source_digest": digest, "currencies": dict(currencies), "result": result,

@@ -6,7 +6,13 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import DBAPIError
 
-from modules.accounting import onec_ledger_intake, onec_ledger_replay, reports, service
+from modules.accounting import (
+    onec_ledger_intake,
+    onec_ledger_replay,
+    opening_import,
+    reports,
+    service,
+)
 from modules.accounting.closing_commands import checksum
 from modules.accounting.models import Account, Audit, Entry, Organization, Policy
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
@@ -98,14 +104,18 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
     book, closing = workbook
     unp = "123456789"
     controls = closing["months"]["2026-07"]
-    controls["closingWithAllSourceMovementsCents"] = {"41.ДР ": 386}
-    controls["closingWithoutCurrentMonthResultTransferCents"] = {"41.ДР ": 386}
+    controls["closingWithAllSourceMovementsCents"] = {"41.ДР ": 286}
+    controls["closingWithoutCurrentMonthResultTransferCents"] = {"41.ДР ": 286}
+    positions = [
+        {"scope": "balance", "accountCode": code, "accountRef": reference, "amountBynCents": cents,
+         "foreignAmountCents": 0, "quantityMilliunits": 0, "currencyRef": None, "dimensions": [],
+         "departmentRef": None, "activityRef": None}
+        for code, reference, cents in (("90.04.1", "source-cost", 100), ("84", "source-equity", -100))
+    ]
     package = {
         "book": {"source": book, "scope": {"authorizedUNP": unp, "through": "2026-07-31"}},
         "closing": closing,
-        "opening": {"organizationUNP": unp, "cutover": "2026-07-01", "positions": [{
-            "scope": "balance", "accountCode": "41.ДР ", "amountBynCents": 100,
-        }]},
+        "opening": {"organizationUNP": unp, "cutover": "2026-07-01", "positions": positions},
     }
     digest = checksum(package)
     async with pg_factory.begin() as session:
@@ -146,7 +156,7 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
             inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
             normative_reference="Training", normative_verified=True, approved_by="tester",
         ))
-        for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense")):
+        for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense"), ("84", "equity")):
             session.add(Account(
                 organization_id=org_id, code=code, valid_from=start, title=code, category=category,
                 cash=False, currency_tracking=False, quantity_tracking=False,
@@ -154,11 +164,13 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
             ))
     async with pg_factory.begin() as session:
         posted = await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {})
-        assert (posted["entries"], posted["lines"]) == (2, 4)
+        assert (posted["entries"], posted["lines"], posted["opening_lines"]) == (2, 4, 2)
     async with pg_factory.begin() as session:
         assert await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {}) == posted
         end = date.fromisoformat(first["through"])
         rendered = await reports.report(session, org_id, start, end)
+        opening = await opening_import.read_receipt(session, org_id, posted["opening_receipt_id"])
+        assert opening["control_totals"]["line_count"] == len(rendered["opening_movements"]) == 2
         stock = next(row for row in rendered["trial_balance"] if row["account"] == "41.ДР ")
         assert (stock["debit"], stock["credit"], stock["closing"]) == ("2.86", "0.00", "2.86")
         with pytest.raises(service.ClosingSourceBlocked) as hold:
