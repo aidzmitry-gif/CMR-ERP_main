@@ -4,7 +4,8 @@
 import hashlib
 import json
 from copy import deepcopy
-from datetime import datetime
+from datetime import date, datetime
+from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select
@@ -12,6 +13,7 @@ from sqlalchemy import func, select
 from core.domain.document_source import DocumentSourceRevision
 from core.services.native_document_stage import BOUND, REQUIRED_HOLDS, stage_documents
 from modules.accounting.models import AccessGrant, Entry, Line, Organization, Period, SourceControl
+from modules.accounting.onec_ledger_replay import OPERATION, entry_source
 from modules.procurement.receipt_documents import ReceiptDocument, ReceiptRevision
 from tests.accounting.test_automatic_receipts import configure, preview
 from tests.accounting.test_onec_purchase_import import (  # noqa: F401
@@ -103,6 +105,48 @@ async def test_staged_source_creates_one_native_receipt_and_native_journal(clien
     assert await db.scalar(select(func.count()).select_from(Line)) == 3
     assert await db.scalar(select(DocumentSourceRevision.source_text)) == before
     assert set(await db.scalar(select(DocumentSourceRevision.holds))) == REQUIRED_HOLDS
+
+
+async def test_staged_receipt_cannot_repost_its_historical_journal(client, db, book, command, source_receipt):
+    draft = await client.post(path(book), json=command)
+    assert draft.status_code == 201, draft.text
+    receipt_id = draft.json()["id"]
+    await configure(client, db, book)
+    posting_path = f"/accounting/organizations/{book[0]}/receipts/{receipt_id}"
+    prior_day = date(2026, 9, 11)
+
+    def historical_entry(kind):
+        return Entry(
+            organization_id=book[0], source=entry_source(kind, UUID(GUID), prior_day.isoformat()),
+            source_version=1, operation=OPERATION, document_date=prior_day, operation_date=prior_day,
+            posting_date=prior_day, policy_id=book[1], rule_version="onec-ledger-replay-v1:test",
+            explanation="Historical source", opening=False, digest="a" * 64, actor="historical",
+        )
+
+    db.add(historical_entry("Document_ПриобретениеУслугПрочихАктивов"))
+    await db.commit()
+    allowed = await preview(client, posting_path, on="2026-09-12")
+    assert allowed.status_code == 200, allowed.text
+    confirmation = {**allowed.json()["resolved_options"], "digest": allowed.json()["digest"]}
+
+    db.add(historical_entry(ENTITY))
+    await db.commit()
+    denied = await client.post(posting_path + "/auto-confirm", json=confirmation)
+    assert denied.status_code == 409, denied.text
+    assert "уже отражено в исторической книге 1С" in denied.json()["detail"]
+    denied = await preview(client, posting_path, on="2026-09-12")
+    assert denied.status_code == 409, denied.text
+    assert await db.scalar(select(func.count()).select_from(Entry)) == 2
+    assert await db.scalar(select(SourceControl.entry_id).where(
+        SourceControl.organization_id == book[0], SourceControl.source == f"procurement:receipt:{receipt_id}",
+    )) is None
+    namespace = "historical-repeated-source"
+    sha = await stage(db, source_receipt, namespace=namespace)
+    repeat = await client.post(path(book), json={**command, "namespace": namespace, "expected_source_sha256": sha})
+    assert repeat.status_code == 409, repeat.text
+    assert "уже отражено в исторической книге 1С" in repeat.json()["detail"]
+    assert await db.scalar(select(func.count()).select_from(ReceiptDocument)) == 1
+    assert await db.scalar(select(func.count()).select_from(SourceControl)) == 1
 
 
 @pytest.mark.parametrize("change,status", [

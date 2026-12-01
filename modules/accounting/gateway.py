@@ -220,7 +220,10 @@ class AccountingService:
         await post_at_confirmed_issue(session, organization_id, receipt, self.services, quantity_return=quantity_return)
 
     async def source_changed(self, session, organization_id, user, source, version, operation_date):
+        from modules.accounting.onec_ledger_replay import guard_native_purchase
+
         actor = await self.source_member(session, organization_id, user)
+        await guard_native_purchase(session, organization_id, source)
         await self.record_source_change(session, organization_id, actor, source, version, operation_date)
 
     async def record_source_change(self, session, organization_id, actor, source, version, operation_date):
@@ -275,6 +278,7 @@ class AccountingService:
     async def receipt_posting(self, session, organization_id, user, document, *,
                               confirm_digest, event_bus=None, verified_counterparty_id=None):
         from modules.accounting import service
+        from modules.accounting.onec_ledger_replay import guard_native_purchase
         from modules.accounting.purchases import PurchaseDocument, preview_purchase
 
         if not is_package_allowed("accounting", user.roles):
@@ -291,6 +295,8 @@ class AccountingService:
         ))
         # A preview or first confirmation must use the current physical warehouse
         # identity. Exact replay of an already posted entry keeps its historical snapshot.
+        if control is None or control.entry_id is None:
+            await guard_native_purchase(session, organization_id, document.get("source"))
         if confirm_digest is None or control is None or control.entry_id is None:
             await self.verify_warehouse_snapshot(session, organization_id, document)
         purchase_document = {key: value for key, value in document.items()

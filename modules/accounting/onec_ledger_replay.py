@@ -1,12 +1,14 @@
 """Book original 1C journal rows in the marked PostgreSQL rehearsal."""
 
+import json
 import re
 from collections import Counter, defaultdict
 from datetime import date
 from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from sqlalchemy import select
+from fastapi import HTTPException
+from sqlalchemy import and_, select
 
 from modules.accounting import onec_ledger_intake, opening_import, service
 from modules.accounting.closing_commands import checksum
@@ -122,8 +124,68 @@ def _plan(book, currencies):
             yield entry_source(kind, recorder, day.isoformat()), day, expected
 
 
+def _recorder_prefix(kind, recorder):
+    return f"{PREFIX}{checksum(kind)[:16]}:{recorder}:"
+
+
 def entry_source(kind, recorder, day):
-    return f"{PREFIX}{checksum(kind)[:16]}:{recorder}:{day}"
+    return f"{_recorder_prefix(kind, recorder)}{day}"
+
+
+async def historical_recorder_entry(session, org_id, kind, recorder):
+    return await session.scalar(select(Entry.id).where(
+        Entry.organization_id == org_id, Entry.operation == OPERATION,
+        Entry.opening.is_(False), Entry.source.startswith(_recorder_prefix(kind, recorder), autoescape=True),
+    ).limit(1))
+
+
+async def guard_native_purchase(session, org_id, source):
+    """Block fresh posting of a receipt whose immutable origin is already in the book."""
+    prefix = "procurement:receipt:"
+    if not isinstance(source, str) or not source.startswith(prefix) or not source[len(prefix):].isdigit():
+        return
+    from modules.accounting.onec_purchase_import import (
+        STAGED_PURCHASE_PREFIX,
+        purchase_source_key,
+        staged_purchase_key,
+    )
+    from modules.integrations.purchase_source import ENTITY
+    from modules.procurement.receipt_documents import ReceiptDocument, ReceiptRevision
+
+    original = (await session.execute(select(
+        ReceiptDocument.source_key, ReceiptRevision.document["explanation"].as_string(),
+    ).join(ReceiptRevision, and_(ReceiptRevision.receipt_id == ReceiptDocument.id, ReceiptRevision.version == 1))
+      .where(ReceiptDocument.organization_id == org_id, ReceiptDocument.id == int(source[len(prefix):])))).one_or_none()
+    if original is None:
+        return
+    key, explanation = original
+    if key.startswith(STAGED_PURCHASE_PREFIX):
+        try:
+            if not isinstance(explanation, str) or not explanation.startswith("1C staged "):
+                raise ValueError
+            facts = json.loads(explanation.removeprefix("1C staged "))
+            ref, namespace = facts["guid"], facts["namespace"]
+            recorder = UUID(ref)
+            if (not recorder.int or facts["entity"] != ENTITY or facts["organization_id"] != org_id
+                    or not isinstance(namespace, str) or key not in {
+                        staged_purchase_key(ENTITY, ref, namespace), staged_purchase_key(ENTITY, ref.upper(), namespace),
+                    }):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise HTTPException(409, "Не подтверждён исходный идентификатор поступления из 1С.") from exc
+    else:
+        label = f"Импорт из 1С {ENTITY}; Ref_Key="
+        if not key.startswith("onec:purchase:") or not isinstance(explanation, str) or not explanation.startswith(label):
+            return
+        ref = explanation.removeprefix(label)
+        if key != purchase_source_key(ENTITY, ref):
+            return
+        try:
+            recorder = UUID(ref)
+        except ValueError:
+            return
+    if await historical_recorder_entry(session, org_id, ENTITY, recorder) is not None:
+        raise HTTPException(409, "Поступление уже отражено в исторической книге 1С. Повторное проведение заблокировано.")
 
 
 async def _receipt_for(session, org_id, receipt_id):
