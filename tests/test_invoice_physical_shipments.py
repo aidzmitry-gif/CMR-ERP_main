@@ -6,7 +6,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select, text, update
 
-from modules.accounting.models import AccessGrant, Period, Policy
+from core.domain.installation import PlatformInstallation
+from modules.accounting.models import AccessGrant, Organization, Period, Policy
 from modules.sales import deal_loss  # noqa: F401 -- register guard tables before fixture create_all
 from modules.wms import (
     invoice_remainder,  # noqa: F401 -- register release tables used by shipment preview
@@ -19,11 +20,37 @@ from modules.wms.reservation_gateway import WmsReservationService
 from tests.test_invoice_stock_allocation import setup
 
 
+async def ensure_installation(session, organization_id):
+    organization = await session.get(Organization, organization_id, populate_existing=True)
+    assert organization is not None
+    installation = await session.get(PlatformInstallation, 1, populate_existing=True)
+    if installation is None:
+        session.add(PlatformInstallation(
+            id=1, revision=1, organization_id=organization_id, organization_unp=organization.unp,
+            request_id=str(uuid4()), command_digest="0" * 64, actor="synthetic-shipment-test",
+        ))
+    elif installation.organization_id != organization_id or installation.organization_unp != organization.unp:
+        installation.organization_id = organization_id
+        installation.organization_unp = organization.unp
+        installation.revision += 1
+        installation.request_id = str(uuid4())
+    await session.flush()
+
+
+async def configure_shipment_fixture(api, session, org):
+    from tests.test_catalog_invoice_issuance import _grant_invoice_access
+
+    await ensure_installation(session, org)
+    await session.commit()
+    await _grant_invoice_access(api, {"org": org}, username=api.headers["X-User"], can_ship=True)
+
+
 async def prepared(api, session):
     org, facts, data, actor = await setup(api, session)
     await reserve(session, org, facts, data, actor)
     await apply(session, 1, [("A", "W", Decimal("2")), ("A", "W", Decimal("3"))], organization_id=org, release=False)
     await session.commit()
+    await configure_shipment_fixture(api, session, org)
     return org, facts
 
 
@@ -38,16 +65,17 @@ async def prepared_issued(api, session):
     return org, facts
 
 
-def endpoint(org):
-    return f"/wms/organizations/{org}/invoices/1/physical-shipments"
+def endpoint(org, document_id=1):
+    return f"/wms/organizations/{org}/invoices/{document_id}/physical-shipments"
 
 
 async def request(api, org, facts, lines=None):
     identity = {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]}
-    response = await api.post(endpoint(org) + "/preview", json=identity)
+    response = await api.post(endpoint(org, facts["document_id"]) + "/preview", json=identity)
     assert response.status_code == 200, response.text
     basis = response.json()
-    return {**identity, "source_key": str(uuid4()), "expected_reservation_digest": basis["reservation_digest"],
+    return {**identity, "execution_context": basis["execution_context"],
+        "source_key": str(uuid4()), "expected_reservation_digest": basis["reservation_digest"],
         "expected_remaining_digest": basis["remaining_digest"], "expected_physical_digest": basis["physical_digest"],
         "operation_date": date.today().isoformat(), "evidence": "Synthetic actual release by authorized operator",
         "lines": lines or [{"line_no": 1, "warehouse": "W", "qty": "1.00"}]}
@@ -466,7 +494,8 @@ async def test_rejections_do_not_change_stock(api, session, change):
     if change == "boolean":
         body["journal_complete"] = True
     response = await api.post(endpoint(org), json=body)
-    assert response.status_code in (409, 422), response.text
+    expected_statuses = (403,) if change == "warehouse" else (409, 422)
+    assert response.status_code in expected_statuses, response.text
     await session.rollback()
     assert await counts(session) == [0, 0, 2, 1]
 
@@ -606,13 +635,20 @@ async def test_failure_rolls_back_whole_transaction(api, session, table):
 
     org, facts = await prepared(api, session)
     body = await request(api, org, facts)
+    failure_fired = False
+
     def fail(conn, cursor, statement, parameters, context, executemany):
+        nonlocal failure_fired
         if statement.lstrip().upper().startswith("INSERT INTO") and table in statement.split("(")[0]:
+            failure_fired = True
             raise RuntimeError("Synthetic failure")
+
     event.listen(session.bind.sync_engine, "before_cursor_execute", fail)
     try:
-        with pytest.raises(RuntimeError, match="Synthetic failure"):
-            await api.post(endpoint(org), json=body)
+        response = await api.post(endpoint(org), json=body)
+        assert failure_fired
+        assert response.status_code == 500, response.text
+        assert response.json() == {"detail": "Internal Server Error"}
     finally:
         event.remove(session.bind.sync_engine, "before_cursor_execute", fail)
         await session.rollback()
@@ -786,6 +822,7 @@ async def test_delayed_first_reservation_event_does_not_reopen_exhausted_pick(ap
     org, facts, data, actor = await setup(api, session)
     await reserve(session, org, facts, data, actor)
     await session.commit()
+    await configure_shipment_fixture(api, session, org)
     body = await request(api, org, facts, [{"line_no": 1, "warehouse": "W", "qty": "2"},
                                          {"line_no": 2, "warehouse": "W", "qty": "3"}])
     response = await api.post(endpoint(org), json=body)

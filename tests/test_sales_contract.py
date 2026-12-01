@@ -401,9 +401,9 @@ async def _make_deal(api, counterparty="ООО «Аккумулятор»"):
     return r.json()
 
 
-async def _package_deal(api, session, *, counterparty):
+async def _package_deal(api, session, *, counterparty, buyer_unp=None):
     """A package requires a real priced goods line before invoice issuance."""
-    session.add(Counterparty(name=counterparty))
+    session.add(Counterparty(name=counterparty, unp=buyer_unp))
     await session.commit()
     deal = await _make_deal(api, counterparty=counterparty)
     sku = Sku(code="PACKAGE-GOODS", title="Synthetic package goods", unit="шт")
@@ -423,6 +423,7 @@ async def _scoped_invoice_request(api, session, deal):
     from modules.sales.models import Deal
     from modules.wms.models import StockMovement, WarehouseDirectory
     from tests.test_catalog_invoice_issuance import _grant_invoice_access
+    from tests.test_invoice_physical_shipments import ensure_installation
 
     actor = "contract-fixture"
     api.headers["X-User"] = actor
@@ -451,6 +452,7 @@ async def _scoped_invoice_request(api, session, deal):
                                      PriceQuote.counterparty == deal["counterparty"]))
         if quote is not None:
             pricing.append({"item_id": item.id, "unit_price_net": f"{quote.price:.2f}", "vat_rate": "20.00"})
+    await ensure_installation(session, org.id)
     await session.commit()
     profile = await api.post(f"/accounting/organizations/{org.id}/seller-profiles", json={
         "source_key": "synthetic-contract-seller", "expected_revision": 0, "effective_from": "2026-01-01",
@@ -624,18 +626,16 @@ async def test_render_prefills_from_deal(api, session):
 
 
 async def test_send_package_one_record(api, session):
-    from modules.sales.accounting_ownership import DealOwnership
-    from tests.test_invoice_physical_shipments import ensure_installation
-
     await _make_template(api)
-    deal = await _package_deal(api, session, counterparty="АО «СтройКомплект»")
+    buyer_unp = "190000002"
+    deal = await _package_deal(api, session, counterparty="АО «СтройКомплект»", buyer_unp=buyer_unp)
     # без счёта и договора — 409
     assert (await api.post(f"/sales/deals/{deal['id']}/send-package")).status_code == 409
     inv = await _issue_contract_invoice(api, session, deal)
     assert inv.status_code == 201, inv.text
     con = await api.post(
         f"/sales/deals/{deal['id']}/contract",
-        json={"template_code": "supply", "unp": "190000002"},
+        json={"template_code": "supply", "unp": buyer_unp},
     )
     assert con.status_code == 201, con.text
     # договор ещё на согласовании → пакет нельзя (ТЗ C.4: после согласования)
@@ -645,9 +645,6 @@ async def test_send_package_one_record(api, session):
     )
     assert dec.status_code == 200, dec.text
 
-    ownership = await session.get(DealOwnership, deal["id"])
-    await ensure_installation(session, ownership.organization_id)
-    await session.commit()
     pkg = await api.post(f"/sales/deals/{deal['id']}/send-package")
     assert pkg.status_code == 200, pkg.text
     body = pkg.json()
@@ -664,12 +661,13 @@ async def test_send_package_one_record(api, session):
 
 async def test_package_render_combines_invoice_and_contract(api, session):
     await _make_template(api)
-    deal = await _package_deal(api, session, counterparty="ООО «ПакетТест»")
+    buyer_unp = "190000003"
+    deal = await _package_deal(api, session, counterparty="ООО «ПакетТест»", buyer_unp=buyer_unp)
     inv = await _issue_contract_invoice(api, session, deal)
     assert inv.status_code == 201, inv.text
     con = await api.post(
         f"/sales/deals/{deal['id']}/contract",
-        json={"template_code": "supply", "unp": "190000003"},
+        json={"template_code": "supply", "unp": buyer_unp},
     )
     assert con.status_code == 201, con.text
     # до согласования договора пакет ещё не собрать (тот же гейт, что у send-package)

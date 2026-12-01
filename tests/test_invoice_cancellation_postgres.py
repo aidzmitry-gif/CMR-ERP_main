@@ -35,7 +35,7 @@ from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 from tests.test_invoice_cancellation import cancel_request
 from tests.test_invoice_issuance import erp_money_flow
-from tests.test_invoice_physical_shipments import endpoint, request
+from tests.test_invoice_physical_shipments import configure_shipment_fixture, endpoint, request
 from tests.test_shipping_producer_concurrency_postgres import (
     TIMEOUT,  # noqa: F401
     connection_identity,
@@ -71,6 +71,7 @@ async def cancel_pg(issuance_pg, request):
         await session.commit()
         facts = await SalesReservationSource().invoice_reservation(session, 1)
         await session.commit()
+        await configure_shipment_fixture(api, session, org)
     target = await api.post("/logistics/shipments", json={"invoice": {"organization_id": org, "document_id": 1,
         "expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]},
         "source_key": "cancel-safe-plan", "customer": "Synthetic"})

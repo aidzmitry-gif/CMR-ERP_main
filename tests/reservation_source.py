@@ -18,8 +18,10 @@ def event_context(session):
 async def issued_invoice_for_shipments(api, session):
     """Use the trusted issuance flow when the caller verifies the immutable buyer."""
     from tests.test_invoice_issuance import command, create, seed
+    from tests.test_invoice_physical_shipments import configure_shipment_fixture
 
     ids, base = await seed(api, session, qty="5", wms_enabled=True)
+    await configure_shipment_fixture(api, session, ids["org"])
     payload, _ = await command(api, ids, base)
     response = await create(api, ids, payload)
     assert response.status_code == 201, response.text

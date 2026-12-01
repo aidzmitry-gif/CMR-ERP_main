@@ -23,7 +23,7 @@ from tests.integration.test_invoice_issuance_postgres import (
     issuance_pg as issuance_pg,  # noqa: F401
 )
 from tests.test_invoice_issuance import command, create, erp_money_flow, seed
-from tests.test_invoice_physical_shipments import endpoint, request
+from tests.test_invoice_physical_shipments import configure_shipment_fixture, endpoint, request
 
 
 async def prepared(api, session, *, wms_enabled=False):
@@ -36,6 +36,7 @@ async def prepared(api, session, *, wms_enabled=False):
         assert warehouse is not None and warehouse.created_by == "issuer"
         warehouse.wms_enabled = True
         await session.commit()
+        await configure_shipment_fixture(api, session, ids["org"])
     data, _ = await command(api, ids, base)
     response = await create(api, ids, data)
     assert response.status_code == 201, response.text

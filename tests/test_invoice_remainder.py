@@ -15,7 +15,7 @@ from modules.wms.invoice_shipments import PhysicalShipmentAct
 from modules.wms.models import StockMovement, Task, WarehouseDirectory
 from modules.wms.reservation_events import apply
 from tests.reservation_source import invoice
-from tests.test_invoice_physical_shipments import endpoint, request
+from tests.test_invoice_physical_shipments import configure_shipment_fixture, endpoint, request
 
 
 async def prepared_six(api, session):
@@ -36,6 +36,7 @@ async def prepared_six(api, session):
         evidence="Synthetic complete journal"), actor)
     await apply(session, 1, [("A", "W", Decimal("3")), ("A", "W", Decimal("3"))], organization_id=org, release=False)
     await session.commit()
+    await configure_shipment_fixture(api, session, org)
     return org, facts
 
 

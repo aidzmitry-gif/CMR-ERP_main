@@ -100,7 +100,7 @@ async def seed(api, session, *, qty="2", physical="10", suffix="", wms_enabled=F
     if reserve_access:
         from tests.test_catalog_invoice_issuance import _grant_invoice_access
 
-        await _grant_invoice_access(api, ids)
+        await _grant_invoice_access(api, ids, can_ship=wms_enabled)
     base = {
         "organization_id": ids["org"],
         "currency": "BYN",

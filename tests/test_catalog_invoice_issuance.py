@@ -180,7 +180,8 @@ async def _catalog_issue_command(api, ids, body, *, key="catalog-issue-key-1"):
     return cmd, preview
 
 
-async def _grant_invoice_access(api, ids, warehouse_names=("W",), *, can_select=False, username="issuer"):
+async def _grant_invoice_access(api, ids, warehouse_names=("W",), *, can_select=False, can_ship=False,
+                                username="issuer"):
     """Explicit test-only issuer grant for these synthetic invoice warehouses."""
     factory = api._transport.app.state.core.services.db.session_factory
     async with factory() as access_session:
@@ -216,6 +217,7 @@ async def _grant_invoice_access(api, ids, warehouse_names=("W",), *, can_select=
                     can_read=True,
                     can_select=can_select,
                     can_reserve=True,
+                    can_ship=can_ship,
                 ))
             else:
                 assert grant.can_read is True and grant.can_reserve is True, (
@@ -225,6 +227,8 @@ async def _grant_invoice_access(api, ids, warehouse_names=("W",), *, can_select=
                     assert grant.can_select is True, "Explicit fixture must not restore selection access"
                 else:
                     grant.can_select = False
+                if can_ship:
+                    assert grant.can_ship is True, "Explicit fixture must not restore shipment access"
         await access_session.commit()
 
 
