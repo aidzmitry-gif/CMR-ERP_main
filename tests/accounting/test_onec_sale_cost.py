@@ -1,4 +1,6 @@
-"""Verify the quarter-close path on two realizations from a training 1C export."""
+"""Verify that reconciled 1C sales keep their source lines through quarter close."""
+import os
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,10 +9,48 @@ from sqlalchemy import func, select, text
 
 from core.domain.models import SyncLink, User
 from modules.accounting import onec_sale_cost, service
-from modules.accounting.models import Entry
+from modules.accounting.models import Entry, Line
 from tests.accounting.test_closing_policy import policy_body
 from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+
+
+async def prepare_cost_book(api, factory, org, source_organization, *, native=False):
+    root = f"/accounting/organizations/{org}"
+    api.headers["X-User"] = "tester"
+    async with factory.begin() as db:
+        db.add(User(username="tester", full_name="Training director", role="director"))
+        db.add(SyncLink(
+            entity_type="organization", entity_id=org, system="1c", origin="1c", direction="in",
+            state="synced", external_ref=str(source_organization),
+        ))
+        for table in ("accounting.account", "accounting.policy"):
+            await db.execute(text(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), (SELECT max(id) FROM {table}))"))
+    codes = [
+        ("62.01", "asset"), ("41.01", "asset"), ("90.01.1", "income"), ("90.04.1", "expense"),
+        ("99", "income"), ("84", "equity"),
+    ]
+    required = {"99": ["department"]}
+    monthly = ["90.01.1", "90.04.1"]
+    if native:
+        codes += [("62.02", "liability"), ("90.02", "income"), ("68.02.1", "liability")]
+        required.update({"41.01": ["sku", "warehouse"], "62.01": ["counterparty", "contract"],
+                         "62.02": ["counterparty", "contract"]})
+        monthly.append("90.02")
+    for code, category in codes:
+        result = await api.post(root + "/accounts", json={
+            "code": code, "title": f"Training account {code}", "category": category,
+            "required_dimensions": required.get(code, []), "valid_from": "2026-01-01",
+            "currency_tracking": False, "quantity_tracking": native and code == "41.01", "cash": False,
+            "normative_ref": "Training only",
+        })
+        assert result.status_code == 201, result.text
+    settings = policy_body()
+    settings.update(effective_from="2026-06-01", normative_verified=True)
+    settings["financial_closing"]["monthly_accounts"] = monthly
+    result = await api.post(root + "/policies", json=settings)
+    assert result.status_code == 201, result.text
+    return result.json()["id"]
 
 
 async def test_quarter_records_pending_and_confirmed_zero_cost_exactly_once(issuance_pg, pg_book):  # noqa: F811
@@ -18,7 +58,6 @@ async def test_quarter_records_pending_and_confirmed_zero_cost_exactly_once(issu
     org = pg_book[0]
     root = f"/accounting/organizations/{org}"
     quarter = root + "/quarters/2026-Q3"
-    api.headers["X-User"] = "tester"
     fixture = Path(__file__).parent / "fixtures" / "onec_sale_cost_sep_2026.json"
     export = onec_sale_cost.Export.model_validate_json(fixture.read_text(encoding="utf-8-sig"))
     calculated, zero = export.results
@@ -26,31 +65,7 @@ async def test_quarter_records_pending_and_confirmed_zero_cost_exactly_once(issu
         "c2ceef4cb846b2a65e52508253379a4483f31a2a8027dac20998881d1fcbc762",
         "44cd2b6f9bc06796260f8627ac3c73bda40418af72633b40ee02856f72ddf24d",
     ]
-
-    async with factory.begin() as db:
-        db.add(User(username="tester", full_name="Training director", role="director"))
-        db.add(SyncLink(
-            entity_type="organization", entity_id=org, system="1c", origin="1c", direction="in",
-            state="synced", external_ref=str(calculated.sale.organization),
-        ))
-        for table in ("accounting.account", "accounting.policy"):
-            await db.execute(text(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), (SELECT max(id) FROM {table}))"))
-    for code, category in [
-        ("62.01", "asset"), ("41.01", "asset"), ("90.01.1", "income"), ("90.04.1", "expense"),
-        ("99", "income"), ("84", "equity"),
-    ]:
-        result = await api.post(root + "/accounts", json={
-            "code": code, "title": f"Training account {code}", "category": category,
-            "required_dimensions": ["department"] if code == "99" else [], "valid_from": "2026-01-01",
-            "currency_tracking": False, "quantity_tracking": False, "cash": False,
-            "normative_ref": "Training only",
-        })
-        assert result.status_code == 201, result.text
-    settings = policy_body()
-    settings.update(effective_from="2026-06-01", normative_verified=True)
-    settings["financial_closing"]["monthly_accounts"] = ["90.01.1", "90.04.1"]
-    result = await api.post(root + "/policies", json=settings)
-    assert result.status_code == 201, result.text
+    await prepare_cost_book(api, factory, org, calculated.sale.organization)
 
     async def load(packet):
         async with factory.begin() as db:
@@ -109,3 +124,121 @@ async def test_quarter_records_pending_and_confirmed_zero_cost_exactly_once(issu
         assert await db.scalar(select(func.count(Entry.id)).where(
             Entry.organization_id == org, Entry.operation == onec_sale_cost.OPERATION,
         )) == 2
+
+
+def native_sale():
+    private_case = os.environ.get("ERP_ONEC_PROTECTED_CASE")
+    if private_case:
+        return onec_sale_cost.NativeSale.model_validate_json(Path(private_case).read_text(encoding="utf-8"))
+    source = {"document": str(uuid4()), "organization": str(uuid4()), "day": "2026-07-01"}
+    contract = {"counterparty": "training-buyer", "contract": "training-contract"}
+    warehouse = str(uuid4())
+    zero_ref = "00000000-0000-0000-0000-000000000000"
+    goods, items, movements, postings = [], [], [], []
+
+    def line(debit, credit, amount, dr, cr, item=None, quantity=None):
+        postings.append({**source, "line": len(postings) + 1, "debit": debit, "credit": credit, "amount": amount,
+                         "goods_line": item, "debit_basis": {"dimensions": dr},
+                         "credit_basis": {"dimensions": cr, "quantity": quantity}})
+
+    for i, qty, gross, vat, cost, extra in [(1, "2", "120.00", "20.00", "25.00", "0.00"),
+                                           (2, "3", "240.00", "40.00", "60.00", "0.05")]:
+        sku = f"training-{i}"
+        total_cost = Decimal(cost) + Decimal(extra)
+        goods.append({"line": i, "item_id": str(uuid4()), "product": str(uuid4()), "warehouse": warehouse,
+                      "variant": zero_ref, "purpose": zero_ref, "serial": zero_ref,
+                      "quantity": qty, "sku": sku, "revenue": gross})
+        items.append({"line": i, "vat": vat, "base_cost": cost, "extra_cost": extra, "movement_lines": [i]})
+        movements.append({**source, "line": i, "amount": total_cost, "completed": True})
+        line("62.01", "90.01.1", gross, contract, {"sku": sku}, i, qty)
+        line("90.04.1", "41.01", total_cost, {}, {"sku": sku, "warehouse": warehouse}, i, qty)
+    line("62.02", "62.01", "360.00", contract, contract)
+    line("90.02", "68.02.1", "60.00", {}, {"payment_kind": "training-vat"})
+    return onec_sale_cost.NativeSale.model_validate({
+        "sale": {**source, "number": "TRAINING", "revenue": "360.00", "currency": "BYN", "posted": True,
+                 "goods": goods},
+        "calculation": str(uuid4()), "calculation_organization": source["organization"],
+        "calculation_day": "2026-07-31", "calculation_confirmed": True, "reflected": True,
+        "source_digest": "a" * 64, "vat": "60.00", "advance": "360.00", "items": items,
+        "movements": movements, "postings": postings,
+    })
+
+
+async def test_quarter_imports_original_vat_advance_and_inventory_lines(issuance_pg, pg_book):  # noqa: F811
+    api, factory = issuance_pg
+    org = pg_book[0]
+    root = f"/accounting/organizations/{org}"
+    quarter = root + "/quarters/2026-Q3"
+    source = native_sale()
+    export = onec_sale_cost.Export(observations=[source.sale], results=[source])
+    assert onec_sale_cost.Export.model_validate_json(export.model_dump_json()) == export
+    cost = sum(item.base_cost + item.extra_cost for item in source.items)
+    net = source.sale.revenue - source.vat
+    policy_id = await prepare_cost_book(api, factory, org, source.sale.organization, native=True)
+
+    async def load(packet):
+        async with factory.begin() as db:
+            return await onec_sale_cost.apply_export(db, org, packet)
+
+    # Provide stock and earlier customer credit in the disposable book.
+    # The protected export contributes only the sale, not the starting balances.
+    opening_lines = [{"account": row.credit, "side": "debit", "amount": row.amount,
+                      "quantity": row.credit_basis.quantity, "dimensions": row.credit_basis.dimensions}
+                     for row in source.postings if row.credit == onec_sale_cost.STOCK]
+    opening_lines.extend({"account": row.debit, "side": "credit", "amount": row.amount,
+                          "dimensions": row.debit_basis.dimensions}
+                         for row in source.postings if row.debit == onec_sale_cost.ADVANCE)
+    residual = source.advance - cost
+    if residual:
+        opening_lines.append({"account": "84", "side": "debit" if residual > 0 else "credit",
+                              "amount": abs(residual)})
+    async with factory.begin() as db:
+        day = source.sale.day
+        await service.post(db, org, service.PostingInput(
+            source="training-portable-sale:opening", source_version=1, operation="opening",
+            document_date=day, operation_date=day, posting_date=day, policy_id=policy_id,
+            rule_version="training", explanation="Training starting balances",
+            opening=True, lines=opening_lines,
+        ), "tester")
+
+    wrong_vat = source.model_copy(update={"vat": source.vat + Decimal("0.01")})
+    with pytest.raises(service.AccountingError, match="НДС"):
+        await load(onec_sale_cost.Export(observations=[source.sale], results=[wrong_vat]))
+
+    [entry_id] = await load(export)
+    async with factory() as db:
+        lines = (await db.scalars(select(Line).where(Line.entry_id == entry_id).order_by(Line.id))).all()
+        assert [(line.account_code, line.side, line.amount) for line in lines] == [
+            (account, side, row.amount) for row in source.postings
+            for account, side in [(row.debit, "debit"), (row.credit, "credit")]
+        ]
+        assert [(row.amount, row.quantity, row.dimensions) for row in lines if row.account_code == "41.01"] == [
+            (row.amount, row.credit_basis.quantity, row.credit_basis.dimensions)
+            for row in source.postings if row.credit == "41.01"
+        ]
+        assert sum(row.amount * (1 if row.side == "debit" else -1)
+                   for row in lines if row.account_code == "62.01") == 0
+
+    ready = await api.get(quarter + "/financial-closing-readiness", params={"automatic_evidence": True})
+    assert ready.status_code == 200 and ready.json()["status"] == "ready", ready.text
+    closed = await api.post(quarter + "/financial-closing-confirm", json={
+        "request_key": str(uuid4()), "expected_basis_digest": ready.json()["basis_digest"], "automatic_evidence": True,
+    })
+    assert closed.status_code == 201, closed.text
+    report_path = f"{quarter}/financial-closing-history/{closed.json()['receipt_id']}/report"
+    saved = await api.get(report_path)
+    assert saved.status_code == 200, saved.text
+    pnl = {"income": f"{net:.2f}", "expenses": f"{cost:.2f}", "profit": f"{net - cost:.2f}"}
+    assert saved.json()["report"]["pnl"] == pnl
+    [sale] = saved.json()["report"]["onec_sales"]
+    assert (sale["revenue"], sale["vat"], sale["advance"], sale["entry_id"]) == (
+        pnl["income"], f"{source.vat:.2f}", f"{source.advance:.2f}", entry_id,
+    )
+    evidence_path = f"{report_path}/onec-sale-cost/{source.sale.document}/{entry_id}"
+    evidence = await api.get(evidence_path, params={"digest": saved.json()["digest"]})
+    assert evidence.status_code == 200, evidence.text
+    assert [row["extra_cost"] for row in evidence.json()["items"]] == [
+        f"{item.extra_cost:.2f}" for item in source.items
+    ]
+    assert await load(export) == [entry_id]
+    assert (await api.get(report_path)).json() == saved.json()

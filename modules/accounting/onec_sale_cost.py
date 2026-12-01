@@ -1,11 +1,19 @@
 """Reconcile a trusted 1C export with the ledger before releasing period close."""
 from calendar import monthrange
+from collections import defaultdict
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BeforeValidator, Field, ValidationError, field_validator, model_serializer
+from pydantic import (
+    BeforeValidator,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+)
 from sqlalchemy import func, select
 from sqlalchemy.exc import MultipleResultsFound
 
@@ -23,6 +31,7 @@ REVERSAL_RULE = "onec-sale-reversal-v1:"
 SALE_RULE = "onec-sale-v1:"
 BUYER, REVENUE, COST, STOCK = "62.01", "90.01.1", "90.04.1", "41.01"
 ADVANCE = "62.02"
+OUTPUT_VAT, VAT_PAYABLE = "90.02", "68.02.1"
 SignedMoney = Annotated[Decimal, BeforeValidator(exact), Field(max_digits=20, decimal_places=2)]
 
 
@@ -169,6 +178,110 @@ class FinalSale(Input):
         return basis.project(goods, self.movements, zero_postings)
 
 
+class NativeSide(Input):
+    dimensions: dict[str, str] = Field(default_factory=dict, max_length=50)
+    quantity: Quantity | None = None
+
+    @field_validator("dimensions")
+    @classmethod
+    def require_source_dimensions(cls, dimensions):
+        if any(not key or key.startswith("onec_") or not value.strip() for key, value in dimensions.items()):
+            raise ValueError("Нужны исходные значения аналитики 1С.")
+        return dimensions
+
+
+class NativePosting(Posting):
+    debit_basis: NativeSide
+    credit_basis: NativeSide
+    goods_line: int | None = Field(default=None, gt=0)
+
+
+class NativeItemCost(Input):
+    line: int = Field(gt=0)
+    vat: Money
+    base_cost: Money
+    extra_cost: Money
+    movement_lines: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=1000)
+
+
+class NativeSale(FinalSale):
+    """Original shipment revenue, VAT, advance application and detailed inventory issue."""
+    postings: list[NativePosting] = Field(min_length=1, max_length=1000)
+    vat: Money
+    advance: Money
+    source_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    items: list[NativeItemCost] = Field(min_length=1, max_length=1000)
+    item_basis: None = Field(default=None, exclude=True)
+    zero_inventory_issue: None = Field(default=None, exclude=True)
+
+    @field_validator("items")
+    @classmethod
+    def by_goods_line(cls, items):
+        return sorted(items, key=lambda row: row.line)
+
+    def confirmed_cost(self) -> Decimal:
+        _verify_calculation(self, [*self.postings, *self.movements])
+        gross = self.sale.revenue
+        expected = {(BUYER, REVENUE): gross}
+        if self.vat:
+            expected[OUTPUT_VAT, VAT_PAYABLE] = self.vat
+        if self.advance:
+            expected[ADVANCE, BUYER] = self.advance
+        totals = _posting_totals(self.postings)
+        cost = totals.get((COST, STOCK), Decimal(0))
+        expected[COST, STOCK] = cost
+        if (totals != expected or gross <= self.vat or self.advance > gross or cost <= 0
+                or len({row.line for row in self.postings}) != len(self.postings)
+                or any(not row.amount for row in self.postings)):
+            raise service.AccountingError("Не совпадают проводки реализации, НДС, зачёта аванса или себестоимости 1С.")
+        goods = {row.line: row for row in self.sale.goods or []}
+        movements = {row.line: row.amount for row in self.movements}
+        references = [line for item in self.items for line in item.movement_lines]
+        if (not goods or {item.line for item in self.items} != goods.keys() or len(self.items) != len(goods)
+                or len(movements) != len(self.movements) or set(references) != movements.keys()
+                or len(references) != len(movements) or sum(item.vat for item in self.items) != self.vat):
+            raise service.AccountingError("Не совпадает состав товарных строк и движений себестоимости 1С.")
+        goods_values = defaultdict(Decimal)
+        goods_quantities = defaultdict(Decimal)
+        settlement = set()
+        for row in self.postings:
+            key = row.debit, row.credit
+            if key in {(BUYER, REVENUE), (COST, STOCK)}:
+                item = goods.get(row.goods_line)
+                if (item is None or row.debit_basis.quantity is not None
+                        or row.credit_basis.quantity is None
+                        or row.credit_basis.dimensions.get("sku") != item.sku
+                        or (row.credit == STOCK and not row.credit_basis.dimensions.get("warehouse"))):
+                    raise service.AccountingError("Товарная проводка 1С не связана с исходной строкой и количеством.")
+                bucket = row.goods_line, row.credit
+                goods_values[bucket] += row.amount
+                goods_quantities[bucket] += row.credit_basis.quantity
+            elif any(value is not None for value in (row.goods_line, row.debit_basis.quantity, row.credit_basis.quantity)):
+                raise service.AccountingError("Проводка НДС или аванса не должна содержать товарное количество.")
+            for account, basis in ((row.debit, row.debit_basis), (row.credit, row.credit_basis)):
+                if account in {BUYER, ADVANCE}:
+                    settlement.add((basis.dimensions.get("counterparty"), basis.dimensions.get("contract")))
+        if len(settlement) != 1 or not all(next(iter(settlement))):
+            raise service.AccountingError("Выручка и зачёт аванса 1С должны относиться к одному покупателю и договору.")
+        for item in self.items:
+            row = goods[item.line]
+            row_cost = item.base_cost + item.extra_cost
+            if (item.vat > row.revenue or goods_values[item.line, REVENUE] != row.revenue
+                    or goods_values[item.line, STOCK] != row_cost
+                    or sum(movements[line] for line in item.movement_lines) != row_cost
+                    or any(goods_quantities[item.line, account] != row.quantity for account in (REVENUE, STOCK))):
+                raise service.AccountingError("Стоимость, выручка или количество не совпали по товарным строкам 1С.")
+        return cost
+
+    def item_details(self):
+        goods = {row.line: row for row in self.sale.goods}
+        return [{
+            **goods[item.line].summary(), "state": "confirmed", "cost": f"{item.base_cost + item.extra_cost:.2f}",
+            "base_cost": f"{item.base_cost:.2f}", "extra_cost": f"{item.extra_cost:.2f}",
+            "movement_lines": item.movement_lines, "zero_issue_lines": [],
+        } for item in self.items]
+
+
 class FinalCorrection(FinalSale):
     sale: Correction
     movements: list[CorrectionMovement] = Field(min_length=1, max_length=1000)
@@ -191,9 +304,13 @@ class FinalCorrection(FinalSale):
         return cost
 
 
+SaleResult = NativeSale | FinalSale
+CONFIRMED_SALE = TypeAdapter(SaleResult)
+
+
 class Export(Input):
     observations: list[Sale] = Field(default_factory=list, max_length=1000)
-    results: list[FinalSale] = Field(default_factory=list, max_length=1000)
+    results: list[SaleResult] = Field(default_factory=list, max_length=1000)
     correction_observations: list[Correction] = Field(default_factory=list, max_length=1000)
     corrections: list[FinalCorrection] = Field(default_factory=list, max_length=1000)
 
@@ -269,6 +386,15 @@ async def observed_sale(session, org_id, source):
     return (Correction if "original" in payload else Sale).model_validate(payload)
 
 
+def _confirmed_amounts(packet, cost):
+    gross = packet.sale.revenue
+    revenue = gross - packet.vat if isinstance(packet, NativeSale) else gross
+    amounts = {"revenue": f"{revenue:.2f}", "cost": f"{cost:.2f}", "gross_profit": f"{revenue - cost:.2f}"}
+    if isinstance(packet, NativeSale):
+        amounts.update(amount_with_vat=f"{gross:.2f}", vat=f"{packet.vat:.2f}", advance=f"{packet.advance:.2f}")
+    return amounts
+
+
 async def source_evidence(session, org_id, document: UUID, *, month=None, version=None, archived=None):
     """Read the registered source or the exact evidence used by an archived report row."""
     source = PREFIX + str(document)
@@ -313,7 +439,8 @@ async def source_evidence(session, org_id, document: UUID, *, month=None, versio
         ))).one_or_none()
         if audit is None or audit.detail.get("entry_id") != entry_id:
             raise service.AccountingError(error)
-        packet = (FinalCorrection if correction else FinalSale).model_validate(audit.detail.get("evidence"))
+        raw = audit.detail.get("evidence")
+        packet = FinalCorrection.model_validate(raw) if correction else CONFIRMED_SALE.validate_python(raw)
     except (MultipleResultsFound, ValidationError) as exc:
         raise service.AccountingError(error) from exc
     packet_digest = service.digest(packet)
@@ -321,11 +448,11 @@ async def source_evidence(session, org_id, document: UUID, *, month=None, versio
         raise service.AccountingError(error)
     cost = packet.confirmed_cost()
     result.update(
-        state="confirmed", cost=f"{cost:.2f}", entry_id=entry.id, calculation=str(packet.calculation),
+        state="confirmed", entry_id=entry.id, calculation=str(packet.calculation),
         calculation_day=str(packet.calculation_day), ledger_line=_cost_posting_numbers(packet.postings),
-        gross_profit=f"{sale.revenue - cost:.2f}",
         movement_lines=[row.line for row in packet.movements],
         zero_issue_line=packet.zero_inventory_issue.line if cost == 0 and packet.zero_inventory_issue else None,
+        **_confirmed_amounts(packet, cost),
     )
     items = packet.item_details()
     if items is not None:
@@ -344,7 +471,8 @@ async def source_evidence(session, org_id, document: UUID, *, month=None, versio
             result.update(original=str(sale.original), original_number=original_sale.number,
                           original_entry_id=str(original.id))
         fields = ("state", "source", "number", "revenue", "cost", "gross_profit", "calculation", "calculation_day",
-                  "ledger_line", "original", "original_number", "original_entry_id", "item_basis_digest")
+                  "ledger_line", "original", "original_number", "original_entry_id", "item_basis_digest",
+                  "amount_with_vat", "vat", "advance")
         if any(archived.get(key) != result.get(key) for key in fields):
             raise service.AccountingError(error)
     return result
@@ -370,7 +498,10 @@ async def _original_sale(session, org_id, correction):
         raise service.AccountingError("Проводка исходной реализации 1С не подтверждена.")
     line = await session.scalar(select(Line).where(
         Line.entry_id == entry.id, Line.account_code == REVENUE, Line.side == "credit",
+        Line.dimensions["onec_number"].as_string().is_not(None),
     ))
+    if line is not None and "onec_amount_with_vat" in line.dimensions:
+        raise service.AccountingError("Для исправления полной реализации нужен сверенный комплект исходных проводок.")
     if line is None or line.amount != sale.revenue or "onec_cost" not in line.dimensions:
         raise service.AccountingError("Не подтверждены суммы исходной реализации 1С.")
     return sale, entry, Decimal(line.dimensions["onec_cost"])
@@ -409,6 +540,35 @@ async def observe(session, org_id, sale: Sale, actor):
     })
     await session.flush()
     return await _control(session, org_id, sale)
+
+
+def _posting_lines(packet, proof):
+    dimensions = {f"onec_{key}": value for key, value in proof.items()}
+    if isinstance(packet, NativeSale):
+        lines = []
+        marked_revenue = False
+        for row in packet.postings:
+            debit_dimensions = row.debit_basis.dimensions
+            credit_dimensions = row.credit_basis.dimensions
+            if row.credit == REVENUE and not marked_revenue:
+                credit_dimensions = {**credit_dimensions, **dimensions}
+                marked_revenue = True
+            lines.extend([
+                {"account": row.debit, "side": "debit", "amount": row.amount, "dimensions": debit_dimensions},
+                {"account": row.credit, "side": "credit", "amount": row.amount, "dimensions": credit_dimensions,
+                 # Other native quantities are retained verbatim in the import evidence.
+                 "quantity": row.credit_basis.quantity if row.credit == STOCK else None},
+            ])
+        return lines
+    lines = []
+    for (native_debit, native_credit), amount in _posting_totals(packet.postings).items():
+        # A verified zero stays in the source evidence, without a zero-value ledger entry.
+        if amount:
+            debit, credit = (native_debit, native_credit) if amount > 0 else (native_credit, native_debit)
+            for side, account in (("debit", debit), ("credit", credit)):
+                lines.append({"account": account, "side": side, "amount": abs(amount),
+                              "dimensions": dimensions if account == REVENUE else {}})
+    return lines
 
 
 async def reconcile(session, org_id, packet: FinalSale, actor, event_bus=None):
@@ -452,37 +612,30 @@ async def reconcile(session, org_id, packet: FinalSale, actor, event_bus=None):
     if policy is None or not policy.normative_verified:
         raise service.AccountingError("Требуется применимая подтверждённая учётная политика.")
     accounts = await service.accounts_on(session, org_id, sale.day)
+    native = isinstance(packet, NativeSale)
     permitted_roles = {BUYER: "asset", REVENUE: "income", COST: "expense", STOCK: "asset"}
-    if correction:
+    if correction or native and packet.advance:
         permitted_roles[ADVANCE] = "liability"
+    if native and packet.vat:
+        permitted_roles.update({OUTPUT_VAT: "income", VAT_PAYABLE: "liability"})
     for code, role in permitted_roles.items():
         account = accounts.get(code)
-        if account is None or account.category != role or account.cash or account.quantity_tracking:
+        tracks_quantity = native and code == STOCK
+        if account is None or account.category != role or account.cash or account.quantity_tracking != tracks_quantity:
             raise service.AccountingError(f"Счёт {code} не подходит для импорта стоимости из 1С.")
     proof = {
-        "number": sale.number, "revenue": f"{sale.revenue:.2f}", "cost": f"{cost:.2f}",
-        "gross_profit": f"{sale.revenue - cost:.2f}", "calculation": str(packet.calculation),
+        "number": sale.number, "calculation": str(packet.calculation), **_confirmed_amounts(packet, cost),
         "calculation_day": str(packet.calculation_day), "ledger_line": _cost_posting_numbers(packet.postings),
         **original_details,
     }
     if items is not None:
         proof["item_basis_digest"] = packet_digest
-    lines = []
-    # Keep all native lines in the audit. Record one ERP revenue pair per sale for reporting and corrections.
-    for (native_debit, native_credit), amount in _posting_totals(packet.postings).items():
-        # The native zero posting is evidence, while the ERP ledger accepts only positive BYN lines.
-        if amount:
-            debit, credit = (native_debit, native_credit) if amount > 0 else (native_credit, native_debit)
-            for side, account in (("debit", debit), ("credit", credit)):
-                lines.append({"account": account, "side": side, "amount": abs(amount), "dimensions": (
-                    {f"onec_{key}": value for key, value in proof.items()} if account == REVENUE else {}
-                )})
     document_kind = "Исправление реализации" if correction else "Реализация"
     entry = await service.post(session, org_id, PostingInput(
         source=source, source_version=control.version, operation=operation, policy_id=policy.id, correction_of=original_entry,
         document_date=sale.day, operation_date=sale.day, posting_date=sale.day, rule_version=rule,
         explanation=f"{document_kind} 1С № {sale.number}. Себестоимость подтверждена расчётом и проводкой 1С.",
-        lines=lines,
+        lines=_posting_lines(packet, proof),
     ), actor, event_bus, onec_sale_import=True)
     control.entry_id = entry.id
     service.audit(session, org_id, actor, "onec_sale_reconciled", {

@@ -125,7 +125,8 @@ async def report(session, org_id, start, end, *, verified_closed_cost_months=())
             })
         if is_pnl_movement:
             pnl_movements.append({**movement, "category": line.category})
-            if line.account_code == REVENUE and (entry.operation, line.side) in {(OPERATION, "credit"), (REVERSAL, "debit")}:
+            if (line.account_code == REVENUE and "onec_number" in line.dimensions
+                    and (entry.operation, line.side) in {(OPERATION, "credit"), (REVERSAL, "debit")}):
                 onec_sales.append({
                     "state": "confirmed", "source": entry.source, "entry_id": entry.id,
                     **{key.removeprefix("onec_"): value for key, value in line.dimensions.items()

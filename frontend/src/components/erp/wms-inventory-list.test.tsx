@@ -24,12 +24,11 @@ it("юрлицо из настройки; создание требует явн
   const fetcher = vi.fn().mockResolvedValue(jsonResponse([])); vi.stubGlobal("fetch", fetcher);
   render(<WmsInventoryList {...props} />);
   await waitForCompany();
+  await screen.findByText("Инвентаризаций пока нет");
   expect(screen.queryByRole("combobox", { name: /Юрлицо|Организация|Компания ячеек|Юридическое лицо/ })).not.toBeInTheDocument();
   expect(screen.getByRole("checkbox")).not.toBeChecked();
   expect(screen.getByRole("button", { name: "Новая инвентаризация" })).toBeDisabled();
   expect(fetcher).toHaveBeenCalledWith("/api/wms/inventory?organization_id=1", expect.anything());
-  await configureCompany("1");
-  await screen.findByText("Инвентаризаций пока нет");
   fireEvent.change(screen.getByLabelText("Склад"), { target: { value: "Минск" } }); confirm();
   fetcher.mockResolvedValueOnce(jsonResponse(inventory()));
   fireEvent.click(screen.getByRole("button", { name: "Новая инвентаризация" }));
