@@ -31,28 +31,28 @@ async def test_manual_close_rechecks_source_after_lock_wait(pg_factory, pg_book,
         trace['holder'] = await connection_identity(holder)
         sql = ("INSERT INTO accounting.inbox(organization_id,event_key,month,payload) VALUES (:org,'manual-lock','2026-09','{}')"
                if registry == 'inbox' else
-               "INSERT INTO accounting.source_control(organization_id,source,version,month) VALUES (:org,'manual-lock',1,'2026-09')")
+               "INSERT INTO accounting.source_control(organization_id,source,version,month) "
+               "VALUES (:org,'procurement:receipt:173',1,'2026-09')")
         await holder.execute(text(sql), {'org': pg_book[0]})
 
         async def waiting_close():
             async with pg_factory() as session:
                 trace['waiter'] = await connection_identity(session)
-                original_scalar = session.scalar
-
-                async def hide_pending(statement, *args, **kwargs):
-                    if f'accounting.{registry}.entry_id IS NULL' in str(statement):
-                        return None
-                    return await original_scalar(statement, *args, **kwargs)
-
-                session.scalar = hide_pending
                 started.set()
                 try:
                     await service.close_period(session, pg_book[0], '2026-09', CloseInput(
                         expected_generation=0, evidence={key: 'Synthetic checked' for key in service.CLOSE_STEPS}), 'tester')
                     await session.commit()
                     return 'closed'
-                except DBAPIError as exc:
-                    assert 'Unposted documents prevent closing' in str(exc)
+                except service.ClosingSourceBlocked as exc:
+                    assert exc.source_document['month'] == '2026-09'
+                    assert str(exc) == ('Unposted source documents prevent closing' if registry == 'inbox'
+                                        else 'Unposted primary documents prevent closing')
+                    if registry == 'inbox':
+                        assert exc.source_document['event_key'] == 'manual-lock'
+                    else:
+                        assert exc.source_document['kind'] == 'procurement_receipt'
+                        assert exc.source_document['id'] == 173
                     await session.rollback()
                     return 'blocked'
 
@@ -186,7 +186,7 @@ async def test_manual_close_sql_checks_review_generation(pg_factory, pg_book, po
     from modules.accounting.schemas import CloseInput
 
     async def bypass_review_check(session, org_id, month, data):
-        return await service.period_for(session, org_id, month), []
+        return await service.period_for(session, org_id, month), [], {}
 
     async with pg_factory() as session:
         await service.post(session, pg_book[0], posting(), 'tester')

@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 from datetime import date
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -24,6 +25,18 @@ from tests.test_shipping_producer_concurrency_postgres import (
     observe_wait,
     ready,
 )
+
+
+def omit_pending_lookup(session, registry, lookups):
+    original_execute = session.execute
+
+    async def execute(statement, *args, **kwargs):
+        if f"accounting.{registry}.entry_id IS NULL" in str(statement):
+            lookups.append(True)
+            return SimpleNamespace(one_or_none=lambda: None)
+        return await original_execute(statement, *args, **kwargs)
+
+    return execute
 
 
 @pytest.mark.parametrize("preview_pg", [True], indirect=True)
@@ -246,13 +259,14 @@ async def test_multirow_receipt_insert_cannot_bypass_one_command_per_root(previe
         rows.append({key: getattr(receipt, key) for key in (
             "organization_id", "request_key", "from_month", "command", "command_digest", "snapshot", "digest", "actor")})
     async with pg.factory() as session:
-        with pytest.raises(DBAPIError, match="financial_receipt_one_command_per_root"):
+        with pytest.raises(DBAPIError, match="Only one financial command per organization and root transaction"):
             await session.execute(text("""INSERT INTO accounting.financial_reopen_receipt
                 (organization_id,request_key,from_month,command,command_digest,snapshot,digest,actor)
                 SELECT organization_id,request_key,from_month,command,command_digest,snapshot,digest,actor
                 FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS x(organization_id integer,request_key text,
                     from_month text,command jsonb,command_digest text,snapshot jsonb,digest text,actor text)"""),
                 {"rows": json.dumps(rows)})
+            await session.commit()
         await session.rollback()
         assert await session.scalar(text("SELECT count(*) FROM accounting.financial_reopen_receipt")) == 0
         assert await session.scalar(text("SELECT count(*) FROM accounting.financial_receipt_transaction")) == 0
@@ -452,17 +466,9 @@ async def test_close_sql_rejects_pending_documents(preview_pg, monkeypatch, regi
                "VALUES (:org,'synthetic-pending',1,'2026-10')")
         await session.execute(text(sql), {'org': pg.org})
         await session.commit()
-        original_scalar = session.scalar
         bypassed = []
-
-        async def hide_pending(statement, *args, **kwargs):
-            if f'accounting.{registry}.entry_id IS NULL' in str(statement):
-                bypassed.append(True)
-                return None
-            return await original_scalar(statement, *args, **kwargs)
-
         with monkeypatch.context() as patch:
-            patch.setattr(session, 'scalar', hide_pending)
+            patch.setattr(session, 'execute', omit_pending_lookup(session, registry, bypassed))
             with pytest.raises(DBAPIError, match='Unposted documents prevent closing'):
                 await close(session, pg.org)
         await session.rollback()
@@ -527,20 +533,16 @@ async def test_close_reads_source_after_real_lock_wait(preview_pg, registry, com
         async def waiting_close():
             async with pg.factory() as session:
                 trace['waiter'] = await connection_identity(session)
-                original_scalar = session.scalar
-
-                async def hide_application_pending(statement, *args, **kwargs):
-                    if f'accounting.{registry}.entry_id IS NULL' in str(statement):
-                        return None
-                    return await original_scalar(statement, *args, **kwargs)
-
-                session.scalar = hide_application_pending
+                bypassed = []
+                session.execute = omit_pending_lookup(session, registry, bypassed)
                 started.set()
                 try:
                     await close(session, pg.org)
+                    assert bypassed
                     return 'closed'
                 except DBAPIError as exc:
                     assert 'Unposted documents prevent closing' in str(exc)
+                    assert bypassed
                     await session.rollback()
                     return 'blocked'
 
