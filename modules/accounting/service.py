@@ -974,7 +974,8 @@ async def validate_close_sources(session, org_id, month, *, first_reviewed_month
             source_document=payout_blocker["source_document"],
         )
     fx_blocker = next((item for item in controls["blockers"] if item["code"] == "fx_valuation_required"), None)
-    if fx_blocker and not plan_monthly_fx:
+    # Historical close has already matched the imported FX operations to the verified 1C book.
+    if fx_blocker and not (plan_monthly_fx or historical_onec):
         raise ClosingSourceBlocked("Current month-end FX valuation is required", fx_blocker["message"])
     payroll = controls["payroll"]
     receipt_gaps = [item for item in controls["review_items"] if item["code"] in {

@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import func, select
 
 from core.domain.models import User
+from core.domain.reference import Currency
 from modules.accounting import (
     onec_ledger_close,
     onec_ledger_intake,
@@ -13,6 +14,7 @@ from modules.accounting import (
     service,
 )
 from modules.accounting.closing_commands import checksum
+from modules.accounting.fx_revaluation import closing_review
 from modules.accounting.models import (
     AccessGrant,
     Account,
@@ -136,7 +138,7 @@ def _cash_register(posting):
     }
 
 
-@pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "bank-cashflow"))
+@pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "bank-cashflow", "historical-fx"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
@@ -160,15 +162,34 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 organization_id=org_id, code=code, valid_from=start, title=code, category=category, cash=False,
                 currency_tracking=False, quantity_tracking=False, required_dimensions=[], normative_ref="Fixture",
             ))
+        if case == "historical-fx":
+            session.add(Currency(code="USD", title="Fixture USD"))
+            session.add(Account(
+                organization_id=org_id, code="52", valid_from=start, title="Foreign bank", category="asset",
+                cash=True, currency_tracking=True, quantity_tracking=False, required_dimensions=[],
+                normative_ref="Fixture",
+            ))
     package = _quarter_source(unp, historical_vat=case in {"historical-evidence", "missing-evidence"},
                               historical_cash=case == "bank-cashflow")
+    currencies = {}
+    if case == "historical-fx":
+        currency_ref = str(uuid4())
+        currencies[currency_ref] = "USD"
+        positions = package["opening"]["positions"]
+        positions.append({
+            **positions[0], "accountCode": "52", "accountRef": "source-foreign-bank",
+            "amountBynCents": 300, "foreignAmountCents": 100, "currencyRef": currency_ref,
+        })
+        positions[1]["amountBynCents"] -= 300
     digest = checksum(package)
     async with factory.begin() as session:
         source = await onec_ledger_intake.admit(session, org_id, package, digest)
         key = source["receipt_id"]
         with pytest.raises(service.AccountingError, match="проведите"):
             await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
-        booked = await onec_ledger_replay.book_source(session, org_id, key, digest, {})
+        booked = await onec_ledger_replay.book_source(session, org_id, key, digest, currencies)
+        if case == "historical-fx":
+            assert "blocker" in await closing_review(session, org_id, "2026-07")
 
     if case == "missing-evidence":
         with pytest.raises(service.AccountingError, match=r"output_vat_register \(1\), непроведённых"):
