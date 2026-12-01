@@ -966,3 +966,45 @@ export function marginForecastResult(
     title: partial ? `оценено по ${forecast.deals_priced} из ${forecast.deals_total} сделок` : null,
   };
 }
+
+export type DealTransitionSnapshot = {
+  version: 1;
+  funnel: string;
+  stage: string;
+  next_step: string | null;
+  next_step_at: string | null;
+};
+
+/** 09:00 on the Minsk calendar, converted to an aware UTC instant for the API. */
+const minskFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Minsk", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+
+function minskParts(instant: number): number[] {
+  const parts = Object.fromEntries(minskFormatter.formatToParts(new Date(instant)).map((part) => [part.type, part.value]));
+  return ["year", "month", "day", "hour", "minute", "second"].map((key) => Number(parts[key]));
+}
+
+function minskLocalInstant(year: number, month: number, day: number, hour: number, minute: number, second: number): string {
+  const desired = Date.UTC(year, month - 1, day, hour, minute, second);
+  let instant = desired;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const [y, m, d, h, min, sec] = minskParts(instant);
+    const delta = desired - Date.UTC(y, m - 1, d, h, min, sec);
+    if (delta === 0) break;
+    instant += delta;
+  }
+  return new Date(instant).toISOString();
+}
+
+export function minskPresetAt(offsetDays: number, now: number): string {
+  const [year, month, day] = minskParts(now);
+  const target = new Date(Date.UTC(year, month - 1, day + offsetDays));
+  return minskLocalInstant(target.getUTCFullYear(), target.getUTCMonth() + 1, target.getUTCDate(), 9, 0, 0);
+}
+
+export function serverStepInstant(raw: string): number | null {
+  const parsed = Date.parse(/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? raw : `${raw}Z`);
+  return Number.isFinite(parsed) ? parsed : null;
+}

@@ -1,8 +1,12 @@
 export type InstanceOrganization = { id: number; name: string; unp: string; revision?: number };
 
-export async function fetchInstanceOrganization(): Promise<InstanceOrganization> {
+export async function fetchInstanceOrganization(signal?: AbortSignal): Promise<InstanceOrganization> {
   let response: Response;
-  try { response = await fetch("/api/system/instance-organization", { cache: "no-store" }); }
+  try {
+    response = await fetch("/api/system/instance-organization", signal
+      ? { cache: "no-store", signal }
+      : { cache: "no-store" });
+  }
   catch { throw new Error("Не удалось загрузить юрлицо установки. Повторите загрузку."); }
   return readInstanceOrganization(response);
 }

@@ -3,6 +3,8 @@ export type ShipmentDocumentReference = {
   act_id: number; document_id: number; document_version: number; content_sha256: string;
   source_key: string; operation_date: string; actor: string; evidence: string; line_count: number;
   status: "verified_internal_act"; tn_ttn_status: "not_certified"; document_url: string;
+  can_open_wms_original?: false;
+  draft_summaries?: Pick<ShipmentPreparationDraftSummary, "kind" | "number" | "revision">[] | null;
 };
 export type ShipmentPreparationDraftSummary = {
   kind: "tn" | "ttn"; number: string | null; date: string | null; revision: number;
@@ -13,6 +15,25 @@ export type ShipmentDraftRegistryItem = {
   preparation_documents: ShipmentPreparationDraftSummary[];
 };
 export type ShipmentDraftRegistry = { organization_id: number; items: ShipmentDraftRegistryItem[] };
+export type PaperWaybill = {
+  id: number; document_id: number; number: string; series: string; kind: "tn" | "ttn";
+  date: string; status: "registered" | "issued" | "cancelled" | "superseded";
+  cargo_revision: number; act_id: number | null;
+};
+export type ElectronicWaybill = Omit<PaperWaybill, "series" | "kind" | "status"> & {
+  status: "pending" | "accepted" | "rejected" | "issued" | "superseded";
+};
+export type WaybillTransport = { vehicle?: string; driver?: string; destination?: string };
+type WaybillCargo = {
+  invoice_number?: string;
+  document_version: number;
+  packaging: { places: number; gross_mass_kg: string };
+  lines: { line_no: number; sku_code: string; qty: string; product_name?: string }[];
+  document_transport?: WaybillTransport;
+  transport_update?: WaybillTransport;
+};
+export type PaperWaybillDetail = PaperWaybill & WaybillCargo;
+export type ElectronicWaybillDetail = ElectronicWaybill & WaybillCargo;
 export type DocumentRegisterItem = {
   id: number; deal_id: number; organization_id: number; kind: string; number: string;
   version: number; status: string; amount: string; currency: string | null;
@@ -23,12 +44,15 @@ export type DocumentRegisterItem = {
   content_sha256: string | null; replacement_reason: string | null;
   supersedes_id: number | null; superseded_by_id: number | null;
   original_available: boolean; preview_available: boolean;
+  cancellation_allowed?: boolean;
 };
 export type DocumentRegisterPage = {
   organization_id: number; deal_id: number;
   client_identity: { status: "unresolved"; counterparty_id: null } | { status: "confirmed"; counterparty_id: number; snapshot: { id: number; name: string; unp: string | null; revision: number; is_active: boolean; merged_into_id: number | null } };
   coverage: { sales_documents: "available"; settlements: "separate_chief_register"; shipments: "unavailable" | "internal_acts_only"; tn_ttn: "not_connected" | "not_certified" };
   shipment_documents: ShipmentDocumentReference[];
+  paper_waybills?: PaperWaybill[];
+  electronic_waybills?: ElectronicWaybill[];
   items: DocumentRegisterItem[]; next_after_id: number | null;
 };
 
@@ -55,11 +79,10 @@ async function response(path: string, register?: RegisterScope): Promise<Respons
   if (!result.ok) {
     if (result.status === 404 && register) {
       let value: unknown;
-      try { value = await result.json(); } catch { /* Use the generic error for an unverified response. */ }
+      try { value = await result.json(); } catch { /* Keep the generic error for an unverified response. */ }
       if (object(value) && object(value.detail) && value.detail.code === "deal_organization_pending"
-        && value.detail.organization_id === register.organizationId && value.detail.deal_id === register.dealId) {
+        && value.detail.organization_id === register.organizationId && value.detail.deal_id === register.dealId)
         throw new DocumentRegisterOrganizationPending();
-      }
     }
     const labels: Record<number, string> = { 401: "Войдите в систему.", 403: "Недостаточно прав для выбранной книги и сделки.", 404: "Документ или сделка недоступны в выбранном юрлице.", 409: "Требуется сверка версии или оригинала.", 422: "Некорректные параметры реестра.", 503: "Сервис юридических лиц недоступен." };
     throw new DocumentRegisterError(`${result.status}: ${labels[result.status] || "Не удалось загрузить документы."}`, result.status);
@@ -125,7 +148,8 @@ function item(value: unknown, org: string, dealId: string): DocumentRegisterItem
     || (value.draft_edit_token !== null && !hash(value.draft_edit_token))
     || (value.draft_edit_token !== null && (value.status !== "draft" || value.original_state !== "draft"))
     || !["supersedes_id", "superseded_by_id"].every((key) => value[key] === null || positive(value[key]))
-    || typeof value.original_available !== "boolean" || typeof value.preview_available !== "boolean") invalid();
+    || typeof value.original_available !== "boolean" || typeof value.preview_available !== "boolean"
+    || (value.cancellation_allowed !== undefined && typeof value.cancellation_allowed !== "boolean")) invalid();
   if (value.expiry_reminder_at !== undefined && value.expiry_reminder_at !== null
     && (typeof value.expiry_reminder_at !== "string" || !Number.isFinite(Date.parse(value.expiry_reminder_at)))) invalid();
   return value as DocumentRegisterItem;
@@ -136,7 +160,37 @@ function shipment(value: unknown, org: string): value is ShipmentDocumentReferen
     && typeof value.operation_date === "string" && Number.isFinite(Date.parse(value.operation_date))
     && typeof value.actor === "string" && typeof value.evidence === "string" && typeof value.line_count === "number" && Number.isInteger(value.line_count) && value.line_count > 0
     && value.status === "verified_internal_act" && value.tn_ttn_status === "not_certified"
+    && (value.can_open_wms_original === undefined || value.can_open_wms_original === false)
+    && (value.draft_summaries === undefined || value.draft_summaries === null
+      || (Array.isArray(value.draft_summaries) && value.draft_summaries.length <= 2
+        && value.draft_summaries.every((draft) => object(draft) && (draft.kind === "tn" || draft.kind === "ttn")
+          && nullableString(draft.number) && positive(draft.revision))
+        && new Set(value.draft_summaries.map((draft) => draft.kind)).size === value.draft_summaries.length))
     && value.document_url === `/api/wms/organizations/${org}/physical-shipments/by-key/${value.source_key}/document`;
+}
+
+function waybillReference(value: unknown): value is Omit<PaperWaybill, "series" | "kind" | "status"> & { status: string } {
+  return object(value) && positive(value.id) && positive(value.document_id) && positive(value.cargo_revision)
+    && typeof value.number === "string" && typeof value.status === "string"
+    && typeof value.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value.date)
+    && (value.status === "issued" ? positive(value.act_id) : value.act_id === null);
+}
+
+function paperWaybill(value: unknown): value is PaperWaybill {
+  return object(value) && (value.kind === "tn" || value.kind === "ttn") && typeof value.series === "string"
+    && waybillReference(value) && ["registered", "issued", "cancelled", "superseded"].includes(value.status);
+}
+
+function electronicWaybill(value: unknown): value is ElectronicWaybill {
+  return waybillReference(value) && !("kind" in value)
+    && ["pending", "accepted", "rejected", "issued", "superseded"].includes(value.status);
+}
+
+function registerWaybills<T extends { id: number; document_id: number }>(
+  rows: unknown, invoiceIds: Set<number>, valid: (row: unknown) => row is T,
+) {
+  return rows === undefined || (Array.isArray(rows) && rows.every((row) => valid(row) && invoiceIds.has(row.document_id))
+    && new Set(rows.map((row) => row.id)).size === rows.length);
 }
 
 export async function fetchRegisterOrganizations(): Promise<RegisterOrganization[]> {
@@ -159,7 +213,41 @@ export async function fetchDocumentRegister(org: string, dealId: string, kind = 
     || !Array.isArray(value.shipment_documents) || !value.shipment_documents.every((row) => shipment(row, org))) invalid();
   const items = value.items.map((row) => item(row, org, dealId));
   if (items.some((row, i) => row.id <= (i ? items[i - 1].id : after)) || (value.next_after_id !== null && value.next_after_id !== items.at(-1)?.id)) invalid();
+  const invoiceIds = new Set(items.filter((row) => row.kind === "invoice").map((row) => row.id));
+  if (!registerWaybills(value.paper_waybills, invoiceIds, paperWaybill)
+      || !registerWaybills(value.electronic_waybills, invoiceIds, electronicWaybill)) invalid();
   return { ...value, items } as DocumentRegisterPage;
+}
+
+function waybillTransport(value: unknown): value is WaybillTransport {
+  return object(value) && Object.entries(value).every(([key, field]) =>
+    ["vehicle", "driver", "destination"].includes(key) && typeof field === "string" && field.trim());
+}
+
+async function fetchWaybill<T>(org: string, dealId: string, documentId: number, id: number,
+  channel: "paper-waybills" | "electronic-waybills", valid: (row: unknown) => row is T): Promise<T & WaybillCargo> {
+  if (!positive(documentId) || !positive(id)) invalid();
+  const value = await json(`${scope(org, dealId)}/document-register/${documentId}/${channel}/${id}`);
+  if (!object(value) || value.organization_id !== Number(org) || value.deal_id !== Number(dealId)
+    || value.id !== id || value.document_id !== documentId || !positive(value.document_version)
+    || (value.invoice_number !== undefined && (typeof value.invoice_number !== "string" || !value.invoice_number.trim()))
+    || !object(value.packaging) || !positive(value.packaging.places) || typeof value.packaging.gross_mass_kg !== "string"
+    || !Array.isArray(value.lines) || value.lines.length === 0 || !value.lines.every((row) => object(row)
+      && positive(row.line_no) && typeof row.sku_code === "string" && typeof row.qty === "string"
+      && (row.product_name === undefined || (typeof row.product_name === "string" && !!row.product_name.trim())))
+    || (value.document_transport !== undefined && !waybillTransport(value.document_transport))
+    || (value.transport_update !== undefined && (channel !== "paper-waybills" || value.kind !== "ttn" || value.status !== "issued"
+      || !waybillTransport(value.transport_update)))
+    || !valid(value)) invalid();
+  return value as T & WaybillCargo;
+}
+
+export function fetchPaperWaybill(org: string, dealId: string, documentId: number, id: number): Promise<PaperWaybillDetail> {
+  return fetchWaybill(org, dealId, documentId, id, "paper-waybills", paperWaybill);
+}
+
+export function fetchElectronicWaybill(org: string, dealId: string, documentId: number, id: number): Promise<ElectronicWaybillDetail> {
+  return fetchWaybill(org, dealId, documentId, id, "electronic-waybills", electronicWaybill);
 }
 export async function fetchRegisterDocument(org: string, dealId: string, id: number): Promise<DocumentRegisterItem> {
   if (!positive(id)) invalid();

@@ -1,4 +1,4 @@
-import { daysInStage, ensureLostStage, STUCK_DAYS } from "@/lib/board";
+import { daysInStage, ensureLostStage, serverStepInstant, STUCK_DAYS, type DealTransitionSnapshot } from "@/lib/board";
 import { progressionIndex, STAGE_BY_ID, TERMINAL_STAGES } from "@/lib/sales-stages";
 import { KPIS, STAGES } from "@/lib/mock-data";
 import type { Deal, DealDetail, Kpi, KpiIcon, KpiTone, Lead, LeadAttachment, LeadHandoffStat, LeadPlan, LeadSourceStat, LeadStatus, LossReason, Manager, Stage } from "@/lib/types";
@@ -524,6 +524,16 @@ export interface SkuOption {
   code: string;
   title: string;
   unit: string;
+  category_id?: number | null;
+  category_name?: string | null;
+  category_path?: { id: number; name: string }[];
+  voltage_v?: number | null;
+  capacity_ah?: number | null;
+}
+
+export interface SkuCatalogResult {
+  items: SkuOption[];
+  unitlessCount: number;
 }
 
 export interface DealItemFull {
@@ -539,6 +549,119 @@ export interface DealItemFull {
   min_price: number | null;
   /** Отпечаток текущих количества и цены для защиты от параллельного изменения. */
   edit_token?: string;
+  /** Точный выбранный прайс каталога; отсутствует у legacy-строк. */
+  catalog_price?: DealItemCatalogPrice;
+  /** Сохранённое распределение по подтверждённым источникам WMS; отсутствует у legacy-строк. */
+  origin_selection?: DealItemOriginSelection;
+}
+
+export interface DealItemOriginSlice {
+  source_movement_id: number;
+  receipt_line_id: number;
+  qty: string;
+}
+
+export interface DealItemOriginMetadataRow {
+  source_movement_id: number;
+  receipt_line_id: number;
+  receipt_id: number;
+  receipt_number: string;
+  batch_ref: string | null;
+  qc_decided_at: string | null;
+}
+
+export interface DealItemOriginWarehouse {
+  warehouse_id: number;
+  warehouse: string;
+  warehouse_title: string;
+  qty: string;
+  origin_choices_digest: string;
+  origin_slices: DealItemOriginSlice[];
+  metadata_rows: DealItemOriginMetadataRow[];
+}
+
+export interface DealItemOriginSnapshot {
+  schema_version: 1;
+  organization_id: number;
+  installation_revision: number;
+  sku_id: number;
+  sku_code: string;
+  qty: string;
+  warehouses: DealItemOriginWarehouse[];
+}
+
+export interface DealItemOriginSelection {
+  snapshot: DealItemOriginSnapshot;
+  selection_digest: string;
+  state: "selected" | "stale_quantity";
+}
+
+/** Сохранённые факты выбранной версии каталожной цены; суммы передаются строками. */
+export interface DealItemCatalogPrice {
+  version_id: number;
+  content_digest: string;
+  revision: number;
+  organization_id: number;
+  sku_id: number;
+  currency: string;
+  effective_from: string;
+  selected_on: string;
+  state: "active";
+  gross_unit: string;
+  vat_rate: string;
+  vat_basis: string;
+  source_evidence: string;
+  algorithm: "gross_net_first_half_up_v1";
+  net: string;
+  tax: string;
+  total: string;
+}
+
+/** Справочник номенклатуры для подбора (клиент, через /api). */
+export class SkuCatalogError extends Error {
+  constructor(readonly code: "auth" | "forbidden" | "unavailable" | "invalid") {
+    super({
+      auth: "Сеанс завершён. Войдите снова, чтобы загрузить каталог.",
+      forbidden: "Нет доступа к каталогу. Обратитесь к администратору.",
+      unavailable: "Не удалось загрузить каталог. Попробуйте ещё раз.",
+      invalid: "Не удалось прочитать каталог. Попробуйте ещё раз.",
+    }[code]);
+    this.name = "SkuCatalogError";
+  }
+}
+
+export async function fetchSkuCatalog(forPicker = true): Promise<SkuCatalogResult> {
+  let res: Response;
+  try {
+    const qs = forPicker ? "?for_picker=1" : "";
+    res = await fetch(`/api/sales/skus${qs}`, { cache: "no-store" });
+  } catch {
+    throw new SkuCatalogError("unavailable");
+  }
+  if (res.status === 401) throw new SkuCatalogError("auth");
+  if (res.status === 403) throw new SkuCatalogError("forbidden");
+  if (!res.ok) throw new SkuCatalogError("unavailable");
+  let data: unknown;
+  try { data = await res.json(); } catch { throw new SkuCatalogError("invalid"); }
+  if (!Array.isArray(data) || !data.every((row: unknown) => {
+    if (!row || typeof row !== "object") return false;
+    const sku = row as Record<string, unknown>;
+    return typeof sku.id === "number" && Number.isSafeInteger(sku.id) && sku.id > 0
+      && typeof sku.code === "string" && sku.code.trim().length > 0
+      && typeof sku.title === "string" && sku.title.trim().length > 0
+      && typeof sku.unit === "string";
+  })) throw new SkuCatalogError("invalid");
+  const items: SkuOption[] = [];
+  let unitlessCount = 0;
+  for (const row of data as SkuOption[]) {
+    // Match Python str.isspace plus JavaScript trim without rewriting the stored unit.
+    if (/^[\s\u001c-\u001f\u0085]*$/u.test(row.unit)) {
+      unitlessCount += 1;
+      continue;
+    }
+    items.push(row);
+  }
+  return { items, unitlessCount };
 }
 
 /** Справочник номенклатуры для подбора (клиент, через /api). */
@@ -1006,6 +1129,94 @@ export async function updateDealStage(id: string, stage: string): Promise<boolea
   }
 }
 
+export function parseDealTransitionSnapshot(raw: unknown, id: string): DealTransitionSnapshot | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !/^[1-9]\d*$/.test(id)) return null;
+  const row = raw as Record<string, unknown>;
+  if (row.id !== Number(id) || typeof row.funnel !== "string" || !row.funnel
+    || typeof row.stage !== "string" || !row.stage
+    || !("next_step" in row) || !(row.next_step === null || typeof row.next_step === "string")
+    || !("next_step_at" in row) || !(row.next_step_at === null || typeof row.next_step_at === "string")
+    || (typeof row.next_step_at === "string" && serverStepInstant(row.next_step_at) === null)) return null;
+  return {
+    version: 1, funnel: row.funnel, stage: row.stage,
+    next_step: row.next_step, next_step_at: row.next_step_at,
+  } as DealTransitionSnapshot;
+}
+
+export type DealTransitionRead =
+  | { status: "found"; snapshot: DealTransitionSnapshot }
+  | { status: "forbidden" | "unknown" };
+
+export async function fetchDealTransitionSnapshot(id: string): Promise<DealTransitionRead> {
+  if (!/^[1-9]\d*$/.test(id)) return { status: "unknown" };
+  try {
+    const res = await fetch(`/api/sales/deals/${id}`, { cache: "no-store" });
+    if (res.status === 401 || res.status === 403 || res.status === 404) return { status: "forbidden" };
+    if (!res.ok) return { status: "unknown" };
+    const deal = await res.json() as ApiDeal;
+    const snapshot = parseDealTransitionSnapshot(deal, id);
+    if (!snapshot) return { status: "unknown" };
+    return { status: "found", snapshot };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+export type DealTransitionWrite =
+  | { status: "saved"; snapshot: DealTransitionSnapshot }
+  | { status: "invalid"; validationMessage?: string }
+  | { status: "conflict" | "forbidden" | "unknown" };
+
+function sameStepDate(a: string | null, b: string | null): boolean {
+  if (a === null || b === null) return a === b;
+  const first = serverStepInstant(a);
+  return first !== null && first === serverStepInstant(b);
+}
+
+export type DealStepFields = { next_step?: string | null; next_step_at?: string | null };
+
+/** Manual step edits use the same four-field CAS, with no automatic retry. */
+export async function updateDealStepIfCurrent(
+  id: string, fields: DealStepFields, expected: DealTransitionSnapshot,
+): Promise<DealTransitionWrite> {
+  if (!/^[1-9]\d*$/.test(id) || !Object.keys(fields).length
+    || Object.keys(fields).some((key) => key !== "next_step" && key !== "next_step_at")
+    || ("next_step" in fields && !(fields.next_step === null || typeof fields.next_step === "string"))
+    || ("next_step_at" in fields && !(fields.next_step_at === null
+      || (typeof fields.next_step_at === "string" && /(?:Z|[+-]\d{2}:\d{2})$/i.test(fields.next_step_at)
+        && serverStepInstant(fields.next_step_at) !== null)))) return { status: "invalid" };
+  try {
+    const res = await fetch(`/api/sales/deals/${id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...fields, expected_transition: expected }),
+    });
+    if (res.status === 409) return { status: "conflict" };
+    if (res.status === 401 || res.status === 403 || res.status === 404) return { status: "forbidden" };
+    if (res.status === 422) return { status: "invalid" };
+    if (!res.ok) return { status: "unknown" };
+    const snapshot = parseDealTransitionSnapshot(await res.json(), id);
+    if (!snapshot || snapshot.funnel !== expected.funnel || snapshot.stage !== expected.stage
+      || snapshot.next_step !== ("next_step" in fields ? fields.next_step : expected.next_step)
+      || !sameStepDate(snapshot.next_step_at,
+        "next_step_at" in fields ? fields.next_step_at ?? null : expected.next_step_at)) return { status: "unknown" };
+    return { status: "saved", snapshot };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+/** Invoice follow-up is conditional: an existing user step/date always wins. */
+export async function saveInvoiceStepIfEmpty(
+  id: string, text: string, awareAt: string,
+): Promise<DealTransitionWrite | { status: "preserved"; snapshot: DealTransitionSnapshot }> {
+  const read = await fetchDealTransitionSnapshot(id);
+  if (read.status !== "found") return { status: read.status };
+  if (read.snapshot.next_step || read.snapshot.next_step_at !== null) {
+    return { status: "preserved", snapshot: read.snapshot };
+  }
+  return updateDealStepIfCurrent(id, { next_step: text, next_step_at: awareAt }, read.snapshot);
+}
+
 /** Частично обновить сделку (фокус/звезда/приоритет/поля). */
 export async function updateDeal(
   id: string,
@@ -1210,6 +1421,7 @@ export interface DealDoc {
   kind: string;
   number: string;
   status: string;
+  can_decide?: boolean;
   onec_ref: string | null;
   amount: number;
   currency?: string | null;
@@ -1247,10 +1459,20 @@ export async function fetchDocuments(dealId: string, options: boolean | { throwO
 export interface DocumentCreateOptions {
   reserve_mode?: "stock" | "on_order";
   request_key?: string;
+  contract_invoice?: { document_id: number; version: number };
+  expected_invoice_review?: string;
+  contract_date?: string;
+  template_code?: string;
 }
 
-export async function createDocumentResult(dealId: string, kind: string, options?: DocumentCreateOptions): Promise<{ doc: DealDoc | null; error?: string }> {
+export type DocumentCreateResult = { doc: DealDoc | null; error?: string; outcomeUnknown?: true; conflict?: true };
+
+export async function createDocumentResult(dealId: string, kind: string, options?: DocumentCreateOptions): Promise<DocumentCreateResult> {
   const fallback = "Не удалось создать документ. Проверьте данные и состояние версии.";
+  const recoverContract = kind === "contract" && Boolean(options?.request_key);
+  const unconfirmed: DocumentCreateResult = recoverContract
+    ? { doc: null, outcomeUnknown: true }
+    : { doc: null, error: fallback };
   if (options?.reserve_mode === "on_order" && kind !== "invoice") return { doc: null, error: "Под заказ можно выставить только счёт." };
   try {
     if (kind === "invoice") {
@@ -1260,19 +1482,25 @@ export async function createDocumentResult(dealId: string, kind: string, options
         ? { doc: result.document }
         : { doc: null, error: "Выпуск не подтверждён; сохранённый запрос можно продолжить." };
     }
-    const res = await fetch(`/api/sales/deals/${dealId}/documents`, {
+    const fromTemplate = kind === "contract" && Boolean(options?.template_code);
+    const res = await fetch(`/api/sales/deals/${encodeURIComponent(dealId)}/${fromTemplate ? "contract" : "documents"}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ kind, requested_by: "Менеджер", ...options }),
+      body: JSON.stringify({ ...(!fromTemplate && { kind }), requested_by: "Менеджер", ...options }),
     });
+    if (recoverContract && (res.redirected || res.status >= 500 || res.status === 408)) return unconfirmed;
     if (!res.ok) {
       const body = await res.json().catch(() => null);
       const detail = body?.detail;
-      return { doc: null, error: res.status >= 400 && res.status < 500 && typeof detail === "string" ? detail : fallback };
+      return { doc: null, error: res.status >= 400 && res.status < 500 && typeof detail === "string" ? detail : fallback,
+        ...(res.status === 409 && options?.expected_invoice_review ? { conflict: true as const } : {}) };
     }
-    return { doc: (await res.json()) as DealDoc };
+    const doc = (await res.json()) as DealDoc;
+    if (recoverContract && (!doc || doc.kind !== "contract" || !Number.isSafeInteger(doc.id) || doc.id <= 0
+      || typeof doc.number !== "string" || !doc.number.trim())) return unconfirmed;
+    return { doc };
   } catch {
-    return { doc: null, error: fallback };
+    return unconfirmed;
   }
 }
 

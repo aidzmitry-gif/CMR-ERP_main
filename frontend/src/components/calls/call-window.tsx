@@ -273,6 +273,11 @@ export function CallWindow({
     // converted) добавим эндпоинтом «быстрая сделка» отдельным шагом (SALES).
     // Реквизиты по УНП (если подтянули) дают официальное наименование, когда у лида/
     // нового клиента нет компании — иначе сохраняем известную компанию лида.
+    if (picker.orderTotal === null) {
+      flash("Цена не подтверждена. Проверьте позиции перед созданием сделки.");
+      setBusy(false);
+      return;
+    }
     const counterparty = ctx.company || req?.name || ctx.phone || "Новый клиент";
     // Date.now() в обработчике клика (не в рендере) — уникальный номер счёта в момент действия.
     const number = `CRM-CALL-${Date.now().toString(36).toUpperCase()}`;

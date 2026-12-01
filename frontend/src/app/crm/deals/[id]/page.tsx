@@ -1,8 +1,8 @@
 import { DealLossControl } from "@/components/kanban/lose-deal-modal";
-import { DealDocumentRegister } from "@/components/deal-document-register";
+import { DealDocumentWorkspace } from "@/components/deal-document-workspace";
 import { notFound } from "next/navigation";
-import { AppShell } from "@/components/app-shell";
 import { DealBoardBackLink } from "@/components/kanban/deal-board-back-link";
+import { AppShell } from "@/components/app-shell";
 import { ChannelButtons } from "@/components/channels";
 import { DealActions } from "@/components/deal-actions";
 import { DealAiAssistant } from "@/components/deal-ai-assistant";
@@ -13,7 +13,6 @@ import { DealContacts } from "@/components/deal-contacts";
 import { DealLinkedDeals } from "@/components/deal-linked-deals";
 import { DealEditButton } from "@/components/deal-edit-button";
 import { DealFieldHistory } from "@/components/deal-field-history";
-import { DealDocuments } from "@/components/deal-documents";
 import { DocumentEmailPanel } from "@/components/kanban/document-email-panel";
 import { DealHandoffBlock } from "@/components/deal-handoff";
 import { DealMetrics } from "@/components/deal-metrics";
@@ -156,8 +155,7 @@ export default async function DealDetailPage({ params, searchParams }: { params:
             <DeliveryStub />
             <DealItems dealId={id} />
             <DealTasks dealId={id} />
-            <DealDocuments dealId={id} />
-            <div id="document-register"><DealDocumentRegister dealId={id} org={documentOrg} initialDocumentId={documentId} /></div>
+            <DealDocumentWorkspace key={id} dealId={id} org={documentOrg} initialDocumentId={documentId} />
             <DocumentEmailPanel dealId={id} />
           </div>
 

@@ -11,6 +11,31 @@ export interface ContractTemplate {
   name: string;
 }
 
+export type ContractInvoiceOption = {
+  document_id: number; version: number; number: string;
+  currency: "BYN" | "USD" | "EUR"; invoice_amount: string; contract_amount: string;
+  scope: "invoice" | "deal";
+  amount_basis: "issued_invoice_total" | "agreed_unpriced_specification";
+  review_token: string;
+  lines: { name: string; unit: string; quantity: string }[];
+};
+
+export type ContractInvoiceOptions = {
+  requires_selection: boolean;
+  options: ContractInvoiceOption[];
+  empty_review_token: string | null;
+};
+
+export async function fetchContractInvoiceOptions(dealId: string, signal: AbortSignal): Promise<ContractInvoiceOptions> {
+  const response = await fetch(`/api/sales/deals/${encodeURIComponent(dealId)}/contract/invoice-options`,
+    { cache: "no-store", redirect: "error", signal });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : "Не удалось загрузить счета для договора.");
+  }
+  return await response.json() as ContractInvoiceOptions;
+}
+
 /** Активные шаблоны договора (GET /contract-templates). Ошибка/недоступность бэка → []. */
 export async function fetchContractTemplates(): Promise<ContractTemplate[]> {
   try {
@@ -56,19 +81,14 @@ export async function prepareContract(
   }
 }
 
-/** Итог отправки пакета клиенту (симметрично {@link PrepareContractResult}). */
+/** Итог подготовки сохранённого пакета документов. */
 export interface SendPackageResult {
   renderUrl?: string;
   ok: boolean;
   message: string;
 }
 
-/**
- * Отправить клиенту пакет «счёт + договор» одной записью (слайс 8, SALES-53 C.4):
- * POST /deals/{id}/send-package. Требует последний ПРОВЕДЁННЫЙ/оплаченный счёт И
- * ПРОВЕДЁННЫЙ (согласованный) договор — иначе 409; читаем `detail` с бэка как есть
- * (тот же паттерн, что {@link prepareContract}).
- */
+/** Сервер подбирает и сохраняет точную пару выпущенных документов. */
 export async function sendPackage(dealId: string): Promise<SendPackageResult> {
   try {
     const res = await fetch(`/api/sales/deals/${encodeURIComponent(dealId)}/send-package`, {
@@ -78,8 +98,19 @@ export async function sendPackage(dealId: string): Promise<SendPackageResult> {
       const body = (await res.json().catch(() => ({}))) as { detail?: string };
       return { ok: false, message: body.detail ?? "⚠️ Не удалось подготовить пакет" };
     }
-    const body = await res.json();
-    return { ok: true, message: "✅ Пакет подготовлен: счёт + договор; доставка ещё не выполнена", ...(body.render_url ? { renderUrl: `/api${body.render_url}` } : {}) };
+    const body = (await res.json()) as {
+      invoice_number?: string;
+      contract_number?: string;
+      render_url?: string;
+    };
+    const documents = body.invoice_number && body.contract_number
+      ? `счёт ${body.invoice_number} и договор ${body.contract_number}`
+      : "счёт и договор";
+    return {
+      ok: true,
+      message: `✅ Пакет подготовлен: ${documents}. Клиенту не отправлено.`,
+      ...(body.render_url ? { renderUrl: `/api${body.render_url}` } : {}),
+    };
   } catch {
     return { ok: false, message: "⚠️ Не удалось подготовить пакет" };
   }

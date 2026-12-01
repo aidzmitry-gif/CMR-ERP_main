@@ -1,4 +1,7 @@
 import { DocumentRegisterError, registerId, type DocumentRegisterItem, type ShipmentDocumentReference } from "./document-register-api";
+import { assertInvoiceOwner, frozenInvoiceV2Request, invoiceV2Request, loadInvoiceV2Journal,
+  saveInvoiceV2Journal, sendInvoiceV2Journal, verifyInvoiceV2Envelope,
+  type InvoiceOwnerLease, type InvoiceV2Journal } from "./invoice-issuance-api";
 
 export type ClientIdentity = { id: number; name: string; unp: string | null; revision: number; is_active: boolean; merged_into_id: number | null };
 export type BindingSnapshot = {
@@ -115,4 +118,52 @@ export async function fetchClientOriginal(org: string, client: string, id: numbe
   const result = await request(`${clientBase(org, client)}/documents/${id}/original`);
   if (!result.headers.get("Content-Type")?.includes("text/html")) invalid();
   return result.text();
+}
+
+const canonicalBinding = (value: unknown): string => JSON.stringify(value, (_key, row) => object(row)
+  ? Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]])) : row);
+export function ownedClientClaim(entry: InvoiceV2Journal): BindingClaim {
+  const value = JSON.parse(entry.request.body) as unknown;
+  if (entry.request.operation !== "client" || !object(value)
+    || Object.keys(value).sort().join() !== "context,counterparty_id,evidence,expected_snapshot"
+    || !positive(value.counterparty_id) || typeof value.evidence !== "string" || !value.evidence.trim() || value.evidence.length > 1000
+    || !snapshot(value.expected_snapshot, entry.request.context.organization_id, Number(entry.request.dealId), value.counterparty_id)) invalid();
+  return { counterparty_id: value.counterparty_id, expected_snapshot: value.expected_snapshot as BindingSnapshot, evidence: value.evidence };
+}
+export function loadOwnedClientBinding(lease: InvoiceOwnerLease): InvoiceV2Journal | null {
+  const entry = loadInvoiceV2Journal(lease, "client"); if (entry) ownedClientClaim(entry); return entry;
+}
+export async function previewOwnedClientBinding(lease: InvoiceOwnerLease, client: string): Promise<BindingPreview> {
+  if (!registerId(client)) invalid();
+  const org = lease.context.organization_id, deal = lease.context.expected_deal_identity.id;
+  const envelope = verifyInvoiceV2Envelope(await invoiceV2Request(lease,
+    `/api/sales/organizations/${org}/deals/${deal}/client-binding-preview-v2`,
+    JSON.stringify({ context: lease.context, counterparty_id: Number(client) })), lease.context);
+  assertInvoiceOwner(lease);
+  const value = envelope.result;
+  if (Object.keys(envelope).sort().join() !== "context,result,version" || !object(value)
+    || Object.keys(value).sort().join() !== "assigned,binding,snapshot" || typeof value.assigned !== "boolean"
+    || !snapshot(value.snapshot, org, deal, Number(client))
+    || (value.assigned ? !binding(value.binding, org, deal, Number(client)) : value.binding !== null)) invalid();
+  return value as BindingPreview;
+}
+export function prepareOwnedClientBinding(lease: InvoiceOwnerLease, body: BindingClaim): InvoiceV2Journal {
+  assertInvoiceOwner(lease);
+  if (!snapshot(body.expected_snapshot, lease.context.organization_id, lease.context.expected_deal_identity.id, body.counterparty_id)
+    || !body.evidence.trim() || body.evidence.length > 1000) invalid();
+  return saveInvoiceV2Journal(lease, frozenInvoiceV2Request(lease, "client", {
+    counterparty_id: body.counterparty_id, expected_snapshot: body.expected_snapshot, evidence: body.evidence.trim(),
+  }));
+}
+export async function claimOwnedClientBinding(lease: InvoiceOwnerLease, entry: InvoiceV2Journal): Promise<ClientBinding> {
+  const expected = ownedClientClaim(entry);
+  return sendInvoiceV2Journal(lease, entry, response => {
+    const envelope = verifyInvoiceV2Envelope(response, entry.request.context), value = envelope.result;
+    if (Object.keys(envelope).sort().join() !== "context,result,version"
+      || !binding(value, entry.request.context.organization_id, Number(entry.request.dealId), expected.counterparty_id)) invalid();
+    const confirmed = value as ClientBinding;
+    if (canonicalBinding(confirmed.snapshot) !== canonicalBinding(expected.expected_snapshot)
+      || confirmed.evidence !== expected.evidence || !confirmed.actor.trim() || !confirmed.created_at) invalid();
+    return confirmed;
+  });
 }

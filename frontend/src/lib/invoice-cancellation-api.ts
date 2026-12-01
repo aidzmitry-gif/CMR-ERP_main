@@ -28,7 +28,50 @@ const sameScope=(a:Scope,b:Scope)=>a.org===b.org&&a.deal===b.deal&&a.document===
 function path(s:Scope){if(![s.org,s.deal,s.document].every(positive))invalid();return`/api/sales/organizations/${s.org}/invoices/${s.document}`;}
 function explain(detail:unknown):string{if(typeof detail==="string")return detail;if(object(detail)&&typeof detail.code==="string"){const ids=Array.isArray(detail.entry_ids)?detail.entry_ids.filter(positive):[];return`Требуется дополнительная проверка: ${detail.code}${ids.length?`. Проводки: ${ids.join(", ")}`:""}`;}return"Сервер не подтвердил операцию.";}
 async function post(s:Scope,route:string,body:unknown){let r:Response;try{r=await fetch(`${path(s)}/${route}`,{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json"},body:canonical(body)});}catch{throw new CancellationError("Связь прервана. Повторите сохранённый запрос с тем же ключом.");}let v:unknown;try{v=await r.json();}catch{invalid();}if(!r.ok){const detail=object(v)?v.detail:undefined;throw new CancellationError(r.status===403?"Недостаточно прав главного бухгалтера или доступа к источникам.":explain(detail),r.status,detail);}return v;}
-export async function fetchBasis(s:Scope):Promise<Basis>{const doc=await fetchRegisterDocument(String(s.org),String(s.deal),s.document);if(doc.kind!=="invoice"||!hash(doc.content_sha256))invalid();const exact:Exact={organization_id:s.org,document_id:s.document,expected_version:doc.version,expected_content_sha256:doc.content_sha256};const [v,money]=await Promise.all([post(s,"cancellation/preview",{expected_version:doc.version,expected_content_sha256:doc.content_sha256}),fetchMoneyReview(String(s.org),String(s.document))]);if(!object(v)||canonical(v.exact_invoice)!==canonical(exact)||!hash(v.basis_digest)||!object(v.money)||!hash(v.money.digest)||!object(v.sections)||v.cancellation_authorized!==false||!Array.isArray(v.observed_blockers)||!v.observed_blockers.every(x=>typeof x==="string"))invalid();if(Object.keys(v.sections).sort().join()!==[...sections].sort().join())invalid();for(const name of sections){const item=v.sections[name];if(!object(item)||!object(item.facts)||!hash(item.sha256)||await digest(item.facts)!==item.sha256)invalid();}if(v.eligibility_issues!==undefined&&(!Array.isArray(v.eligibility_issues)||!v.eligibility_issues.every(i=>object(i)&&typeof i.scope==="string"&&typeof i.code==="string"&&typeof i.message==="string")))invalid();const without={...v};delete without.basis_digest;if(await digest(without)!==v.basis_digest)invalid();return{preview:v as Preview,money};}
+export function cancellationContext(s: Scope, value: unknown): { identity: Exact; cancelled: boolean } | undefined {
+  if (!object(value) || value.organization_id !== s.org || value.deal_id !== s.deal || value.document_id !== s.document
+      || !positive(value.expected_version) || !hash(value.expected_content_sha256)
+      || typeof value.cancelled !== "boolean") return undefined;
+  return {
+    identity: {
+      organization_id: s.org, document_id: s.document,
+      expected_version: value.expected_version, expected_content_sha256: value.expected_content_sha256,
+    },
+    cancelled: value.cancelled,
+  };
+}
+
+export async function fetchBasis(s: Scope, identity?: Exact): Promise<Basis> {
+  let exact = identity;
+  if (!exact) {
+    const doc = await fetchRegisterDocument(String(s.org), String(s.deal), s.document);
+    if (doc.kind !== "invoice" || !hash(doc.content_sha256)) invalid();
+    exact = { organization_id: s.org, document_id: s.document,
+      expected_version: doc.version, expected_content_sha256: doc.content_sha256 };
+  }
+  if (exact.organization_id !== s.org || exact.document_id !== s.document) invalid();
+  const [v, money] = await Promise.all([
+    post(s, "cancellation/preview", {
+      expected_version: exact.expected_version, expected_content_sha256: exact.expected_content_sha256,
+    }),
+    fetchMoneyReview(String(s.org), String(s.document)),
+  ]);
+  if (!object(v) || canonical(v.exact_invoice) !== canonical(exact) || !hash(v.basis_digest)
+      || !object(v.money) || !hash(v.money.digest) || !object(v.sections) || v.cancellation_authorized !== false
+      || !Array.isArray(v.observed_blockers) || !v.observed_blockers.every(x => typeof x === "string")) invalid();
+  if (Object.keys(v.sections).sort().join() !== [...sections].sort().join()) invalid();
+  for (const name of sections) {
+    const item = v.sections[name];
+    if (!object(item) || !object(item.facts) || !hash(item.sha256) || await digest(item.facts) !== item.sha256) invalid();
+  }
+  if (v.eligibility_issues !== undefined && (!Array.isArray(v.eligibility_issues)
+      || !v.eligibility_issues.every(i => object(i) && typeof i.scope === "string"
+        && typeof i.code === "string" && typeof i.message === "string"))) invalid();
+  const without = { ...v };
+  delete without.basis_digest;
+  if (await digest(without) !== v.basis_digest) invalid();
+  return { preview: v as Preview, money };
+}
 export function currentMoney(b:Basis){return b.money.can_confirm_money_history&&b.money.basis_digest===b.preview.money.digest?b.money.records.find(r=>r.current&&r.basis_digest===b.preview.money.digest):undefined;}
 export function currentReview(b:Basis,r:ReviewReceipt){return !b.preview.observed_blockers.length&&r.organization_id===b.preview.exact_invoice.organization_id&&r.document_id===b.preview.exact_invoice.document_id&&r.document_version===b.preview.exact_invoice.expected_version&&r.content_sha256===b.preview.exact_invoice.expected_content_sha256&&r.basis_digest===b.preview.basis_digest&&b.money.can_confirm_money_history&&b.money.basis_digest===b.preview.money.digest&&b.money.records.some(m=>m.id===r.money_reconciliation_id&&m.current&&m.basis_digest===b.preview.money.digest);}
 export function moneyAttempt(s:Scope,b:Basis,form:Omit<MoneyConfirmation,"source_key"|"expected_basis_digest">):Attempt{const body={...form,source_key:crypto.randomUUID(),expected_basis_digest:b.money.basis_digest};if(!validMoneyConfirmation(body,b.money))throw new CancellationError("Проверьте период, основания и подтверждение всех денежных источников.");return{schema:1,scope:s,phase:"money",body};}

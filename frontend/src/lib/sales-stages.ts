@@ -293,3 +293,5 @@ export const DEFAULT_MESSAGE_TEMPLATES: MessageTemplate[] = [
 export function messageTemplatesFor(stageId: string | undefined): MessageTemplate[] {
   return (stageId && MESSAGE_TEMPLATES[stageId]) || DEFAULT_MESSAGE_TEMPLATES;
 }
+
+export const DEAL_DOCUMENT_VERSIONS_ID = "deal-document-versions";
