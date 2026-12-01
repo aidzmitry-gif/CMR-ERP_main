@@ -23,7 +23,7 @@ def load_verified(path, expected_digest):
 
 
 async def stage_in_rehearsal(organization, package, currencies=None, *, close_quarter=None, historical_vat=None,
-                             historical_cash=None):
+                             historical_cash=None, historical_trial=None):
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -52,7 +52,7 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
                                historical_vat)
         async with factory.begin() as session:
             closed = await finalize(session, organization, close_quarter, receipt["receipt_id"], receipt["digest"],
-                                    historical_cash=historical_cash)
+                                    historical_cash=historical_cash, historical_trial=historical_trial)
         return {**booked, "historical_close": closed}
     finally:
         await engine.dispose()
@@ -76,6 +76,8 @@ def main():
     parser.add_argument("--historical-vat-sha256")
     parser.add_argument("--historical-cash", type=Path, help="Reconcile and save the bank cash report before closing")
     parser.add_argument("--historical-cash-sha256")
+    parser.add_argument("--historical-trial", type=Path, help="Reconcile and save the P&L against the 1C trial balance")
+    parser.add_argument("--historical-trial-sha256")
     args = parser.parse_args()
     if bool(args.replay) != bool(args.replay_sha256):
         parser.error("--replay and --replay-sha256 are required together")
@@ -94,6 +96,9 @@ def main():
     if (bool(args.historical_cash) != bool(args.historical_cash_sha256)
             or (args.historical_cash and not args.close_quarter)):
         parser.error("--historical-cash requires its SHA-256 and --close-quarter")
+    if (bool(args.historical_trial) != bool(args.historical_trial_sha256)
+            or (args.historical_trial and not args.close_quarter)):
+        parser.error("--historical-trial requires its SHA-256 and --close-quarter")
     try:
         book = load_verified(args.book, args.book_sha256)
         certificate = load_verified(args.closing, args.closing_sha256)
@@ -114,10 +119,13 @@ def main():
                               if args.historical_vat else None)
             historical_cash = (load_verified(args.historical_cash, args.historical_cash_sha256)
                                if args.historical_cash else None)
+            historical_trial = (load_verified(args.historical_trial, args.historical_trial_sha256)
+                                if args.historical_trial else None)
             try:
                 result = asyncio.run(stage_in_rehearsal(
                     args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
                     close_quarter=args.close_quarter, historical_vat=historical_vat, historical_cash=historical_cash,
+                    historical_trial=historical_trial,
                 ))
             except HistoricalReportPending as error:
                 parser.exit(1, f"{error}\n")

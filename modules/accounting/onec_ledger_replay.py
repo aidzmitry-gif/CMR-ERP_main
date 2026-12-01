@@ -248,17 +248,18 @@ async def verified_lines(session, org_id, rows, through):
     return result
 
 
-async def bind_control_lines(session, org_id, through, source_digest, claims):
-    """Resolve source posting references to the original, already verified ERP lines."""
+async def verified_control_postings(session, org_id, through, source_digest):
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == org_id, Entry.operation == OPERATION, Entry.posting_date <= through,
     ).order_by(Entry.id, Line.id))).all()
     verified = await verified_lines(session, org_id, rows, through)
+    return [(entry, line, verified[line.id]) for entry, line in rows if entry.rule_version == RULE + source_digest]
+
+
+def bind_control_references(postings, claims):
+    """Resolve source posting references to the original, already verified ERP lines."""
     target = {}
-    for entry, line in rows:
-        if entry.rule_version != RULE + source_digest:
-            continue
-        direction, amount, number, _, _ = verified[line.id]
+    for entry, line, (direction, amount, number, _, _) in postings:
         key = (entry.source, number, direction, line.account_code, line.dimensions["onec_account"], int(amount * 100))
         if key in target:
             raise service.AccountingError("Неоднозначная строка книги ERP для регистра 1С.")
@@ -272,3 +273,8 @@ async def bind_control_lines(session, org_id, through, source_digest, claims):
             raise service.AccountingError("Связь регистра 1С со строкой книги ERP не подтверждена.")
         line["entry_id"], line["line_id"] = binding
         used.add(binding[1])
+
+
+async def bind_control_lines(session, org_id, through, source_digest, claims):
+    postings = await verified_control_postings(session, org_id, through, source_digest)
+    bind_control_references(postings, claims)
