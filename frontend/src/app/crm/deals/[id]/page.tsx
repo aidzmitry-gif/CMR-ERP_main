@@ -1,5 +1,6 @@
 import { DealLossControl } from "@/components/kanban/lose-deal-modal";
 import { DealDocumentWorkspace } from "@/components/deal-document-workspace";
+import { DealShipmentRegisterLink } from "@/components/deal-document-register";
 import { notFound } from "next/navigation";
 import { DealBoardBackLink } from "@/components/kanban/deal-board-back-link";
 import { AppShell } from "@/components/app-shell";
@@ -304,7 +305,8 @@ function ShipStub() {
     <Card>
       <PanelHeader icon="🚚" title="Сквозная машина / отгрузка" />
       <CardBody className="space-y-2">
-        <StubNote>Сведения о рейсе и отгрузке пока недоступны.</StubNote>
+        <StubNote>Сведения о рейсе пока недоступны.</StubNote>
+        <DealShipmentRegisterLink />
       </CardBody>
     </Card>
   );
