@@ -9,7 +9,11 @@ from fractions import Fraction
 from pydantic import Field
 
 from modules.accounting.schemas import Code, Input, LineInput, Money, PostingInput
-from modules.accounting.service import AccountingError
+from modules.accounting.service import (
+    FOREIGN_PERIOD_EXPENSE_PREFIX,
+    FOREIGN_PERIOD_EXPENSE_RULE,
+    AccountingError,
+)
 
 
 class ExcludedCost(Input):
@@ -20,7 +24,7 @@ class ExcludedCost(Input):
 
 class ExpenseAccounts(Input):
     settlement_account: Code
-    excluded_costs: list[ExcludedCost] = Field(default_factory=list, max_length=100)
+    excluded_costs: list[ExcludedCost] = Field(default_factory=list, max_length=999)
 
 
 def candidate(calculated, accounts: ExpenseAccounts):
@@ -86,13 +90,21 @@ def _candidate(calculated, accounts: ExpenseAccounts, *, material):
     source_amount_byn = Decimal(calculated.get("source_amount_byn", document["amount"]))
     if sum(Fraction(line.amount) for line in lines) != Fraction(source_amount_byn):
         raise AccountingError("Candidate must cover the complete source liability")
+    rule = "late-cost-fx-v1" if document["currency"] != "BYN" else "late-cost-byn-v1"
+    denomination = {}
+    if document.get("expense_scope") == "period" and document["currency"] != "BYN":
+        rule = FOREIGN_PERIOD_EXPENSE_RULE
+        denomination = {**calculated["conversion"], "original_amount": document["amount"]}
+        position = f"{FOREIGN_PERIOD_EXPENSE_PREFIX}{calculated['expense_id']}:{calculated['source_version']}"
+        settlement = {**settlement, "settlement_document_number": document["invoice_reference"],
+                      "settlement_document": position, "supplier_fx_expense_origin_id": str(calculated["expense_id"])}
     lines.append(LineInput(account=accounts.settlement_account, side="credit",
-                           amount=source_amount_byn, dimensions=settlement))
+                           amount=source_amount_byn, dimensions=settlement, **denomination))
     return PostingInput(source=f"procurement:additional-expense:{calculated['expense_id']}",
                         source_version=calculated["source_version"], operation="inventory_late_cost",
                         document_date=document["document_date"], operation_date=document["operation_date"],
                         posting_date=calculated["posting_date"], policy_id=calculated["policy_id"],
-                        rule_version="late-cost-fx-v1" if document["currency"] != "BYN" else "late-cost-byn-v1",
+                        rule_version=rule,
                         explanation=calculated["classification_evidence"], lines=lines)
 
 

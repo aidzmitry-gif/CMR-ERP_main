@@ -5,7 +5,7 @@ from modules.accounting.models import Entry, Period
 from tests.accounting.test_closing_policy import policy_body
 
 
-async def setup_policy(client, book, year_end=12, opening="include", normative_verified=False):
+async def setup_policy(client, book, year_end=12, opening="include", normative_verified=False, *, effective_from=None):
     prefix = f"/accounting/organizations/{book[0]}"
     for code, category, dimensions in [("701", "income", ["department"]), ("702", "expense", []),
                                        ("703", "income", ["department"]), ("704", "equity", [])]:
@@ -14,6 +14,8 @@ async def setup_policy(client, book, year_end=12, opening="include", normative_v
             currency_tracking=False, quantity_tracking=False, cash=False, normative_ref="Synthetic only"))
         assert response.status_code == 201, response.text
     body = policy_body()
+    if effective_from is not None:
+        body["effective_from"] = effective_from
     body["normative_verified"] = normative_verified
     body["financial_closing"].update(monthly_accounts=["701", "702"], result_account="703",
         retained_earnings_account="704", year_end_month=year_end, opening_balance_treatment=opening)

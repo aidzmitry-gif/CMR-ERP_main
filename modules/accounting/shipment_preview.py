@@ -8,18 +8,20 @@ from decimal import Decimal, localcontext
 from typing import Literal
 
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import select, text
 
-from modules.accounting import inventory_cost, sales, service
+from modules.accounting import sales, service
 from modules.accounting.models import Entry, Line, Policy, SourceControl
 from modules.accounting.schemas import (
     Code,
     Input,
     InventoryIssuePreviewInput,
     LineInput,
+    Money,
     PostingInput,
     Quantity,
 )
+from modules.sales.models import DealDocument
 
 
 class Allocation(Input):
@@ -50,6 +52,35 @@ class ShipmentPlanInput(Input):
     commercial_lines: list[CommercialLine] = Field(min_length=1, max_length=1000)
 
 
+class FrozenCommercialLine(CommercialLine):
+    vat_amount: Money
+
+
+class FrozenShipmentPlan(ShipmentPlanInput):
+    """Internal only. The ledger independently derives these amounts from stored sources."""
+
+    vat_rounding: Literal["frozen_invoice_cumulative_gross_v1"]
+    commercial_lines: list[FrozenCommercialLine] = Field(min_length=1, max_length=1000)
+
+
+async def _verify_frozen_commercial(session, org_id, act_id, commercial):
+    if session.bind.dialect.name != "postgresql":
+        raise service.AccountingError("Frozen shipment posting requires PostgreSQL source verification")
+    rows = (await session.execute(text("""
+        SELECT line_no, net_byn, vat_byn, gross_byn, vat_rate
+        FROM accounting.frozen_shipment_commercial(:organization_id, :act_id)
+    """), {"organization_id": org_id, "act_id": act_id})).all()
+    actual = {row.line_no: (row.net_byn, row.vat_byn, row.gross_byn, row.vat_rate) for row in rows}
+    expected = {n: (row.net_amount, row.vat_amount, row.net_amount + row.vat_amount, row.vat_rate)
+                for n, row in commercial.items()}
+    if actual != expected:
+        raise service.AccountingError("Shipment amounts differ from the exact amounts of the issued invoice")
+
+
+class ShipmentBasisConfirm(Input):
+    expected_basis_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class ShipmentConfirmInput(ShipmentPlanInput):
     expected_basis_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
@@ -58,12 +89,44 @@ def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurement=None):
+def shipment_cost_shares(cents: int, quantities: list[Decimal]) -> list[int]:
+    """Split one rounded lot cost in the order of the physical allocation."""
+    units = [int(quantity * 1_000_000) for quantity in quantities]
+    total = sum(units)
+    cumulative = assigned = 0
+    shares = []
+    for quantity in units:
+        cumulative += quantity
+        target = cents * cumulative // total
+        shares.append(target - assigned)
+        assigned = target
+    return shares
+
+
+def shipment_cost_groups(allocations: list[Allocation], shares: list[int]):
+    """Group the physical shares by the exact expense account and dimensions."""
+    groups = {}
+    for allocation, share in zip(allocations, shares, strict=True):
+        key = allocation.expense_account, canonical(allocation.expense_dimensions)
+        group = groups.setdefault(key, {
+            "cents": 0, "quantity": Decimal(0), "dimensions": allocation.expense_dimensions,
+        })
+        group["cents"] += share
+        group["quantity"] += allocation.quantity
+    return groups
+
+
+async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurement=None, quantity_origins=None):
     """receipt must come from WMS act_result after source authorization, never HTTP JSON."""
     await service.lock_organization(session, org_id)
     snap = receipt["snapshot"]
     if receipt["digest"] != data.expected_act_digest or snap["organization_id"] != org_id:
         raise service.AccountingError("Physical shipment identity changed")
+    currency = await session.scalar(select(DealDocument.snapshot_json["currency"].as_string()).where(
+        DealDocument.id == snap["document_id"], DealDocument.kind == "invoice",
+    ))
+    if currency not in {None, "BYN"}:
+        raise service.AccountingError("Для валютного счёта нужен отдельный расчёт отгрузки и зачёт аванса")
     linked_manual_sale = await session.scalar(select(Entry.id).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == org_id,
         Entry.operation == "inventory_sale",
@@ -101,6 +164,9 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
         raise service.AccountingError(
             "Commercial treatment must cover every invoice line exactly once"
         )
+    frozen = isinstance(data, FrozenShipmentPlan)
+    if frozen:
+        await _verify_frozen_commercial(session, org_id, receipt["act_id"], commercial)
     allocations = sorted(data.allocations, key=lambda row: canonical(row.model_dump(mode="json")))
     if len(
         {canonical(row.model_dump(mode="json", exclude={"quantity"})) for row in allocations}
@@ -163,50 +229,60 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
         blocks, costs, mapping = [], [], []
         for (account, warehouse, sku, lot), items in sorted(buckets.items()):
             quantity = sum((a.quantity for a in items), Decimal(0))
-            cost = await inventory_cost.preview_issue(
-                session,
-                org_id,
-                InventoryIssuePreviewInput(
-                    policy_id=data.policy_id,
-                    posting_date=data.posting_date,
-                    account=account,
-                    warehouse=warehouse,
-                    sku=sku,
-                    lot=lot,
-                    quantity=quantity,
-                ),
-                procurement=procurement,
+            if frozen:
+                warehouse_quantity = quantity.quantize(Decimal("0.01"))
+                if warehouse_quantity == quantity:
+                    # A distribution can carry more decimal places than the confirmed WMS lot.
+                    quantity = warehouse_quantity
+            from modules.accounting.shipment_source_cost import (
+                physical_lot_cost,
+                quantity_return_shipment_cost,
             )
+
+            proof = (quantity_origins or {}).get((account, warehouse, sku, lot))
+            returned = proof is not None and proof.get("kind") == "quantity_customer_return"
+            if returned:
+                cost = await quantity_return_shipment_cost(session, org_id, receipt["act_id"],
+                                                           proof["admission_line_id"], quantity)
+                if (cost is None or cost["return_quantity_origin"] != proof or cost["account"] != account
+                        or cost["inventory_dimensions"] != {"warehouse": warehouse, "sku": sku, "lot": lot}
+                        or cost["policy_id"] != data.policy_id or cost["posting_date"] != data.posting_date.isoformat()):
+                    raise service.AccountingError("Shipment return lot evidence has changed")
+            else:
+                cost = await physical_lot_cost(
+                    session,
+                    org_id,
+                    InventoryIssuePreviewInput(
+                        policy_id=data.policy_id,
+                        posting_date=data.posting_date,
+                        account=account,
+                        warehouse=warehouse,
+                        sku=sku,
+                        lot=lot,
+                        quantity=quantity,
+                    ),
+                    procurement=procurement,
+                    allow_fifo=True,
+                )
             cents = int(Decimal(cost["issue_cost_byn"]) * 100)
-            if cents <= 0:
+            if cents < 0 or (cents == 0 and (not frozen or proof is None)):
                 raise service.AccountingError(
                     "Zero-cost shipment bucket requires a separate accounting rule"
                 )
-            total_units = int(quantity * 1000000)
-            cumulative, assigned = 0, 0
-            groups = {}
-            for allocation in items:
-                cumulative += int(allocation.quantity * 1000000)
-                target = cents * cumulative // total_units
-                share = target - assigned
-                assigned = target
+            shares = shipment_cost_shares(cents, [item.quantity for item in items])
+            for allocation, share in zip(items, shares, strict=True):
                 mapping.append(
                     {
                         **allocation.model_dump(mode="json"),
                         "cost_byn": format(Decimal(share) / 100, ".2f"),
                     }
                 )
-                key = (allocation.expense_account, canonical(allocation.expense_dimensions))
-                group = groups.setdefault(
-                    key,
-                    {
-                        "cents": 0,
-                        "quantity": Decimal(0),
-                        "dimensions": allocation.expense_dimensions,
-                    },
-                )
-                group["cents"] += share
-                group["quantity"] += allocation.quantity
+            if not cents:
+                if not returned:
+                    cost["quantity_origin"] = proof
+                costs.append(cost)
+                continue
+            groups = shipment_cost_groups(items, shares)
             positive = [(key, group) for key, group in sorted(groups.items()) if group["cents"]]
             zero_quantity = sum(
                 (group["quantity"] for group in groups.values() if not group["cents"]), Decimal(0)
@@ -244,8 +320,9 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
                 raise service.AccountingError(
                     "Buyer settlement must reference the exact shipment invoice"
                 )
-            lines, vat, gross = sales.commercial_lines(row)
-            blocks.append(lines)
+            lines, vat, gross = sales.commercial_lines(row, frozen_vat=row.vat_amount if frozen else None)
+            if lines:
+                blocks.append(lines)
             net += row.net_amount
             vat_total += vat
             gross_total += gross

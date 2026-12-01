@@ -5,7 +5,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BeforeValidator, Field, model_validator
+from pydantic import BeforeValidator, Field, StringConstraints, model_validator
 
 from modules.accounting.schemas import Input
 
@@ -20,8 +20,22 @@ def decimal_string(value):
 
 
 Amount = Annotated[str, BeforeValidator(decimal_string)]
+
+
+def signed_decimal_string(value):
+    if isinstance(value, str) and value.startswith("-"):
+        amount = decimal_string(value[1:])
+        if amount == "0.00":
+            raise ValueError("Use 0.00 for zero")
+        return "-" + amount
+    return decimal_string(value)
+
+
+SignedAmount = Annotated[str, BeforeValidator(signed_decimal_string)]
 Id = Annotated[int, Field(gt=0, strict=True)]
 Code = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+AnalysisBasis = Literal["cash", "accrual", "bdr", "bdds"]
+BudgetBasis = AnalysisBasis | Literal["limit"]
 
 
 class Command(Input):
@@ -32,7 +46,7 @@ class Command(Input):
 
 class CatalogCommand(Command):
     action: Literal[
-        "template", "create_group", "create_article", "archive_group", "archive_article"
+        "template", "income_template", "cashflow_template", "create_group", "create_article", "archive_group", "archive_article"
     ]
     code: Code | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
@@ -43,6 +57,8 @@ class CatalogCommand(Command):
     def fields_for_action(self):
         expected = {
             "template": set(),
+            "income_template": set(),
+            "cashflow_template": set(),
             "create_group": {"code", "title"},
             "create_article": {"code", "title", "group_id"},
             "archive_group": {"target_id"},
@@ -61,17 +77,25 @@ class BudgetLine(Input):
     months: list[Amount | None] = Field(min_length=12, max_length=12)
 
 
+class CashflowBudgetLine(BudgetLine):
+    months: list[SignedAmount | None] = Field(min_length=12, max_length=12)
+
+
 class BudgetCommand(Command):
     year: int = Field(ge=2000, le=2100, strict=True)
     currency: Literal["BYN"]
-    basis: Literal["cash", "accrual"]
+    basis: BudgetBasis
     expected_catalog_revision: int = Field(ge=0, strict=True)
-    lines: list[BudgetLine] = Field(min_length=1, max_length=300)
+    lines: list[BudgetLine | CashflowBudgetLine] = Field(min_length=1, max_length=300)
 
     @model_validator(mode="after")
     def distinct_articles(self):
         if len({v.article_id for v in self.lines}) != len(self.lines):
             raise ValueError("Duplicate article")
+        if self.basis != "bdds" and any(
+            cell is not None and cell.startswith("-") for row in self.lines for cell in row.months
+        ):
+            raise ValueError("Only the cash flow budget accepts negative amounts")
         self.lines.sort(key=lambda row: row.article_id)
         return self
 
@@ -83,6 +107,70 @@ class BudgetApprovalCommand(Input):
     budget_id: Id
     expected_revision: int = Field(gt=0, strict=True)
     evidence: str = Field(min_length=1, max_length=1000)
+
+
+ScenarioBasis = Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=250)]
+ScenarioAmount = Annotated[Amount, Field(max_length=14)]
+
+
+class ShipmentAssumption(Input):
+    id: UUID
+    kind: Literal["shipment"]
+    accrual_date: date
+    evidence: ScenarioBasis
+    revenue: ScenarioAmount
+    cost: ScenarioAmount
+
+
+class ExpenseAssumption(Input):
+    id: UUID
+    kind: Literal["expense"]
+    accrual_date: date
+    evidence: ScenarioBasis
+    amount: ScenarioAmount
+
+
+class AccrualScenario(Input):
+    period: str = Field(pattern=r"^(20[0-9]{2}|2100)-(0[1-9]|1[0-2]|Q[1-4])$")
+    revision: Id | None = None
+    baseline_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    assumptions: list[Annotated[ShipmentAssumption | ExpenseAssumption, Field(discriminator="kind")]] = Field(
+        min_length=1, max_length=100,
+    )
+
+    @model_validator(mode="after")
+    def distinct_assumptions(self):
+        if len({row.id for row in self.assumptions}) != len(self.assumptions):
+            raise ValueError("Duplicate accrual assumption")
+        return self
+
+
+class ProcurementReserve(Input):
+    action: Literal["reserve"]
+    request_key: UUID
+    expected_revision: int = Field(ge=0, strict=True)
+    expected_request_amount: Amount
+    currency: Literal["BYN"]
+    article_id: Id
+    cash_on: date
+    exception_reason: ScenarioBasis | None = None
+    expected_available: SignedAmount | None = None
+
+    @model_validator(mode="after")
+    def complete_exception(self):
+        if (self.exception_reason is None) != (self.expected_available is None):
+            raise ValueError("An exception requires both the reason and the expected available amount")
+        return self
+
+
+class ProcurementRelease(Input):
+    action: Literal["release"]
+    request_key: UUID
+    expected_revision: Id
+    reason: ScenarioBasis
+
+
+ProcurementReservationCommand = Annotated[ProcurementReserve | ProcurementRelease, Field(discriminator="action")]
 
 
 class ExpenseAttributionPreview(Input):

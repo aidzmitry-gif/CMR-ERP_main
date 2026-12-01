@@ -7,7 +7,7 @@ No caller-supplied warehouse receipt is accepted by a public endpoint.
 import hashlib
 import json
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 
 from modules.accounting import service, shipment_preview
 from modules.accounting.models import Entry, Line, ShipmentAccountingReceipt, SourceControl
@@ -23,6 +23,12 @@ async def verify_saved(session, saved):
         "mapping": saved.snapshot["mapping"],
         "commercial": saved.snapshot["commercial"],
     }
+    if saved.command.get("format") == "fx-shipment-v1":
+        basis = saved.snapshot["fx_basis"]
+        reviewed_pages = [{key: value for key, value in page.items() if key != "entry_id"}
+                          for page in saved.snapshot["pages"]]
+        if reviewed_pages != basis["journal_pages"]:
+            raise service.AccountingError("Foreign shipment reviewed pages changed")
     checksum = hashlib.sha256(shipment_preview.canonical(basis).encode()).hexdigest()
     if checksum != saved.basis_digest or saved.snapshot["act"]["digest"] != saved.act_digest:
         raise service.AccountingError("Shipment receipt calculation evidence changed")
@@ -33,7 +39,10 @@ async def verify_saved(session, saved):
         await session.scalars(
             select(Entry.id).where(
                 Entry.organization_id == saved.organization_id,
-                or_(Entry.source == saved.source, Entry.source.startswith(saved.source + ":part:")),
+                or_(
+                    Entry.source == saved.source,
+                    func.substr(Entry.source, 1, len(saved.source + ":part:")) == saved.source + ":part:",
+                ),
             )
         )
     ).all()
@@ -84,7 +93,8 @@ async def verify_saved(session, saved):
     return saved
 
 
-async def confirm(session, org_id, receipt, data, expected_basis_digest, actor, event_bus=None, *, procurement=None):
+async def confirm(session, org_id, receipt, data, expected_basis_digest, actor, event_bus=None, *, procurement=None,
+                  quantity_origins=None):
     """Post a verified act; the authorized caller owns the transaction boundary."""
     await service.lock_organization(session, org_id)
     source = f"wms:physical-shipment:{org_id}:{receipt['source_key']}"
@@ -108,14 +118,20 @@ async def confirm(session, org_id, receipt, data, expected_basis_digest, actor, 
         ):
             raise service.AccountingError("Shipment already posted with different content")
         return await verify_saved(session, saved)
-    plan = await shipment_preview.prepare(session, org_id, receipt, data, procurement=procurement)
+    plan = await shipment_preview.prepare(
+        session, org_id, receipt, data, procurement=procurement,
+        **({"quantity_origins": quantity_origins} if quantity_origins else {}),
+    )
     if plan["basis_digest"] != expected_basis_digest:
         raise service.AccountingError("Shipment cost basis changed; preview again")
     # Reject orphan pages rather than adopting earlier, partially posted operations.
     if await session.scalar(
         select(Entry.id).where(
             Entry.organization_id == org_id,
-            or_(Entry.source == source, Entry.source.startswith(source + ":part:")),
+            or_(
+                Entry.source == source,
+                func.substr(Entry.source, 1, len(source + ":part:")) == source + ":part:",
+            ),
         )
     ):
         raise service.AccountingError("Shipment already has entries without a complete receipt")

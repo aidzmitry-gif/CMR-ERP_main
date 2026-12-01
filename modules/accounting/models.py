@@ -21,6 +21,7 @@ from sqlalchemy import (
     event,
     func,
 )
+from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core.db.base import Base
@@ -943,6 +944,21 @@ class FinancialReopenReceipt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class FinancialQuarterCloseReceipt(Base):
+    """Reviewed quarterly command and the resulting monthly receipts and totals."""
+    __tablename__ = "financial_quarter_close_receipt"
+    __table_args__ = (UniqueConstraint("organization_id", "request_key"), {"schema": "accounting"})
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("accounting.organization.id"))
+    request_key: Mapped[str] = mapped_column(String(36))
+    quarter: Mapped[str] = mapped_column(String(7))
+    command: Mapped[dict] = mapped_column(JSON)
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    actor: Mapped[str] = mapped_column(String(200))
+    digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class FinancialReopenItem(Base):
     __tablename__ = "financial_reopen_item"
     __table_args__ = (
@@ -1228,7 +1244,11 @@ class InputVatRegisterEntry(Base):
     __tablename__ = 'input_vat_register_entry'
     __table_args__ = (
         UniqueConstraint('organization_id', 'request_key', name='uq_input_vat_register_request'),
-        UniqueConstraint('organization_id', 'entry_id', 'line_id', name='uq_input_vat_register_line'),
+        Index('ix_input_vat_register_line_org', 'line_id', 'organization_id'),
+        Index('uq_input_vat_register_initial', 'organization_id', 'entry_id', 'line_id',
+              unique=True, postgresql_where=sql_text('finalizes_id IS NULL'),
+              sqlite_where=sql_text('finalizes_id IS NULL')),
+        UniqueConstraint('finalizes_id', name='uq_input_vat_register_finalization'),
         CheckConstraint('source_version > 0', name='input_vat_register_source_version_positive'),
         CheckConstraint(
             "deduction_status IN ('not_assessed','pending','eligible','not_eligible')",
@@ -1241,10 +1261,14 @@ class InputVatRegisterEntry(Base):
         {'schema': 'accounting'},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
+    finalizes_id: Mapped[int | None] = mapped_column(
+        ForeignKey('accounting.input_vat_register_entry.id', name='fk_input_vat_register_finalizes'),
+        nullable=True,
+    )
     organization_id: Mapped[int] = mapped_column(ForeignKey('accounting.organization.id'), index=True)
     request_key: Mapped[str] = mapped_column(String(36))
     entry_id: Mapped[int] = mapped_column(ForeignKey('accounting.entry.id'), index=True)
-    line_id: Mapped[int] = mapped_column(ForeignKey('accounting.line.id'), index=True)
+    line_id: Mapped[int] = mapped_column(ForeignKey('accounting.line.id'))
     source: Mapped[str] = mapped_column(String(160))
     source_version: Mapped[int] = mapped_column(Integer)
     entry_digest: Mapped[str] = mapped_column(String(64))
@@ -1266,11 +1290,14 @@ class InputVatRegisterEntry(Base):
 
 
 class OutputVatRegisterEntry(Base):
-    """Immutable evidence for one posted accrued-output-VAT line."""
+    """Immutable initial and final evidence for a posted accrued-output-VAT line."""
     __tablename__ = 'output_vat_register_entry'
     __table_args__ = (
         UniqueConstraint('organization_id', 'request_key', name='uq_output_vat_register_request'),
-        UniqueConstraint('organization_id', 'entry_id', 'line_id', name='uq_output_vat_register_line'),
+        Index('uq_output_vat_register_initial', 'organization_id', 'entry_id', 'line_id',
+              unique=True, postgresql_where=sql_text('finalizes_id IS NULL'),
+              sqlite_where=sql_text('finalizes_id IS NULL')),
+        UniqueConstraint('finalizes_id', name='uq_output_vat_register_finalization'),
         CheckConstraint('source_version > 0', name='output_vat_register_source_version_positive'),
         CheckConstraint(
             "tax_treatment IN ('not_assessed','pending','standard','zero_export','exempt','not_subject')",
@@ -1283,6 +1310,10 @@ class OutputVatRegisterEntry(Base):
         {'schema': 'accounting'},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
+    finalizes_id: Mapped[int | None] = mapped_column(
+        ForeignKey('accounting.output_vat_register_entry.id', name='fk_output_vat_register_finalizes'),
+        nullable=True,
+    )
     organization_id: Mapped[int] = mapped_column(ForeignKey('accounting.organization.id'), index=True)
     request_key: Mapped[str] = mapped_column(String(36))
     entry_id: Mapped[int] = mapped_column(ForeignKey('accounting.entry.id'), index=True)
@@ -1486,6 +1517,63 @@ class LateCostReceipt(Base):
     digest: Mapped[str] = mapped_column(String(64))
     actor: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SupplierExpensePaymentTerm(Base):
+    """Append-only contractual due date for an exact posted supplier expense."""
+
+    __tablename__ = "supplier_expense_payment_term"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "request_key", name="uq_supplier_expense_term_request"),
+        UniqueConstraint("expense_entry_id", "revision", name="uq_supplier_expense_term_revision"),
+        CheckConstraint("revision > 0", name="supplier_expense_term_revision_positive"),
+        {"schema": "accounting"},
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("accounting.organization.id"))
+    expense_entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.entry.id"))
+    revision: Mapped[int]
+    request_key: Mapped[str] = mapped_column(String(36))
+    effective_on: Mapped[date]
+    due_on: Mapped[date]
+    evidence: Mapped[str] = mapped_column(String(700))
+    actor: Mapped[str] = mapped_column(String(200))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PeriodExpenseReversal(Base):
+    __tablename__ = "period_expense_reversal"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "request_key", name="uq_period_expense_reversal_request"),
+        {"schema": "accounting"},
+    )
+    entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.entry.id"), primary_key=True)
+    original_entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.late_cost_receipt.entry_id"), unique=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("accounting.organization.id"))
+    request_key: Mapped[str] = mapped_column(String(36))
+    command: Mapped[dict] = mapped_column(JSON)
+    basis: Mapped[dict] = mapped_column(JSON)
+    basis_digest: Mapped[str] = mapped_column(String(64))
+    vat_links: Mapped[list] = mapped_column(JSON)
+
+
+class PeriodExpenseCorrection(Base):
+    """One confirmed replacement of a posted period expense, including any payment transfer."""
+
+    __tablename__ = "period_expense_correction"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "request_key", name="uq_period_expense_correction_request"),
+        {"schema": "accounting"},
+    )
+
+    original_entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.late_cost_receipt.entry_id"), primary_key=True)
+    reversal_entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.period_expense_reversal.entry_id"), unique=True)
+    replacement_entry_id: Mapped[int] = mapped_column(ForeignKey("accounting.late_cost_receipt.entry_id"), unique=True)
+    allocation_entry_id: Mapped[int | None] = mapped_column(ForeignKey("accounting.entry.id"), unique=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("accounting.organization.id"))
+    request_key: Mapped[str] = mapped_column(String(36))
+    basis: Mapped[dict] = mapped_column(JSON)
+    basis_digest: Mapped[str] = mapped_column(String(64))
 
 
 class SettlementOffsetReceipt(Base):

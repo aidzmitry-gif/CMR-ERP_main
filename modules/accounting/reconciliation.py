@@ -75,7 +75,8 @@ def parse_snapshot(raw: bytes):
             ctx.prec = 64
             for offset in (0, 4, 8):
                 opening, debit, credit, closing = values[offset:offset + 4]
-                if debit < 0 or credit < 0 or opening + debit - credit != closing:
+                signed_money = offset == 0 and row[10] == "Нет"
+                if (not signed_money and (debit < 0 or credit < 0)) or opening + debit - credit != closing:
                     raise ValueError("Invalid turnover or closing arithmetic")
         balances[key] = values
     return {"sha256": hashlib.sha256(raw).hexdigest(), "organization_id": meta[1], "from": meta[2], "to": meta[3], "status": meta[4], "pending_documents": int(meta[5]), "balances": balances}

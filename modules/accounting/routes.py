@@ -4,11 +4,11 @@ from __future__ import annotations
 import csv
 from datetime import date
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from sqlalchemy import inspect, or_, select
+from sqlalchemy import inspect, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse
@@ -181,6 +181,7 @@ from modules.accounting.schemas import (
     CatalogAdoptionInput,
     CloseInput,
     FinancialCloseInput,
+    FinancialQuarterCloseInput,
     FinancialReopenConfirmInput,
     FxRevaluationConfirmInput,
     FxRevaluationInput,
@@ -3421,3 +3422,215 @@ async def foreign_trade_register_status(org_id: int, request_key: UUID,
         raise HTTPException(404, "Foreign-trade register outcome not found")
     response.headers["Cache-Control"] = "private, no-store"
     return {**foreign_trade_register.serialize_row(row), "status": "registered", "posted": False}
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-readiness")
+async def quarter_closing_readiness(org_id: int, quarter: str, response: Response, automatic_evidence: bool = False,
+                                    include_cost_review: bool = False,
+                                    ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import readiness
+
+    chief(ctx)
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await readiness(ctx[0], org_id, quarter, automatic_evidence=automatic_evidence,
+                             procurement=getattr(core.services, "procurement_source", None),
+                             sales_source=getattr(core.services, "sales_source", None))
+    result["principal"] = ctx[1]
+    if include_cost_review:
+        from modules.accounting.cost_review_schedule import status_for_quarter
+
+        result["shipment_cost_review"] = await status_for_quarter(
+            ctx[0], org_id, [row["month"] for row in result["months"]],
+            schedule=core.services.config.accounting_cost_review_time,
+        )
+        if automatic_evidence and core.services.config.accounting_onec_cost_intake and result["status"] == "blocked":
+            first_blocked = next((row for row in result["months"] if row["status"] == "blocked"), None)
+            source = result.get("source_document") or (first_blocked or {}).get("source_document")
+            if source and source["kind"] == "onec_sale_cost":
+                # Presentation hint for the approved screen's existing refresh loop.
+                from modules.accounting.onec_cost_intake import is_fixture
+
+                if await is_fixture(ctx[0]):
+                    result["automation_pending"] = True
+    return result
+
+
+async def require_quarter_closing_schema(session):
+    if session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("""
+        SELECT EXISTS(SELECT 1 FROM pg_trigger
+            WHERE tgrelid=to_regclass('accounting.financial_quarter_close_receipt')
+              AND tgname='verify_quarter_close_receipt' AND tgdeferrable AND tgenabled IN ('O','A'))
+    """)):
+        raise HTTPException(503, "Для закрытия квартала обновите схему бухгалтерии.")
+
+
+@router.post("/organizations/{org_id}/quarters/{quarter}/financial-closing-fx-requests")
+async def quarter_closing_fx_requests(org_id: int, quarter: str, response: Response,
+                                     ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import request_fx_quotes
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    response.headers["Cache-Control"] = "private, no-store"
+    return await request_fx_quotes(ctx[0], org_id, quarter,
+                                   procurement=getattr(core.services, "procurement_source", None),
+                                   sales_source=getattr(core.services, "sales_source", None))
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history")
+async def quarter_closing_history(org_id: int, quarter: str, response: Response, ctx=Depends(member)):
+    from modules.accounting.quarter_closing import QuarterReceiptIntegrityError, history
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        saved = await history(ctx[0], org_id, quarter)
+    except QuarterReceiptIntegrityError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    response.headers.update(headers)
+    return saved
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history/{receipt_id}/report")
+async def quarter_closing_saved_report(org_id: int, quarter: str, receipt_id: int, response: Response,
+                                       ctx=Depends(member)):
+    from modules.accounting.quarter_closing import saved_report
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    try:
+        report = await saved_report(ctx[0], org_id, quarter, receipt_id)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if report is None:
+        raise HTTPException(404, "Протокол закрытия квартала не найден.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return report
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-history/{receipt_id}/report/onec-sale-cost/{document}/{entry_id}")
+async def quarter_onec_sale_cost_source(org_id: int, quarter: str, receipt_id: int, document: UUID, entry_id: int,
+                                       digest: str, response: Response, ctx=Depends(member)):
+    from modules.accounting.onec_sale_cost import PREFIX, source_evidence
+    from modules.accounting.quarter_closing import saved_report
+
+    chief(ctx)
+    await require_quarter_closing_schema(ctx[0])
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        report = await saved_report(ctx[0], org_id, quarter, receipt_id)
+        if report is None:
+            raise HTTPException(404, "Протокол закрытия квартала не найден.", headers=headers)
+        if report["digest"] != digest:
+            raise service.AccountingError("Изменилась контрольная сумма сохранённого отчёта.")
+        rows = [row for row in report["report"].get("onec_sales", [])
+                if row["source"] == PREFIX + str(document) and row["entry_id"] == entry_id]
+        if len(rows) != 1:
+            raise HTTPException(404, "Реализация 1С в этом протоколе не найдена.", headers=headers)
+        source = await source_evidence(ctx[0], org_id, document, archived=rows[0])
+        if source is None:
+            raise service.AccountingError("Основание реализации 1С для сохранённого отчёта недоступно.")
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    response.headers.update(headers)
+    return {**source, "quarter": report["quarter"], "receipt_id": report["receipt_id"], "digest": report["digest"]}
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/financial-closing-status/{request_key}")
+async def quarter_closing_status(org_id: int, quarter: str, request_key: UUID, response: Response, ctx=Depends(member)):
+    from modules.accounting.quarter_closing import QuarterReceiptIntegrityError, receipt_by_request
+
+    chief(ctx)
+    session, actor, _ = ctx
+    await require_quarter_closing_schema(session)
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        saved = await receipt_by_request(session, org_id, quarter, str(request_key), actor)
+    except QuarterReceiptIntegrityError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    if saved is None:
+        raise HTTPException(404, "Результат команды закрытия квартала не найден.", headers=headers)
+    response.headers.update(headers)
+    return saved
+
+
+@router.post("/organizations/{org_id}/quarters/{quarter}/financial-closing-confirm", status_code=201)
+async def quarter_closing_confirm(org_id: int, quarter: str, data: FinancialQuarterCloseInput,
+                                  response: Response,
+                                  expected_principal: Annotated[str | None, Header(alias="X-Expected-Principal", min_length=1)] = None,
+                                  ctx=Depends(member), core=Depends(get_core)):
+    from modules.accounting.quarter_closing import confirm, receipt_is_active, result
+
+    chief(ctx)
+    session, actor, _ = ctx
+    headers = {"Cache-Control": "private, no-store"}
+    if expected_principal is not None and expected_principal != actor:
+        raise HTTPException(409, "Пользователь изменился. Проверьте готовность квартала заново.", headers=headers)
+    await require_quarter_closing_schema(session)
+    receipt = await confirm(session, org_id, quarter, data, actor, core.services.event_bus,
+                            procurement=getattr(core.services, "procurement_source", None),
+                            sales_source=getattr(core.services, "sales_source", None))
+    response.headers.update(headers)
+    return {**result(receipt), "active": await receipt_is_active(session, receipt)}
+
+
+async def _is_scoped_director(session, user, book_role):
+    if book_role != "chief":
+        return False
+    try:
+        if user.keycloak_user_id:
+            user = await resolve_effective_oidc_user(user, session)
+        elif get_settings().auth_mode == "dev":
+            user = await resolve_effective_dev_user(user, session)
+    except EffectiveIdentityLookupError as exc:
+        raise HTTPException(403, "Роль директора не подтверждена.") from exc
+    return bool(set(user.roles).intersection({"director", "Директор"}))
+
+
+async def _verified_return_shipment_document(session, org_id, key, core, *, include_batches=False):
+    """Connect the verified shipment with its issued invoice for preparation."""
+    from modules.accounting import shipment_source_valuation
+
+    result = await verified_shipment_source(session, org_id, key, core)
+    invoice = await shipment_document_drafts.verified_shipment_invoice(
+        session, org_id, result["receipt"], include_contract=include_batches,
+    )
+    batches = {}
+    commercial = None
+    if include_batches:
+        wms = getattr(core.services, "wms_reservations", None)
+        source_batches = getattr(wms, "accounting_shipment_document_batches", None)
+        if callable(source_batches):
+            batches = await source_batches(session, org_id, result["receipt"])
+        prior_lines = getattr(wms, "accounting_shipment_prior_lines", None)
+        if callable(prior_lines) and invoice.get("source_invoice_amount") is not None:
+            try:
+                earlier = await prior_lines(session, org_id, result["receipt"])
+                commercial = shipment_source_valuation.calculate({
+                    "lines": invoice["source_invoice_lines"].values(),
+                    "amount": invoice["source_invoice_amount"], "currency": invoice["source_invoice_currency"],
+                }, result["receipt"]["snapshot"]["lines"], earlier)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+    return {
+        **result,
+        "receipt": {**result["receipt"], **invoice, "source_batches": batches, "source_commercial": commercial},
+    }
+
+
+async def _shipment_return_context(org_id, key, ctx, core, cost_as_of=None):
+    from modules.accounting import shipment_return_basis
+
+    session, _, role = ctx
+    if role == "reader":
+        raise HTTPException(403, "Accounting editor access required")
+    document = await _verified_return_shipment_document(session, org_id, key, core, include_batches=True)
+    try:
+        basis = await shipment_return_basis.original_basis(
+            session, org_id, document["receipt"], cost_as_of=cost_as_of, core=core,
+        )
+        return document, basis
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
+        raise HTTPException(409, str(exc) if isinstance(exc, service.AccountingError)
+                            else "Не удалось подтвердить исходный акт и его проводки.") from exc

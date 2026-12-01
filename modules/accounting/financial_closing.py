@@ -17,15 +17,70 @@ from modules.accounting.models import (
     Policy,
 )
 from modules.accounting.schemas import FinancialClosingInput
-from modules.accounting.service import AccountingError, lock_organization
+from modules.accounting.service import (
+    AccountingError,
+    ClosingSourceBlocked,
+    lock_organization,
+    validate_close_sources,
+)
 
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-async def preview(session, org_id, month, *, include_basis=False):
+async def confirmation_issue(session, org_id, plan, *, first_reviewed_month=None, accounting_source_links=False,
+                             plan_monthly_fx=False, sales_source=None, procurement=None, include_automation_state=False):
+    if not plan["normative_verified"]:
+        return {"blocker": "Главному бухгалтеру нужно подтвердить нормативную основу учётной политики."}
+    try:
+        await validate_close_sources(session, org_id, plan["month"], first_reviewed_month=first_reviewed_month,
+                                     plan_monthly_fx=plan_monthly_fx)
+    except ClosingSourceBlocked as exc:
+        source = exc.source_document
+        blocker = exc.message
+        automation_pending = False
+        if accounting_source_links and source and source["kind"] == "additional_expense":
+            from modules.accounting.additional_expense_auto_post import registration_status
+
+            source = {**source, "detail_path": (
+                f"/accounting/organizations/{org_id}/additional-expenses/{source['id']}/source/{source['version']}"
+            )}
+            automation = await registration_status(session, org_id, source["id"], source["version"],
+                                                   require_evidence=True, procurement=procurement)
+            if automation and automation["state"] == "queued":
+                automation_pending = True
+                blocker = (f"Дополнительный расход № {source['id']} за {source['month']} в очереди на проведение. "
+                           "Дождитесь результата автоматической обработки.")
+            elif automation and automation["reason"]:
+                automation_pending = automation.get("rate_pending") is True
+                blocker = f"{blocker} {automation['reason']}"
+        if source and source["kind"] == "physical_shipment" and source["version"] == 1:
+            from modules.accounting.shipment_auto_post import automation_for_closing
+
+            automation = await automation_for_closing(session, org_id, source["source_key"], sales_source=sales_source)
+            automation_pending = bool(automation and automation["state"] in {"queued", "awaiting_quote", "awaiting_sales_package"})
+            if automation and automation["state"] == "queued":
+                followup = ("Статус обновится автоматически." if include_automation_state
+                            else "Повторите проверку после автоматической обработки.")
+                blocker = f"Отгрузка за {source['month']} в очереди на проведение. {followup}"
+            elif automation and automation["state"] == "awaiting_quote":
+                blocker = (f"Ожидается курс НБРБ {automation['currency']} на {automation['rate_date']:%d.%m.%Y}. "
+                           "Отгрузка проведётся автоматически после получения курса.")
+            elif automation and automation["state"] == "awaiting_sales_package":
+                blocker = (f"По счёту № {automation['invoice_number']} нужен пакет договора и счёта. "
+                           "После подготовки пакета в карточке сделки ERP повторит проведение отгрузки.")
+        return {"blocker": blocker, **({"source_document": source} if source else {}),
+                **({"automation_pending": True} if include_automation_state and automation_pending else {}),
+                **({"blocking_month": exc.blocking_month} if exc.blocking_month else {})}
+    except AccountingError as exc:
+        return {"blocker": str(exc)}
+    return None
+
+
+async def preview(session, org_id, month, *, include_basis=False, projected_fx=None, projected_fx_scopes=()):
     from modules.accounting.closing_commands import authenticated_entries
+    from modules.accounting.fx_revaluation import closing_review
 
     org = await lock_organization(session, org_id)
     technical = await authenticated_entries(session, org_id)
@@ -119,4 +174,10 @@ async def preview(session, org_id, month, *, include_basis=False):
         "confirmation_available": False, "status": "preview_only"}
     if include_basis:
         result["basis"] = basis
+    fx_valuation = await closing_review(session, org_id, month, projected=projected_fx,
+                                        projected_scopes=projected_fx_scopes)
+    if fx_valuation is not None:
+        result["fx_valuation"] = fx_valuation
+        if "receipts" in fx_valuation:
+            result["fx_valuation_digest"] = hashlib.sha256(canonical(fx_valuation).encode()).hexdigest()
     return result

@@ -9,8 +9,9 @@ from decimal import Decimal
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
+from core.domain.reference import Currency
 from core.services.bank_statement import BankStatementLine
-from modules.accounting import service
+from modules.accounting import bank_account_mapping, service
 from modules.accounting.bank_import import _digest
 from modules.accounting.models import Period, SourceBinding
 from modules.finance.models import BankTransaction
@@ -23,8 +24,8 @@ class StatementImportInput(BaseModel):
 
 
 def source_values(line: BankStatementLine) -> dict:
-    if line.currency != "BYN":
-        raise service.AccountingError("Full-statement ingestion currently requires BYN; FX policy is not configured")
+    if line.currency not in {"BYN", "USD", "EUR"}:
+        raise service.AccountingError("Full-statement ingestion supports BYN, USD and EUR")
     amount = Decimal(line.amount)
     if amount > Decimal("999999999999.99") or amount != amount.quantize(Decimal("0.01")):
         raise service.AccountingError("Bank amount exceeds storage precision; rounding is not allowed")
@@ -87,6 +88,15 @@ async def ingest(session, org_id: int, line: BankStatementLine, *, evidence: str
         Period.month >= line.operation_date[:7],
     ).limit(1)) is not None:
         raise service.AccountingError("Bank source affects a closed period; review reopening before import")
+    if line.currency != "BYN":
+        if await session.scalar(select(Currency.code).where(
+            Currency.code == line.currency, Currency.is_active.is_(True),
+        )) is None:
+            raise service.AccountingError("Foreign statement currency is unknown or inactive")
+        await bank_account_mapping.resolve_fingerprint(
+            session, org_id, provider=line.provider, external_account=line.account_code,
+            currency=line.currency, on=values["occurred_on"],
+        )
     row = BankTransaction(**values, match_status="unmatched")
     session.add(row)
     await session.flush()

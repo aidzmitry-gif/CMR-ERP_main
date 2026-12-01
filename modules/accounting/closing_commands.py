@@ -114,12 +114,20 @@ async def authenticated_entries(session, org_id):
     return certified
 
 
-async def confirm(session, org_id, month, data, actor, event_bus=None):
+async def confirm(session, org_id, month, data, actor, event_bus=None, *, quarter_request_key=None,
+                  procurement=None, automatic_review=None, depreciation_postings=(), fx_postings=()):
     await service.lock_organization(session, org_id)
     command = {"month": month, **data.model_dump(mode="json")}
+    if quarter_request_key is not None:
+        command["quarter_request_key"] = str(quarter_request_key)
+    if automatic_review is not None:
+        command["automatic_request_digest"] = automatic_review["basis_digest"]
     existing = await session.scalar(select(FinancialCloseReceipt).where(
         FinancialCloseReceipt.organization_id == org_id, FinancialCloseReceipt.request_key == str(data.request_key)))
     if existing:
+        # Include server-derived evidence when comparing with the saved command.
+        if "automatic_late_cost_review_digest" in existing.command:
+            command["automatic_late_cost_review_digest"] = existing.command["automatic_late_cost_review_digest"]
         if existing.command_digest != checksum(command):
             raise service.AccountingError("Financial closing UUID reused with different content")
         await authenticated_entries(session, org_id)
@@ -128,7 +136,22 @@ async def confirm(session, org_id, month, data, actor, event_bus=None):
     if plan["basis_digest"] != data.expected_basis_digest:
         raise service.AccountingError("Financial closing basis changed; calculate and review again")
     # Validate all user-reviewed controls before writing either technical entry.
-    await service.validate_close_period(session, org_id, month, data)
+    _, _, controls = await service.validate_close_period(session, org_id, month, data)
+    if plan.get("fx_valuation_digest") != data.expected_fx_valuation_digest:
+        raise service.AccountingError("Подтверждение валютной переоценки изменилось. Повторите расчёт закрытия.")
+    late_cost_review = None
+    expected_review = data.expected_late_cost_review_digest
+    review_required = any(item["code"] == "inventory_late_cost_provisional" for item in controls["review_items"])
+    if expected_review is not None or review_required:
+        from modules.accounting.late_cost_receipts import review_for_close
+
+        late_cost_review = await review_for_close(session, org_id, month, procurement)
+        if expected_review is not None and late_cost_review["digest"] != expected_review:
+            raise service.AccountingError("Состав расходов изменился. Повторите сверку себестоимости.")
+        if review_required and not late_cost_review["entries"]:
+            raise service.AccountingError("Не найдены подтверждённые расходы для сверки себестоимости.")
+        if expected_review is None:
+            command["automatic_late_cost_review_digest"] = late_cost_review["digest"]
     entries = {}
     for phase in ("monthly", "annual"):
         entries[phase + "_entry_id"] = None
@@ -141,7 +164,11 @@ async def confirm(session, org_id, month, data, actor, event_bus=None):
         expected_generation=period.generation, evidence=data.evidence), actor, financial_transfer=True)
     receipt = FinancialCloseReceipt(organization_id=org_id, request_key=str(data.request_key), month=month,
         command=command, command_digest=checksum(command), actor=actor, **entries,
-        snapshot={"preview": plan, "closed_generation": period.closed_generation, **entries}, digest="")
+        snapshot={"preview": plan, "closed_generation": period.closed_generation, **entries,
+                  **({"automatic_review": automatic_review, "depreciation_postings": depreciation_postings}
+                     if automatic_review is not None else {}),
+                  **({"fx_postings": fx_postings} if fx_postings else {}),
+                  **({"late_cost_review": late_cost_review} if late_cost_review is not None else {})}, digest="")
     receipt.digest = receipt_checksum(receipt)
     session.add(receipt)
     await session.flush()

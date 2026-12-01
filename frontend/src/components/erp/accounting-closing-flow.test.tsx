@@ -2,9 +2,13 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AccountingControls } from "./accounting-controls";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 it("locks month and evidence during uncertain closing while allowing exact retry", async () => {
-  const month = new Date().toISOString().slice(0,7);
+  vi.setSystemTime(new Date("2026-11-30T21:15:00Z"));
+  const month = "2026-12";
   const requests: string[] = [];
   const onChanged = vi.fn();
   const fetcher = vi.fn(async (url: string, options?: RequestInit) => {
@@ -21,6 +25,7 @@ it("locks month and evidence during uncertain closing while allowing exact retry
   });
   vi.stubGlobal("fetch", fetcher);
   render(<AccountingControls org="1" initialSection="periods" onChanged={onChanged} />);
+  expect(screen.getByLabelText("Месяц закрытия")).toHaveValue(month);
   for (const label of ["Полнота документов","Сверка банка","Сверка расчётов","Сверка склада","Себестоимость и затраты","Амортизация","Валютные операции","Налоги","Финансовый результат","Контрольная ОСВ"]) {
     fireEvent.change(await screen.findByLabelText(label), { target: { value: "Checked" } });
   }

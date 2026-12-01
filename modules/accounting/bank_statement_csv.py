@@ -51,6 +51,8 @@ def preview(org_id: int, data: CsvInput):
             try:
                 line = BankStatementLine(**row, provider=data.provider, account_code=data.account_code,
                                          source_kind="file", source_reference=reference)
+                if line.currency != "BYN":
+                    raise service.AccountingError("This CSV template totals BYN only")
                 bank_statement.source_values(line)
                 if line.source_identity in seen:
                     raise service.AccountingError("Repeated operation identity inside CSV")
@@ -75,17 +77,23 @@ def preview(org_id: int, data: CsvInput):
             "lines": [line.model_dump() for line in lines]}
 
 
-async def confirm(session, org_id: int, data: CsvConfirmInput, actor: str):
+async def confirm(session, org_id: int, data: CsvConfirmInput, actor: str, *, on_receipt=None):
     checked = preview(org_id, data)
     if checked["preview_digest"] != data.preview_digest:
         raise service.AccountingError("CSV or import settings changed; preview again")
     if not checked["valid"]:
         raise service.AccountingError("Fix all CSV errors before importing")
     source_ids = []
+    automatic_results = []
     # The caller's transaction is atomic: no successful subset survives a conflict.
     for raw in checked["lines"]:
         row = await bank_statement.ingest(session, org_id, BankStatementLine(**raw),
                                            evidence=data.evidence, actor=actor)
         source_ids.append(row.id)
+        if on_receipt is not None and row.direction == "receipt":
+            outcome = await on_receipt(row.id)
+            if outcome is not None:
+                automatic_results.append({"source_transaction_id": row.id, **outcome})
     return {"organization_id": org_id, "source_transaction_ids": source_ids,
-            "count": len(source_ids), "source_reference": checked["source_reference"]}
+            "count": len(source_ids), "source_reference": checked["source_reference"],
+            **({"automatic_results": automatic_results} if automatic_results else {})}

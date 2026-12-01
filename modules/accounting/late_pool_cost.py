@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from decimal import Decimal
 from uuid import UUID
 
 from pydantic import Field
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from modules.accounting import service
 from modules.accounting.closing_commands import checksum
-from modules.accounting.late_cost_commands import validate_account_roles
+from modules.accounting.late_cost_commands import verify_expense_row_classification
 from modules.accounting.late_cost_pool import preview_expense
 from modules.accounting.late_cost_posting import pool_candidate
 from modules.accounting.late_cost_receipts import PoolLateCostCommand
@@ -108,6 +110,12 @@ async def _store_inventory_value_links(session, package_id, entry, posting, calc
             raise service.AccountingError("V3 pool destination has no posted ledger line")
         actual = actual_lines[expected_index]
         expected_index += 1
+        if destination.get("kind") == "return_inventory":
+            await session.execute(text("""
+                INSERT INTO accounting.return_freight_value_link(package_id,value_line_id,admission_line_id)
+                VALUES (:package,:line,:admission)
+            """), {"package": package_id, "line": actual.id, "admission": destination["admission_line_id"]})
+            continue
         if destination.get("kind") != "inventory":
             continue
         source_entry_id, source_line_id = destination.get("source_entry_id"), destination.get("source_line_id")
@@ -222,7 +230,7 @@ def _verified_preview(saved):
     return preview
 
 
-async def load_package(session, organization_id, entry_id):
+async def load_package(session, organization_id, entry_id, *, for_close=False):
     """Read an immutable V3 package without recosting current source documents."""
     await service.lock_organization(session, organization_id)
     saved = (await session.execute(text("""
@@ -234,8 +242,16 @@ async def load_package(session, organization_id, entry_id):
     if saved is None:
         raise service.AccountingError("Late pool package was not found in this organization")
     preview = _verified_preview(saved)
-    await session.execute(text("SELECT accounting.verify_late_pool_package(:package)"),
-                          {"package": saved["id"]})
+    async with (session.begin_nested() if for_close else nullcontext()):
+        try:
+            await session.execute(text("SELECT accounting.verify_late_pool_package(:package)"),
+                                  {"package": saved["id"]})
+        except DBAPIError as exc:
+            if not for_close or getattr(exc.orig, "sqlstate", None) != "P0001":
+                raise
+            raise service.AccountingError(
+                "Сохранённый расчёт себестоимости не прошёл проверку учётных данных."
+            ) from exc
     links = (await session.execute(text("""
         SELECT output_entry_id, output_revision_id, amount
         FROM accounting.late_pool_output_cost_link
@@ -251,6 +267,12 @@ async def load_package(session, organization_id, entry_id):
     source_version = preview.get("calculation", {}).get("source_version") if isinstance(preview.get("calculation"), dict) else None
     if type(source_version) is not int or source_version <= 0:
         raise service.AccountingError("Late pool package source version is inconsistent")
+    return_links = []
+    if any(row["kind"] == "return_inventory" for row in preview["calculation"]["destinations"]):
+        return_links = (await session.execute(text("""
+            SELECT value_line_id,admission_line_id FROM accounting.return_freight_value_link
+            WHERE package_id=:package ORDER BY value_line_id
+        """), {"package": saved["id"]})).mappings().all()
     return {
         "organization_id": organization_id,
         "expense_id": preview["expense_id"],
@@ -262,6 +284,7 @@ async def load_package(session, organization_id, entry_id):
         "command": saved["command"],
         "preview": preview,
         "posted": True,
+        **({"return_value_links": [dict(row) for row in return_links]} if return_links else {}),
         "output_revisions": [{
             "output_entry_id": row["output_entry_id"],
             "output_revision_id": row["output_revision_id"],
@@ -276,7 +299,8 @@ async def load_package(session, organization_id, entry_id):
 
 
 async def confirm(session, organization_id, expense_id, command: PoolLateCostCommand,
-                  request_key, expected_basis_digest, actor, procurement, event_bus=None, *, expected_digest=None):
+                  request_key, expected_basis_digest, actor, procurement, event_bus=None, *,
+                  expected_digest=None, for_automatic_posting=False):
     """Atomically post the V3 pool ledger entry, output revisions and evidence package."""
     from uuid import uuid5
 
@@ -317,6 +341,8 @@ async def confirm(session, organization_id, expense_id, command: PoolLateCostCom
         raise service.AccountingError("Late pool basis changed; preview again")
     if expected_digest is not None and prepared["posting_digest"] != expected_digest:
         raise service.AccountingError("Late pool posting changed; preview again")
+    if prepared.get("posting_hold"):
+        raise service.AccountingError(prepared["posting_hold"])
     posting = PostingInput.model_validate(prepared["posting"])
     control = await session.scalar(select(SourceControl).where(
         SourceControl.organization_id == organization_id,
@@ -386,20 +412,32 @@ async def confirm(session, organization_id, expense_id, command: PoolLateCostCom
         await session.flush()
         await session.execute(text("SELECT procurement.check_additional_expense(:expense)"),
                               {"expense": expense_id})
-        await session.execute(text("SELECT accounting.verify_late_pool_package(:package)"),
-                              {"package": package_id})
+        try:
+            await session.execute(text("SELECT accounting.verify_late_pool_package(:package)"),
+                                  {"package": package_id})
+        except DBAPIError as exc:
+            if not for_automatic_posting or getattr(exc.orig, "sqlstate", None) != "P0001":
+                raise
+            raise service.AccountingError(
+                "Расчёт себестоимости по акту не прошёл проверку учётных данных."
+            ) from exc
         return entry
 
 
 async def _prepare(session, organization_id, expense_id, command, procurement, *, require_output_selection):
     """Build the server-derived V3 package without creating ledger state."""
+    from modules.accounting.shipment_cost_split import quantity_expense_replay_available
+
     if not isinstance(command, PoolLateCostCommand):
         raise service.AccountingError("A reviewed version 3 pool late-cost command is required")
     await service.lock_organization(session, organization_id)
     calculated = await preview_expense(session, organization_id, expense_id, command.allocation, procurement)
     posting = pool_candidate(calculated, command.accounts)
-    accounts, _ = await service.validate_posting(session, organization_id, posting, late_cost=True)
-    validate_account_roles(posting, accounts, material=True)
+    await service.validate_posting(
+        session, organization_id, posting, late_cost=True, late_cost_account_roles="material",
+    )
+    await verify_expense_row_classification(session, organization_id, calculated["document"], command.accounts,
+                                            posting.posting_date)
     origins = await _resolve_wip_origins(session, organization_id, calculated)
     outputs, wip = await _resolve_outputs(session, organization_id, command, origins, procurement)
     expected_outputs = [{"output_entry_id": row["output_entry_id"], "amount_byn": row["amount_byn"]} for row in outputs]
@@ -412,6 +450,8 @@ async def _prepare(session, organization_id, expense_id, command, procurement, *
         accounts=command.accounts,
         material_outputs=expected_outputs,
     )
+    shipment_splits = [movement for pool in calculated["pools"] for movement in pool["movements"]
+                       if movement["kind"] == "shipment_split"]
     result = {
         "organization_id": organization_id,
         "expense_id": expense_id,
@@ -424,6 +464,21 @@ async def _prepare(session, organization_id, expense_id, command, procurement, *
         "posted": False,
         "confirmation_available": False,
     }
+    itemized = calculated["document"].get("expense_scope") == "itemized_inventory"
+    if any(movement.get("quantity_only") and movement["destinations"] for movement in shipment_splits) and not (
+        itemized and await quantity_expense_replay_available(session)
+    ):
+        result["posting_hold"] = "Распределение по отгрузкам рассчитано. Для проведения нужна сверка нулевых списаний в базе."
+    elif any(not movement.get("quantity_only") for movement in shipment_splits) and not (
+        itemized
+        and session.get_bind().dialect.name == "postgresql"
+        and await session.scalar(text("""
+            SELECT strpos(pg_get_functiondef(to_regprocedure(
+                'accounting.itemized_pool_destinations(integer,date,integer,text,text,text,text,jsonb)'
+            )), 'accounting.fifo_shipment_split_delta(') > 0
+        """))
+    ):
+        result["posting_hold"] = "Распределение по статьям рассчитано. Для проведения нужна проверка сумм в базе."
     return {**result, "basis_digest": checksum(result)}
 
 

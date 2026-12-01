@@ -7,7 +7,17 @@ from fractions import Fraction
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+from core.services.gs1 import is_gln
 
 
 def exact(value):
@@ -40,17 +50,68 @@ class OrganizationInput(Input):
 class SellerProfileInput(Input):
     source_key: str = Field(min_length=1, max_length=160)
     expected_revision: int = Field(ge=0, strict=True)
+    expected_installation_revision: int | None = Field(default=None, gt=0, strict=True)
     effective_from: date
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     address: str = Field(min_length=1, max_length=1000)
+    postal_same_as_legal: bool | None = Field(default=None, strict=True)
+    postal_address: str | None = Field(default=None, max_length=1000, strict=True)
     account: str = Field(min_length=1, max_length=100)
     bank: str = Field(min_length=1, max_length=500)
     bik: str = Field(min_length=1, max_length=100)
     director: str = Field(min_length=1, max_length=300)
     phone: str = Field(default="", max_length=100)
     email: str = Field(default="", max_length=200)
+    full_legal_name: str | None = Field(default=None, min_length=1, max_length=250, strict=True)
+    short_legal_name: str | None = Field(default=None, min_length=1, max_length=150, strict=True)
+    head_position: str | None = Field(default=None, max_length=100, strict=True)
+    authority_basis: str | None = Field(default=None, max_length=250, strict=True)
+    account_purpose: str | None = Field(default=None, max_length=100, strict=True)
+    edi_gln: str | None = Field(default=None, strict=True)
     evidence: str = Field(min_length=1, max_length=2000)
     confirmed: bool = Field(strict=True)
+
+    @field_validator("edi_gln")
+    @classmethod
+    def valid_edi_gln(cls, value):
+        if value is not None and not is_gln(value):
+            raise ValueError("GLN должен содержать 13 цифр и корректную контрольную цифру")
+        return value
+
+    @model_validator(mode="after")
+    def installation_revision_if_supplied(self):
+        if ("expected_installation_revision" in self.model_fields_set
+                and self.expected_installation_revision is None):
+            raise ValueError("Installation revision must be a positive integer when supplied")
+        return self
+
+    @model_validator(mode="after")
+    def postal_address_selection(self):
+        selected = "postal_same_as_legal" in self.model_fields_set
+        if not selected:
+            if "postal_address" in self.model_fields_set:
+                raise ValueError("Postal address requires an explicit address choice")
+            return self
+        if self.postal_same_as_legal is None:
+            raise ValueError("Postal address choice must be a strict boolean")
+        if self.postal_same_as_legal and self.postal_address:
+            raise ValueError("Matching postal address cannot include a separate address")
+        if not self.postal_same_as_legal and not self.postal_address:
+            raise ValueError("Separate postal address is required")
+        return self
+
+    @model_validator(mode="after")
+    def explicit_document_company_fields(self):
+        company_fields = {"full_legal_name", "short_legal_name", "head_position",
+                          "authority_basis", "account_purpose"}
+        supplied = company_fields & self.model_fields_set
+        if not supplied:
+            return self
+        if not {"full_legal_name", "short_legal_name"} <= supplied:
+            raise ValueError("Both full and short legal names are required for document fields")
+        if any(getattr(self, field) is None for field in supplied):
+            raise ValueError("Document company fields cannot be null")
+        return self
 
 
 class CatalogAdoptionInput(Input):
@@ -161,10 +222,13 @@ class CurrencyRevaluationPolicyInput(Input):
     reference: str = Field(min_length=10, max_length=1000)
     settlement_allocation: Literal["proportional_carrying"] | None = None
     settlement_rate_date: Literal["posting_date"] | None = None
+    customer_advance_account: Code | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_roles(self):
         roles = [*self.monetary_accounts, self.gain_account, self.loss_account]
+        if self.customer_advance_account is not None:
+            roles.append(self.customer_advance_account)
         if len(roles) != len(set(roles)):
             raise ValueError("Currency revaluation account roles must be distinct")
         for dimensions in (self.gain_dimensions, self.loss_dimensions):
@@ -281,7 +345,7 @@ class LateCostPreviewInput(Input):
     expected_version: int = Field(gt=0, strict=True)
     policy_id: int = Field(gt=0, strict=True)
     posting_date: date
-    capitalizable_amount_byn: Money = Field(gt=0)
+    capitalizable_amount_byn: Money
     excluded_amount_byn: Money
     classification_evidence: str = Field(min_length=10, max_length=1000)
     conversion: LateCostConversionInput | None = None
@@ -326,12 +390,27 @@ class SalesPostingPolicyInput(Input):
     vat_revenue_account: PostingAccount
     vat_payable_account: PostingAccount
     expense_account: PostingAccount
+    return_credit_account: PostingAccount | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def commercial_accounts(self) -> dict[str, str]:
+        return self.model_dump(include={"buyer_account", "revenue_account", "vat_revenue_account", "vat_payable_account"})
 
 
 class DocumentPostingPolicyInput(Input):
     purchase: PurchasePostingPolicyInput
     bank: BankPostingPolicyInput | None = None
     sales: SalesPostingPolicyInput | None = None
+    auto_post_shipments: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    auto_post_additional_expenses: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    additional_expense_accounts: dict[SelectorId, PostingAccount] = Field(
+        default_factory=dict, max_length=300, exclude_if=lambda value: not value,
+    )
+    trusted_fx_statement_mapping_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(
+        default_factory=list, max_length=30, exclude_if=lambda value: not value,
+    )
+    trusted_byn_statement_mapping_ids: list[Annotated[int, Field(gt=0, strict=True)]] = Field(
+        default_factory=list, max_length=30, exclude_if=lambda value: not value,
+    )
 
 
 class PolicyInput(Input):
@@ -412,6 +491,41 @@ class ReopenInput(Input):
 class FinancialCloseInput(CloseInput):
     request_key: UUID
     expected_basis_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_fx_valuation_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+    )
+
+
+    expected_late_cost_review_digest: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None,
+    )
+
+
+class FinancialMonthAutoCloseInput(Input):
+    automatic_evidence: Literal[True]
+    request_key: UUID
+    expected_basis_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FinancialQuarterCloseInput(Input):
+    request_key: UUID
+    expected_basis_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    month_evidence: dict[str, dict[str, str]] | None = Field(
+        default=None, max_length=3, exclude_if=lambda value: value is None,
+    )
+    automatic_evidence: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    include_expense_plan_fact: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    late_cost_review_digests: dict[str, Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        default_factory=dict, max_length=3, exclude_if=lambda value: not value,
+    )
+
+    @model_validator(mode="after")
+    def validate_evidence_source(self):
+        if self.automatic_evidence and (self.month_evidence is not None or self.late_cost_review_digests):
+            raise ValueError("Для автоматического закрытия основания собирает сервер.")
+        if not self.automatic_evidence and self.month_evidence is None:
+            raise ValueError("Укажите основания проверок для ручного закрытия.")
+        return self
 
 
 class FinancialReopenInput(ReopenInput):
@@ -437,6 +551,10 @@ class FxRevaluationInput(Input):
     expected_generation: int = Field(ge=0, strict=True)
     rates: list[FxRateInput] = Field(min_length=1, max_length=100)
     evidence: str = Field(min_length=10, max_length=2000)
+    scope: Literal["noncash", "cash"] = "noncash"
+    correction_reference: str | None = Field(
+        default=None, min_length=5, max_length=200, exclude_if=lambda value: value is None,
+    )
 
 
 class FxRevaluationConfirmInput(FxRevaluationInput):

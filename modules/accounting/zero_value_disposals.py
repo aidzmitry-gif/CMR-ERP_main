@@ -564,13 +564,14 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     from modules.accounting.inventory_allocation_loader import (
         load_authenticated_inventory_dispositions,
     )
-    from modules.accounting.inventory_cost import issue_result
+    from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
     from modules.accounting.late_cost_receipts import verified_value_lines
     from modules.accounting.models import Entry, Line, Policy
     from modules.accounting.production_output_inventory import (
         is_finished_goods_account,
         verified_output_lines,
     )
+    from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
     from modules.accounting.schemas import InventoryIssuePreviewInput
     from modules.accounting.service import AccountingError
 
@@ -587,6 +588,7 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == organization_id, Entry.id < before_registration_token,
         Line.account_code == data.account).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    rows, _ = await separate_return_freight_lines(session, organization_id, rows)
     values = await verified_value_lines(session, organization_id, rows, procurement)
     finished = is_finished_goods_account(policy, data.account)
     outputs = await verified_output_lines(session, organization_id, policy, data.account, data.posting_date,
@@ -594,10 +596,11 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
         before_entry_id=before_registration_token) if finished else frozenset()
     dispositions = await load_authenticated_inventory_dispositions(session, organization_id,
         before_entry_id=before_registration_token, inventory_account=data.account, procurement=procurement)
+    shipment_credits = await load_shipment_quantity_credits(session, organization_id, data.account)
     result = issue_result(policy, rows, organization_id, data, verified_value_lines=values,
         verified_output_lines=outputs, finished_goods=finished, zero_value_disposals=prior_zeros,
         authenticated_dispositions=dispositions, before_registration_token=before_registration_token,
-        include_source_identity=True)
+        include_source_identity=True, shipment_quantity_credits=shipment_credits)
     allocation = InventoryDispositionAllocation.model_validate({
         "allocation_version": 1, "valuation_method": result["method"],
         "quantity": result["issue_quantity"], "amount_byn": result["issue_cost_byn"],

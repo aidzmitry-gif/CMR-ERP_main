@@ -8,15 +8,16 @@ silently treated as zero or as a blocker that the policy did not define.
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import date
+from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, case, func, inspect, literal, or_, select, text
 
+from modules.accounting import input_vat_register
+from modules.accounting.fixed_assets import depreciation_coverage
 from modules.accounting.models import (
     Entry,
-    FixedAssetDepreciationReceipt,
-    FixedAssetRegisterEntry,
     ForeignTradeRegisterEntry,
     Inbox,
     InputVatRegisterEntry,
@@ -37,6 +38,12 @@ from modules.accounting.models import (
     ProductionOverheadReceipt,
     RepairAccountingReceipt,
     SourceControl,
+)
+from modules.accounting.output_vat_register import (
+    current_evidence,
+)
+from modules.accounting.output_vat_register import (
+    needs_evidence as output_needs_evidence,
 )
 from modules.accounting.service import AccountingError, lock_organization
 
@@ -69,14 +76,108 @@ def _receipt_binding_ids(receipts) -> tuple[set[int], int]:
     return binding_ids, unmapped
 
 
-async def _line_ids(session, org_id: int, first: date, last: date, prefix: str) -> list[int]:
-    rows = (await session.execute(select(Line.id).join(Entry, Entry.id == Line.entry_id).where(
+def _vat_line_ids(org_id: int, first: date, last: date, prefix: str):
+    return select(Line.id).join(Entry, Entry.id == Line.entry_id).where(
         Entry.organization_id == org_id,
         Entry.posting_date >= first,
         Entry.posting_date <= last,
+        Entry.operation.not_in(("period_close", "period_reopen")),
         or_(Line.account_code == prefix, Line.account_code.like(prefix + ".%")),
-    ).order_by(Line.id))).all()
-    return [row[0] for row in rows]
+    )
+
+
+async def first_unregistered_physical_shipment(session, org_id: int, through: date):
+    from modules.wms.invoice_shipments import PhysicalShipmentAct
+
+    if session.get_bind().dialect.name == "sqlite":
+        table = PhysicalShipmentAct.__table__
+        connection = await session.connection()
+        if not await connection.run_sync(
+            lambda conn: inspect(conn).has_table(table.name, schema=conn.schema_for_object(table)),
+        ):
+            return None
+
+    # The normal issue transaction registers this source. Older acts can
+    # survive without a registry row and must still be included in closing.
+    source = literal(f"wms:physical-shipment:{org_id}:") + PhysicalShipmentAct.source_key
+    registered = select(SourceControl.id).where(
+        SourceControl.organization_id == org_id, SourceControl.source == source, SourceControl.version == 1,
+    ).exists()
+    return (await session.execute(select(
+        PhysicalShipmentAct.source_key, PhysicalShipmentAct.operation_date,
+    ).where(
+        PhysicalShipmentAct.organization_id == org_id, PhysicalShipmentAct.operation_date <= through, ~registered,
+    ).order_by(PhysicalShipmentAct.operation_date, PhysicalShipmentAct.id).limit(1))).one_or_none()
+
+
+async def _unpaid_approved_return_blocker(session, org_id: int, through: date) -> dict | None:
+    from modules.accounting.return_payout_approval import (
+        ADVANCE_PATH,
+        PATH,
+        ReturnPayoutRequest,
+        advance_approval_schema_ready,
+    )
+    from modules.accounting.shipment_return_posting import ShipmentReturnAccountingReceipt
+
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        exists = await session.scalar(text("SELECT to_regclass('accounting.return_payout_request') IS NOT NULL"))
+    else:
+        table = ReturnPayoutRequest.__table__
+        connection = await session.connection()
+        exists = await connection.run_sync(
+            lambda conn: inspect(conn).has_table(table.name, schema=conn.schema_for_object(table)),
+        )
+    if not exists:
+        return None  # Older test and recovery schemas cannot contain payout requests.
+    local_end = datetime.combine(through, time.max, ZoneInfo("Europe/Minsk"))
+    shipment_return = (await session.execute(select(
+        ReturnPayoutRequest.id, ReturnPayoutRequest.receipt_id, ReturnPayoutRequest.decided_at,
+        func.count().over().label("total"),
+    ).join(
+        ShipmentReturnAccountingReceipt,
+        ShipmentReturnAccountingReceipt.id == ReturnPayoutRequest.receipt_id,
+    ).where(
+        ReturnPayoutRequest.organization_id == org_id,
+        ReturnPayoutRequest.state == "approved",
+        ReturnPayoutRequest.decided_at <= local_end.astimezone(timezone.utc),
+        ShipmentReturnAccountingReceipt.organization_id == org_id,
+        ShipmentReturnAccountingReceipt.digest == ReturnPayoutRequest.receipt_digest,
+        ShipmentReturnAccountingReceipt.posting_date <= through,
+    ).order_by(ReturnPayoutRequest.decided_at, ReturnPayoutRequest.id).limit(1))).one_or_none()
+    sources = []
+    if shipment_return is not None:
+        sources.append((
+            shipment_return, "customer_return_payout", PATH.format(org_id=org_id, receipt_id=shipment_return.receipt_id),
+        ))
+    if await advance_approval_schema_ready(session):
+        advance = (await session.execute(text("""
+            SELECT q.id,q.advance_entry_id,q.decided_at,count(*) OVER () AS total
+            FROM accounting.return_payout_request q
+            JOIN accounting.bank_import_receipt b ON b.entry_id=q.advance_entry_id
+            WHERE q.organization_id=:org AND b.organization_id=:org AND b.digest=q.receipt_digest
+              AND q.state IN ('approved','fulfilled') AND b.posting_date<=:through
+              AND (q.decided_at AT TIME ZONE 'Europe/Minsk')::date<=:through
+              AND q.amount>(SELECT coalesce(sum(p.amount),0) FROM accounting.bank_import_receipt p
+                 WHERE p.organization_id=:org AND p.posting_date<=:through
+                   AND p.snapshot #>> '{foreign_settlement,advance_payout,approval,request_id}'=q.id::text)
+            ORDER BY q.decided_at,q.id LIMIT 1
+        """), {"org": org_id, "through": through})).one_or_none()
+        if advance is not None:
+            sources.append((
+                advance, "customer_advance_payout",
+                ADVANCE_PATH.format(org_id=org_id, advance_entry_id=advance.advance_entry_id),
+            ))
+    if not sources:
+        return None
+    first, kind, path = min(sources, key=lambda source: (source[0].decided_at, source[0].id))
+    return {
+        "code": "unpaid_approved_returns", "count": sum(row.total for row, _, _ in sources),
+        "message": "Есть одобренные возвраты покупателям без полной выплаты по выписке.",
+        "source_document": {
+            "kind": kind, "id": first.id, "month": through.strftime("%Y-%m"), "detail_path": f"/accounting{path}",
+        },
+    }
 
 
 async def snapshot(session, org_id: int, month: str, *, include_private_payroll: bool = False) -> dict:
@@ -106,55 +207,45 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
 
     pending_bank = await pending_count(session, org_id, last)
 
-    input_lines = await _line_ids(session, org_id, first, last, "18")
-    input_registered = set()
-    input_unresolved = 0
-    if input_lines:
-        input_registered = set((await session.scalars(select(InputVatRegisterEntry.line_id).where(
+    # Aggregate current evidence on the ledger side, including lines with no registration.
+    input_lines = _vat_line_ids(org_id, first, last, "18").subquery("month_lines")
+    input_pending = or_(
+        InputVatRegisterEntry.deduction_status.in_(input_vat_register.PENDING),
+        InputVatRegisterEntry.eschf_status.in_(input_vat_register.PENDING_ESCHF),
+    )
+    input_count, input_registered, input_unresolved = (await session.execute(select(
+        func.count(input_lines.c.id.distinct()),
+        func.count(InputVatRegisterEntry.line_id.distinct()),
+        func.count(case((input_pending, 1))),
+    ).select_from(input_lines).outerjoin(
+        InputVatRegisterEntry, and_(
             InputVatRegisterEntry.organization_id == org_id,
-            InputVatRegisterEntry.line_id.in_(input_lines),
-        ))).all())
-        input_statuses = (await session.execute(select(
-            InputVatRegisterEntry.deduction_status, InputVatRegisterEntry.eschf_status,
-        ).where(
-            InputVatRegisterEntry.organization_id == org_id,
-            InputVatRegisterEntry.line_id.in_(input_lines),
-        ))).all()
-        input_unresolved = sum(
-            deduction in {"not_assessed", "pending"} or eschf in {"not_provided", "pending"}
-            for deduction, eschf in input_statuses
-        )
-    output_lines = await _line_ids(session, org_id, first, last, "90.2")
-    output_registered = set()
+            InputVatRegisterEntry.line_id == input_lines.c.id,
+            input_vat_register.current_evidence(),
+        ),
+    ))).one()
+    output_lines = _vat_line_ids(org_id, first, last, "90.2")
+    output_count = await session.scalar(select(func.count()).select_from(output_lines.subquery()))
+    output_registered = 0
     output_unresolved = 0
-    if output_lines:
-        output_registered = set((await session.scalars(select(OutputVatRegisterEntry.line_id).where(
-            OutputVatRegisterEntry.organization_id == org_id,
-            OutputVatRegisterEntry.line_id.in_(output_lines),
-        ))).all())
+    if output_count:
         output_statuses = (await session.execute(select(
-            OutputVatRegisterEntry.tax_treatment, OutputVatRegisterEntry.eschf_status,
+            OutputVatRegisterEntry.line_id, OutputVatRegisterEntry.tax_treatment, OutputVatRegisterEntry.eschf_status,
             OutputVatRegisterEntry.export_evidence,
         ).where(
             OutputVatRegisterEntry.organization_id == org_id,
             OutputVatRegisterEntry.line_id.in_(output_lines),
+            current_evidence(),
         ))).all()
+        output_registered = len({line_id for line_id, *_ in output_statuses})
         output_unresolved = sum(
-            treatment in {"not_assessed", "pending"}
-            or eschf in {"not_provided", "pending"}
-            or (treatment == "zero_export" and not evidence)
-            for treatment, eschf, evidence in output_statuses
+            output_needs_evidence(treatment, eschf, evidence)
+            for _, treatment, eschf, evidence in output_statuses
         )
+    input_unregistered = input_count - input_registered
+    output_unregistered = output_count - output_registered
 
-    assets = (await session.scalars(select(FixedAssetRegisterEntry.id).where(
-        FixedAssetRegisterEntry.organization_id == org_id,
-        FixedAssetRegisterEntry.depreciation_start <= last,
-    ))).all()
-    depreciation_assets = set((await session.scalars(select(FixedAssetDepreciationReceipt.asset_id).where(
-        FixedAssetDepreciationReceipt.organization_id == org_id,
-        FixedAssetDepreciationReceipt.month == month,
-    ))).all())
-    asset_without_receipt = [asset_id for asset_id in assets if asset_id not in depreciation_assets]
+    asset_count, depreciation_count, asset_without_receipt = await depreciation_coverage(session, org_id, month)
 
     repairs = await session.scalar(select(func.count(RepairAccountingReceipt.entry_id)).where(
         RepairAccountingReceipt.organization_id == org_id,
@@ -377,6 +468,16 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         Entry.posting_date <= last,
         Entry.operation == "inventory_late_cost",
     )) or 0
+    late_cost_review = None
+    inventory_late_cost_postings = 0
+    if late_cost_postings:
+        from modules.accounting.late_cost_receipts import active_closing_review, inventory_entries
+
+        sources = (await session.execute(inventory_entries(org_id, first, last)
+                                        .with_only_columns(Entry.id, Entry.digest))).all()
+        inventory_late_cost_postings = len(sources)
+        if sources and period is not None and period.closed:
+            late_cost_review = await active_closing_review(session, org_id, month, period.closed_generation, sources)
     # Version-3 late-pool receipts are installed by PostgreSQL migrations.  The
     # SQLite harness has neither pg_catalog/to_regclass nor physical accounting
     # schemas, so it uses the mapped legacy receipt table instead.
@@ -456,6 +557,15 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
     if pending_bank:
         blockers.append({"code": "unposted_bank_imports", "count": int(pending_bank),
                          "message": "Есть закреплённые за юрлицом банковские строки без проводки (включая строки без даты)."})
+    if not period or not period.closed:
+        payout_blocker = await _unpaid_approved_return_blocker(session, org_id, last)
+        if payout_blocker is not None:
+            blockers.append(payout_blocker)
+    from modules.accounting.fx_revaluation import closing_review
+
+    fx_valuation = await closing_review(session, org_id, month) if not period or not period.closed else None
+    if fx_valuation and "blocker" in fx_valuation:
+        blockers.append({"code": "fx_valuation_required", "count": 1, "message": fx_valuation["blocker"]})
     if policy is None:
         blockers.append({"code": "missing_policy", "count": 1,
                          "message": "На дату месяца нет применимой версии учётной политики."})
@@ -482,14 +592,15 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
                          + unmapped_statutory_lines + unmapped_accrual_lines,
                          "message": "Импорт удержаний и взносов не сопоставлен со всеми начислениями по договорам."})
     review = []
+    review.extend(item for item in blockers if item["code"] == "fx_valuation_required")
     if policy is not None and not policy.normative_verified:
         review.append({"code": "policy_normative_basis", "count": 1,
                        "message": "Нормативная редакция учётной политики ещё не подтверждена."})
-    if len(input_lines) - len(input_registered):
-        review.append({"code": "input_vat_register", "count": len(input_lines) - len(input_registered),
+    if input_unregistered:
+        review.append({"code": "input_vat_register", "count": input_unregistered,
                        "message": "Строки входного НДС требуют регистрации основания и ЭСЧФ."})
-    if len(output_lines) - len(output_registered):
-        review.append({"code": "output_vat_register", "count": len(output_lines) - len(output_registered),
+    if output_unregistered:
+        review.append({"code": "output_vat_register", "count": output_unregistered,
                        "message": "Строки исходящего НДС требуют регистрации ставки, основания и ЭСЧФ."})
     if input_unresolved:
         review.append({"code": "input_vat_evidence", "count": int(input_unresolved),
@@ -499,7 +610,7 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
                        "message": "Зарегистрированные строки исходящего НДС имеют незавершённый статус ставки или ЭСЧФ."})
     if asset_without_receipt:
         review.append({"code": "depreciation_register", "count": len(asset_without_receipt),
-                       "message": "У основных средств нет квитанции амортизации за выбранный месяц."})
+                         "message": "За месяц нет квитанции по основным средствам с остатком к амортизации."})
     if production_postings:
         review.append({"code": "production_cost_provisional", "count": int(production_postings),
                        "message": "Производственные проводки остаются предварительными до финальной себестоимости."})
@@ -539,8 +650,8 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
     if repairs:
         review.append({"code": "repair_cost_provisional", "count": int(repairs),
                        "message": "Ремонтные результаты не сертифицированы как финальная себестоимость."})
-    if late_cost_postings:
-        review.append({"code": "inventory_late_cost_provisional", "count": int(late_cost_postings),
+    if inventory_late_cost_postings and late_cost_review is None:
+        review.append({"code": "inventory_late_cost_provisional", "count": int(inventory_late_cost_postings),
                        "message": "Дополнительные расходы по запасам требуют проверки финальной себестоимости."})
     if int(late_cost_postings) > int(late_cost_receipts):
         review.append({"code": "inventory_late_cost_receipt_gap",
@@ -570,15 +681,15 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         "review_items": review,
         "documents": {"pending_inbox": int(pending_inbox), "pending_source_controls": int(pending_sources),
                       "pending_manual_documents": int(pending_manual)},
-        "vat": {"input_lines": len(input_lines), "input_registered": len(input_registered),
-                "input_unregistered": len(input_lines) - len(input_registered),
+        "vat": {"input_lines": input_count, "input_registered": input_registered,
+                "input_unregistered": input_unregistered,
                 "input_unresolved": int(input_unresolved),
-                "output_lines": len(output_lines), "output_registered": len(output_registered),
-                "output_unregistered": len(output_lines) - len(output_registered),
+                "output_lines": output_count, "output_registered": output_registered,
+                "output_unregistered": output_unregistered,
                 "output_unresolved": int(output_unresolved),
                 "statutory_certified": False},
-        "fixed_assets": {"assets_due_by_date": len(assets),
-                          "depreciation_receipts": len(depreciation_assets),
+        "fixed_assets": {"assets_due_by_date": asset_count,
+                          "depreciation_receipts": depreciation_count,
                           "assets_without_month_receipt": len(asset_without_receipt),
                           "statutory_certified": False},
         "production": {
@@ -634,7 +745,8 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         "repairs": {"posted": int(repairs), "final_cost_certified": False},
         "inventory": {"late_cost_postings": int(late_cost_postings),
                       "late_cost_receipts": int(late_cost_receipts),
-                      "final_cost_certified": False},
+                      "final_cost_certified": False,
+                      **({"late_cost_review": late_cost_review} if late_cost_review is not None else {})},
         "foreign_trade": {"entries": len(trade_entries), "unresolved": int(trade_unresolved),
                           "statutory_certified": False},
         "statutory_certified": False,

@@ -5,6 +5,7 @@ an approval is an immutable, separately guarded fact tied to one exact version.
 """
 
 from datetime import date, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
@@ -13,9 +14,11 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
+    Numeric,
     String,
     UniqueConstraint,
     event,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -35,11 +38,36 @@ class ExpenseCatalog(Base):
     revision: Mapped[int] = mapped_column(default=0)
 
 
+class ProcurementLimitReservation(Base):
+    __tablename__ = "procurement_limit_reservation"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "request_key"),
+        UniqueConstraint("ownership_id", "revision"),
+        ForeignKeyConstraint(["organization_id", "article_id"], ["accounting.expense_article.organization_id", "accounting.expense_article.id"]),
+        CheckConstraint("revision > 0 AND amount > 0 AND state IN ('held','released')", name="procurement_limit_facts"),
+        {"schema": "accounting"},
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    organization_id: Mapped[int] = mapped_column(ForeignKey("accounting.organization.id"))
+    ownership_id: Mapped[int] = mapped_column(ForeignKey("procurement.purchase_ownership.id"))
+    article_id: Mapped[int]
+    revision: Mapped[int]
+    request_key: Mapped[str] = mapped_column(String(36))
+    command_hash: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(10))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    cash_on: Mapped[date]
+    actor: Mapped[str] = mapped_column(String(200))
+    receipt: Mapped[dict] = mapped_column(JSON)
+
+
 class ExpenseGroup(Base):
     __tablename__ = "expense_group"
     __table_args__ = (
         UniqueConstraint("organization_id", "code", name="uq_expense_group_org_code"),
         UniqueConstraint("organization_id", "id", name="uq_expense_group_org_id"),
+        CheckConstraint("NOT budget_income OR code = 'budget_income'", name="expense_group_income_code"),
+        CheckConstraint("NOT budget_cashflow OR code = 'budget_cashflow'", name="expense_group_cashflow_code"),
         {"schema": "accounting"},
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -47,6 +75,8 @@ class ExpenseGroup(Base):
     code: Mapped[str] = mapped_column(String(64))
     title: Mapped[str] = mapped_column(String(200))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    budget_income: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    budget_cashflow: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 
 class ExpenseArticle(Base):
@@ -84,7 +114,7 @@ class ExpenseBudget(Base):
             "revision > 0 AND year BETWEEN 2000 AND 2100", name="expense_budget_revision_year"
         ),
         CheckConstraint(
-            "currency = 'BYN' AND basis IN ('cash','accrual') AND state = 'draft'",
+            "currency = 'BYN' AND basis IN ('cash','accrual','bdr','bdds','limit') AND state = 'draft'",
             name="expense_budget_draft_only",
         ),
         {"schema": "accounting"},
