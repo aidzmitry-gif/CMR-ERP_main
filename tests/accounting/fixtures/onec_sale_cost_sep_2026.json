@@ -1,0 +1,118 @@
+{
+  "observations": [
+    {
+      "document": "a64f69ce-ebd9-11f1-bfcd-010101010000",
+      "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+      "number": "0000-000001",
+      "day": "2026-09-15",
+      "revenue": "400.00",
+      "currency": "BYN",
+      "posted": true
+    },
+    {
+      "document": "a64f69d2-ebd9-11f1-bfcd-010101010000",
+      "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+      "number": "0000-000002",
+      "day": "2026-09-15",
+      "revenue": "400.00",
+      "currency": "BYN",
+      "posted": true
+    }
+  ],
+  "results": [
+    {
+      "sale": {
+        "document": "a64f69ce-ebd9-11f1-bfcd-010101010000",
+        "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+        "number": "0000-000001",
+        "day": "2026-09-15",
+        "revenue": "400.00",
+        "currency": "BYN",
+        "posted": true
+      },
+      "calculation": "f6bfa396-ebd9-11f1-bfcd-010101010000",
+      "calculation_organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+      "calculation_day": "2026-09-30",
+      "calculation_confirmed": true,
+      "reflected": true,
+      "movements": [
+        {
+          "document": "a64f69ce-ebd9-11f1-bfcd-010101010000",
+          "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+          "day": "2026-09-15",
+          "line": 2,
+          "amount": "40.00",
+          "completed": true
+        }
+      ],
+      "postings": [
+        {
+          "document": "a64f69ce-ebd9-11f1-bfcd-010101010000",
+          "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+          "day": "2026-09-15",
+          "line": 1,
+          "debit": "62.01",
+          "credit": "90.01.1",
+          "amount": "400.00"
+        },
+        {
+          "document": "a64f69ce-ebd9-11f1-bfcd-010101010000",
+          "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+          "day": "2026-09-15",
+          "line": 2,
+          "debit": "90.04.1",
+          "credit": "41.01",
+          "amount": "40.00"
+        }
+      ],
+      "zero_inventory_issue": null
+    },
+    {
+      "sale": {
+        "document": "a64f69d2-ebd9-11f1-bfcd-010101010000",
+        "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+        "number": "0000-000002",
+        "day": "2026-09-15",
+        "revenue": "400.00",
+        "currency": "BYN",
+        "posted": true
+      },
+      "calculation": "f6bfa396-ebd9-11f1-bfcd-010101010000",
+      "calculation_organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+      "calculation_day": "2026-09-30",
+      "calculation_confirmed": true,
+      "reflected": true,
+      "movements": [],
+      "postings": [
+        {
+          "document": "a64f69d2-ebd9-11f1-bfcd-010101010000",
+          "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+          "day": "2026-09-15",
+          "line": 1,
+          "debit": "62.01",
+          "credit": "90.01.1",
+          "amount": "400.00"
+        },
+        {
+          "document": "a64f69d2-ebd9-11f1-bfcd-010101010000",
+          "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+          "day": "2026-09-15",
+          "line": 2,
+          "debit": "90.04.1",
+          "credit": "41.01",
+          "amount": "0.00"
+        }
+      ],
+      "zero_inventory_issue": {
+        "document": "a64f69d2-ebd9-11f1-bfcd-010101010000",
+        "organization": "6ddf9afd-ebd9-11f1-bfcd-010101010000",
+        "day": "2026-09-15",
+        "line": 1,
+        "direction": "issue",
+        "quantity": "1",
+        "amount": "0.00",
+        "incomplete": false
+      }
+    }
+  ]
+}

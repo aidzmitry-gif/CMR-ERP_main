@@ -37,12 +37,12 @@ async def ensure_installation(session, organization_id):
     await session.flush()
 
 
-async def configure_shipment_fixture(api, session, org):
+async def configure_shipment_fixture(api, session, org, *, warehouse_names=("W",)):
     from tests.test_catalog_invoice_issuance import _grant_invoice_access
 
     await ensure_installation(session, org)
     await session.commit()
-    await _grant_invoice_access(api, {"org": org}, username=api.headers["X-User"], can_ship=True)
+    await _grant_invoice_access(api, {"org": org}, warehouse_names, username=api.headers["X-User"], can_ship=True)
 
 
 async def prepared(api, session):
@@ -69,12 +69,16 @@ def endpoint(org, document_id=1):
     return f"/wms/organizations/{org}/invoices/{document_id}/physical-shipments"
 
 
-async def request(api, org, facts, lines=None):
+async def request(api, org, facts, lines=None, *, preview_path=None):
     identity = {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]}
-    response = await api.post(endpoint(org, facts["document_id"]) + "/preview", json=identity)
+    response = await api.post(preview_path or endpoint(org, facts["document_id"]) + "/preview", json=identity)
     assert response.status_code == 200, response.text
-    basis = response.json()
-    return {**identity, "execution_context": basis["execution_context"],
+    return shipment_request(facts, response.json(), lines)
+
+
+def shipment_request(facts, basis, lines=None):
+    return {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"],
+        "execution_context": basis["execution_context"],
         "source_key": str(uuid4()), "expected_reservation_digest": basis["reservation_digest"],
         "expected_remaining_digest": basis["remaining_digest"], "expected_physical_digest": basis["physical_digest"],
         "operation_date": date.today().isoformat(), "evidence": "Synthetic actual release by authorized operator",

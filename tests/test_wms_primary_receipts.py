@@ -18,7 +18,7 @@ from modules.wms.primary_receipts import (
     create_from_primary,
 )
 from tests.accounting.test_procurement_receipt_drafts import document
-from tests.test_wms_organization import book
+from tests.test_wms_organization import book, grant_receiving_access
 
 
 async def setup(api, session, services, *, source_warehouse=None):
@@ -39,6 +39,7 @@ async def setup(api, session, services, *, source_warehouse=None):
                                      title="Synthetic source warehouse", created_by="wms-owner-test")
         session.add(primary)
         await session.flush()
+    await grant_receiving_access(session, org, physical.name)
     sku_id = source_sku.id
     await session.commit()
     data.update(warehouse_id=primary.id, warehouse=primary.name, warehouse_title=primary.title)
@@ -54,6 +55,7 @@ async def setup(api, session, services, *, source_warehouse=None):
 def command(quantity="1.25", **changes):
     return PrimaryReceiptCommand.model_validate({"request_key": str(uuid4()), "expected_version": 1,
         "warehouse_id": 1, "warehouse": "Main", "evidence": "Synthetic explicit SKU and warehouse correspondence",
+        "arrival_date": "2026-11-01", "warehouse_change_reason": "Synthetic receiving location",
         "lines": [{"position": 1, "sku_code": "WAREHOUSE-SKU", "quantity": quantity}], **changes})
 
 
@@ -116,12 +118,13 @@ async def test_physical_warehouse_catalog_is_company_scoped_and_replayable(api, 
     await session.flush()
     foreign_id = foreign.id
     await session.commit()
-    for selection in (command(warehouse_id=None), command(warehouse_id=created.json()["id"], warehouse="Main")):
-        with pytest.raises(ValueError, match="warehouse"):
-            await create_from_primary(session, core, user, org, source, selection)
     with pytest.raises(ValueError, match="warehouse"):
-        await create_from_primary(session, core, user, org, source,
-                                  command(warehouse_id=foreign_id, warehouse="Foreign"))
+        await create_from_primary(session, core, user, org, source, command(warehouse_id=None))
+    for selection in (command(warehouse_id=created.json()["id"], warehouse="Main"),
+                      command(warehouse_id=foreign_id, warehouse="Foreign")):
+        with pytest.raises(HTTPException) as denied:
+            await create_from_primary(session, core, user, org, source, selection)
+        assert denied.value.status_code == 403
     assert await session.scalar(select(func.count()).select_from(Receipt)) == 0
 
 
@@ -309,7 +312,8 @@ async def test_primary_receipt_api_reads_exact_source_and_replays_preparation(ap
     first = await api.post(path, json=cmd)
     assert first.status_code == 201, first.text
     assert (await api.post(path, json=cmd)).json() == first.json()
-    assert (await api.post(path, json={**cmd, "warehouse": "Other"})).status_code == 409
+    assert (await api.post(path, json={**cmd, "evidence": "Changed on replay"})).status_code == 409
+    assert (await api.post(path, json={**cmd, "warehouse": "Other"})).status_code == 403
     assert (await api.get(path + "/source", params={"expected_version": 2})).status_code == 409
     assert (await api.post(path, json=cmd, headers={"X-User": "outsider"})).status_code == 403
     assert (await api.post(path, json=cmd, headers={"X-User-Roles": "finance"})).status_code == 403

@@ -1,8 +1,6 @@
 """New optional-WMS behavior; existing unrelated suites are not repeated."""
-from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -12,10 +10,15 @@ from modules.sales import deal_loss  # noqa: F401 -- register source guards befo
 from modules.sales.reservation_source import SalesReservationSource
 from modules.wms import invoice_remainder  # noqa: F401 -- register receipt links
 from modules.wms.invoice_reservations import reserve
-from modules.wms.invoice_shipments import ShipmentInput, create, preview
 from modules.wms.models import StockMovement, Task, WarehouseDirectory
 from modules.wms.reservation_events import apply
 from modules.wms.warehouse_modes import frozen_modes
+from tests.test_invoice_physical_shipments import (
+    configure_shipment_fixture,
+    endpoint,
+    request,
+    shipment_request,
+)
 from tests.test_invoice_stock_allocation import setup
 
 
@@ -32,48 +35,55 @@ async def prepared(api, session, enabled):
     )
     await apply(session, 1, [("A", "W", Decimal("2")), ("A", "W", Decimal("3"))],
                 organization_id=org, release=False)
-    basis = await preview(session, org, facts)
-    command = ShipmentInput(
-        source_key=uuid4(), expected_version=facts["version"],
-        expected_content_sha256=facts["content_sha256"],
-        expected_reservation_digest=basis["reservation_digest"],
-        expected_remaining_digest=basis["remaining_digest"],
-        expected_physical_digest=basis["physical_digest"], operation_date=date.today(),
-        evidence="Synthetic source document 117, not a statutory waybill",
-        lines=[{"line_no": 1, "warehouse": "W", "qty": "1.00"}],
-    )
-    return org, facts, actor, warehouse, basis, command
+    await configure_shipment_fixture(api, session, org)
+    return org, facts, warehouse
+
+
+def document_path(org, facts):
+    return f"/accounting/organizations/{org}/invoices/{facts['document_id']}/document-shipments"
+
+
+def shipment_identity(facts):
+    return {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]}
 
 
 async def test_document_mode_has_no_tasks_and_replay_does_not_issue_twice(api, session):
-    org, facts, actor, _, basis, command = await prepared(api, session, False)
-    assert {row["execution_mode"] for row in basis["lines"]} == {"document"}
+    org, facts, _ = await prepared(api, session, False)
+    path = document_path(org, facts)
+    preview = await api.post(path + "/preview", json=shipment_identity(facts))
+    assert preview.status_code == 200, preview.text
+    assert {row["execution_mode"] for row in preview.json()["lines"]} == {"document"}
     assert await session.scalar(select(func.count()).select_from(Task)) == 0
-    first = await create(session, org, facts, command, actor, execution_mode="document")
-    assert first["snapshot"]["execution_mode"] == "document"
-    second = await create(session, org, facts, command, actor, execution_mode="document")
-    assert second == first
+    command = shipment_request(facts, preview.json())
+    first = await api.post(path, json=command)
+    assert first.status_code == 201, first.text
+    assert first.json()["snapshot"]["execution_mode"] == "document"
+    second = await api.post(path, json=command)
+    assert second.status_code == 201 and second.json() == first.json(), second.text
     issues = (await session.scalars(select(StockMovement).where(StockMovement.kind == "out"))).all()
     assert len(issues) == 1 and issues[0].qty == Decimal("1")
-    with pytest.raises(HTTPException) as rejected:
-        await create(session, org, facts, command, actor, execution_mode="wms")
-    assert rejected.value.status_code == 409
+    rejected = await api.post(endpoint(org, facts["document_id"]), json=command)
+    assert rejected.status_code == 409, rejected.text
 
 
 async def test_wms_mode_creates_tasks_and_rejects_document_origin(api, session):
-    org, facts, actor, _, basis, command = await prepared(api, session, True)
-    assert {row["execution_mode"] for row in basis["lines"]} == {"wms"}
+    org, facts, _ = await prepared(api, session, True)
+    path = endpoint(org, facts["document_id"])
+    preview = await api.post(path + "/preview", json=shipment_identity(facts))
+    assert preview.status_code == 200, preview.text
+    assert {row["execution_mode"] for row in preview.json()["lines"]} == {"wms"}
     assert await session.scalar(select(func.count()).select_from(Task)) == 2
-    with pytest.raises(HTTPException) as rejected:
-        await create(session, org, facts, command, actor, execution_mode="document")
-    assert rejected.value.status_code == 409
+    command = shipment_request(facts, preview.json())
+    rejected = await api.post(document_path(org, facts), json=command)
+    assert rejected.status_code == 409, rejected.text
     assert await session.scalar(select(func.count()).select_from(StockMovement).where(StockMovement.kind == "out")) == 0
-    result = await create(session, org, facts, command, actor, execution_mode="wms")
-    assert result["snapshot"]["execution_mode"] == "wms"
+    result = await api.post(path, json=command)
+    assert result.status_code == 201, result.text
+    assert result.json()["snapshot"]["execution_mode"] == "wms"
 
 
 async def test_switch_rejects_outstanding_reservations(api, session):
-    org, _, _, warehouse, _, _ = await prepared(api, session, False)
+    org, _, warehouse = await prepared(api, session, False)
     warehouse_id = warehouse.id
     await session.commit()
     result = await api.patch(f"/wms/organizations/{org}/warehouses/{warehouse_id}/execution-mode",
@@ -119,7 +129,7 @@ async def test_new_write_facades_recheck_disabled_identity_after_book_lock(monke
 
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_pack_obeys_selected_warehouse_mode(api, session, enabled):
-    org, _, _, _, _, _ = await prepared(api, session, enabled)
+    org, _, _ = await prepared(api, session, enabled)
     await session.commit()
     response = await api.post("/wms/pack", json={"organization_id": org,
         "warehouse": "W", "sku_code": "A", "qty": "1", "doc_ref": "TEST-PACK"})
@@ -130,7 +140,7 @@ async def test_pack_obeys_selected_warehouse_mode(api, session, enabled):
 
 @pytest.mark.parametrize("endpoint", ["pack", "tasks"])
 async def test_execution_requires_explicit_warehouse(api, session, endpoint):
-    org, _, _, _, _, _ = await prepared(api, session, True)
+    org, _, _ = await prepared(api, session, True)
     await session.commit()
     response = await api.post(f"/wms/{endpoint}", json={"organization_id": org,
         "sku_code": "A", "qty": "1", "kind": "pick"})
@@ -139,7 +149,7 @@ async def test_execution_requires_explicit_warehouse(api, session, endpoint):
 
 @pytest.mark.parametrize("reason", ["pick", "putaway", "pack", "production_issue"])
 async def test_manual_movement_cannot_bypass_execution_workflow(api, session, reason):
-    org, _, _, _, _, _ = await prepared(api, session, False)
+    org, _, _ = await prepared(api, session, False)
     await session.commit()
     response = await api.post("/wms/movements", json={"organization_id": org,
         "warehouse": "W", "sku_code": "A", "qty": "1", "kind": "out", "reason": reason})
@@ -155,30 +165,29 @@ async def test_unscoped_legacy_operations_reject_writes(api):
 
 
 async def test_accounting_document_routes_do_not_grant_wms_package(api, session):
-    org, facts, _, _, _, command = await prepared(api, session, False)
-    await session.commit()
+    org, facts, _ = await prepared(api, session, False)
     from core.domain.models import User
-    session.add(User(username="allocator", full_name="Synthetic accountant", role="accountant", status="active"))
+    user = await session.scalar(select(User).where(User.username == "allocator"))
+    user.role = "accountant"
     await session.commit()
     api.headers["X-User-Roles"] = "accountant"
-    prefix = f"/accounting/organizations/{org}/invoices/{facts['document_id']}/document-shipments"
-    identity = {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]}
-    preview_response = await api.post(prefix + "/preview", json=identity)
-    assert preview_response.status_code == 200, preview_response.text
-    created = await api.post(prefix, json=command.model_dump(mode="json"))
+    prefix = document_path(org, facts)
+    command = await request(api, org, facts, preview_path=prefix + "/preview")
+    created = await api.post(prefix, json=command)
     assert created.status_code == 201, created.text
-    read = await api.get(prefix + f"/by-key/{command.source_key}")
+    read = await api.get(prefix + f"/by-key/{command['source_key']}")
     assert read.status_code == 200, read.text
-    history = await api.post(prefix + "/history", json=identity)
+    history = await api.post(prefix + "/history", json=shipment_identity(facts))
     assert history.status_code == 200 and len(history.json()["items"]) == 1, history.text
     denied = await api.get("/wms/ops")
     assert denied.status_code == 403, denied.text
 
 
 async def test_accounting_source_identity_is_exact_and_crm_remains_closed(api, session):
-    org, facts, _, _, _, _ = await prepared(api, session, False)
+    org, facts, _ = await prepared(api, session, False)
     from core.domain.models import User
-    session.add(User(username="allocator", full_name="Synthetic accountant", role="accountant", status="active"))
+    user = await session.scalar(select(User).where(User.username == "allocator"))
+    user.role = "accountant"
     await session.commit()
     api.headers["X-User-Roles"] = "accountant"
     listing = await api.get(f"/accounting/organizations/{org}/stock-issue-invoices")
@@ -209,13 +218,14 @@ async def test_mixed_warehouse_reservation_only_creates_wms_tasks(api, session):
     tasks=(await session.scalars(select(Task))).all()
     assert len(tasks)==1 and tasks[0].warehouse=="Z" and tasks[0].qty==3
     facts=await SalesReservationSource().invoice_shipping_source(session,facts["document_id"],organization_id=org,expected_version=facts["version"],expected_content_sha256=facts["content_sha256"])
-    basis=await preview(session,org,facts)
-    command=ShipmentInput(source_key=uuid4(),expected_version=facts["version"],expected_content_sha256=facts["content_sha256"],
-        expected_reservation_digest=basis["reservation_digest"],expected_remaining_digest=basis["remaining_digest"],expected_physical_digest=basis["physical_digest"],
-        operation_date=date.today(),evidence="Synthetic mixed warehouses",lines=[{"line_no":1,"warehouse":"W","qty":"1"},{"line_no":2,"warehouse":"Z","qty":"1"}])
-    with pytest.raises(HTTPException) as rejected:
-        await create(session,org,facts,command,actor,execution_mode="document")
-    assert rejected.value.detail=="shipment_batch_mixes_execution_modes"
+    await configure_shipment_fixture(api, session, org, warehouse_names=("W", "Z"))
+    path = document_path(org, facts)
+    command = await request(api, org, facts, [
+        {"line_no": 1, "warehouse": "W", "qty": "1"}, {"line_no": 2, "warehouse": "Z", "qty": "1"},
+    ], preview_path=path + "/preview")
+    rejected = await api.post(path, json=command)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"] == "shipment_batch_mixes_execution_modes"
     assert await session.scalar(select(func.count()).select_from(StockMovement).where(StockMovement.kind=="out"))==0
 
 
