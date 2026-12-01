@@ -120,6 +120,7 @@ export function DealDrawerPreview({
   deal,
   stages,
   onClose,
+  onOpenDeal,
   onMoveStage,
   onUpdateFields,
   onAddTask,
@@ -133,6 +134,7 @@ export function DealDrawerPreview({
   deal: Deal | null;
   stages: Stage[];
   onClose: () => void;
+  onOpenDeal?: (dealId: string) => void;
   onMoveStage: (dealId: string, stageId: string) => void;
   onUpdateFields: (dealId: string, fields: Record<string, unknown>) => void;
   onAddTask: (dealId: string, title: string) => void;
@@ -1219,7 +1221,14 @@ export function DealDrawerPreview({
             </div>
 
             <footer className="border-t border-line px-[18px] py-3">
-              <Link href={`/crm/deals/${deal.id}`} className="block">
+              <Link
+                href={`/crm/deals/${deal.id}`}
+                onNavigate={onOpenDeal ? (event) => {
+                  event.preventDefault();
+                  onOpenDeal(deal.id);
+                } : undefined}
+                className="block"
+              >
                 <Button variant="secondary" block icon={<ArrowRight size={15} />}>
                   Открыть полную карточку
                 </Button>

@@ -2,8 +2,12 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("next/link", () => ({
-  default: ({ children, href }: { children: React.ReactNode; href: string }) => (
-    <a href={href}>{children}</a>
+  default: ({ children, href, onNavigate }: {
+    children: React.ReactNode;
+    href: string;
+    onNavigate?: (event: { preventDefault: () => void }) => void;
+  }) => (
+    <a href={href} onClick={(event) => onNavigate?.(event)}>{children}</a>
   ),
 }));
 // next/navigation: useRouter — для прокидывания router.push в double-click → /crm/deals/[id];
@@ -12,8 +16,9 @@ vi.mock("next/link", () => ({
 let mockSearchParams = new URLSearchParams();
 const routerReplace = vi.hoisted(() => vi.fn());
 const routerRefresh = vi.hoisted(() => vi.fn());
+const routerPush = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ push: vi.fn(), refresh: routerRefresh, replace: routerReplace, prefetch: vi.fn() }),
+  useRouter: () => ({ push: routerPush, refresh: routerRefresh, replace: routerReplace, prefetch: vi.fn() }),
   useSearchParams: () => mockSearchParams,
   usePathname: () => "/crm/deals",
 }));
@@ -83,6 +88,7 @@ vi.mock("@dnd-kit/core", () => ({
 }));
 
 import { DealsWorkspace } from "@/components/kanban/deals-workspace";
+import { DealBoardBackLink } from "@/components/kanban/deal-board-back-link";
 import * as api from "@/lib/api";
 import { nextStepPreset } from "@/lib/sales-stages";
 import type { Stage } from "@/lib/types";
@@ -100,6 +106,8 @@ function stubWinFetch(status = 200) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  routerPush.mockClear();
+  document.cookie = "aios_auth_generation=; Path=/; Max-Age=0";
   try {
     localStorage.clear();
   } catch {}
@@ -145,6 +153,34 @@ beforeEach(() => {
 });
 
 describe("DealsWorkspace (канбан)", () => {
+  it("восстанавливает поиск и выбранное превью при возврате из карточки 360", async () => {
+    document.cookie = "aios_auth_generation=123e4567-e89b-42d3-a456-426614174000; Path=/";
+    mockSearchParams = new URLSearchParams({ funnel: "repeat_clients", owner: "И" });
+    const board = render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
+    fireEvent.change(screen.getByPlaceholderText("Поиск сделок..."), { target: { value: "Поставка" } });
+    fireEvent.click(screen.getByTestId("deal-card-1"));
+    const drawer = await screen.findByRole("dialog", { name: "Превью сделки CRM-1" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Открыть полную карточку" }));
+
+    const detailUrl = new URL(routerPush.mock.lastCall?.[0], window.location.origin);
+    expect(detailUrl.pathname).toBe("/crm/deals/1");
+    expect([...detailUrl.searchParams.keys()]).toEqual(["boardReturn"]);
+    board.unmount();
+
+    const detail = render(<DealBoardBackLink dealId="1" token={detailUrl.searchParams.get("boardReturn") ?? undefined} />);
+    fireEvent.click(screen.getByRole("link", { name: "К сделкам" }));
+    const returnUrl = new URL(routerPush.mock.lastCall?.[0], window.location.origin);
+    expect(returnUrl.pathname).toBe("/crm/deals");
+    expect(returnUrl.searchParams.get("funnel")).toBe("repeat_clients");
+    expect(returnUrl.searchParams.get("owner")).toBe("И");
+    detail.unmount();
+
+    mockSearchParams = returnUrl.searchParams;
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
+    await waitFor(() => expect(screen.getByPlaceholderText("Поиск сделок...")).toHaveValue("Поставка"));
+    expect(within(screen.getByRole("dialog")).getByText("ООО Доска")).toBeVisible();
+  });
+
   it("рендерит колонки стадий и карточку сделки", () => {
     render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
     expect(screen.getByText("Новая заявка")).toBeInTheDocument();

@@ -23,6 +23,7 @@ import { DealCard, type DealCardPatch } from "@/components/kanban/deal-card";
 import { CallWindow } from "@/components/calls/call-window";
 import { DealDrawerPreview } from "@/components/kanban/deal-drawer-preview";
 import { ActionCockpit, type CockpitTab } from "@/components/kanban/action-cockpit";
+import { dealBoardHref, rememberDealBoardSelection, takeDealBoardSelection } from "@/lib/deal-board-return";
 import { lossGate } from "@/lib/deal-loss-api";
 import { LoseDealModal } from "@/components/kanban/lose-deal-modal";
 import {
@@ -1063,6 +1064,30 @@ export function DealsWorkspace({
   // Быстрый фильтр «действие сегодня/завтра» (мокап: actSeg «🔴 На сегодня / 🟠 На завтра»,
   // повторный клик снимает). Дата — next_step_at через канон dateBucketId (board.ts).
   const [actFilter, setActFilter] = useState<"today" | "tomorrow" | null>(null);
+  const boardHref = dealBoardHref(searchParams);
+
+  function openDeal(dealId: string) {
+    router.push(rememberDealBoardSelection(searchParams, { dealId, query, view, groupBy, stuckOnly, actFilter }));
+  }
+
+  useEffect(() => {
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      const selection = takeDealBoardSelection(boardHref);
+      if (!selection) return;
+      setQuery(selection.query);
+      setView(selection.view);
+      setGroupBy(selection.groupBy);
+      setStuckOnly(selection.stuckOnly);
+      setActFilter(selection.actFilter);
+      const sourceStages = initialCombinedStages?.flatMap((section) => section.stages) ?? initialStages;
+      const selected = sourceStages.flatMap((stage) => stage.deals).find((deal) => deal.id === selection.dealId);
+      setPreviewDeal(selected ?? null);
+    });
+    return () => { active = false; };
+  }, [boardHref, initialCombinedStages, initialStages]);
+
   const [now, setNow] = useState<number | null>(null);
   const [boardMsg, setBoardMsg] = useState<string | null>(null);
   const [lossReasons, setLossReasons] = useState<LossReason[]>(LOSS_REASONS);
@@ -2052,7 +2077,7 @@ export function DealsWorkspace({
                       extras={extras}
                       fmt={fmt}
                       onPreview={setPreviewDeal}
-                      onOpen={(d) => router.push(`/crm/deals/${d.id}`)}
+                      onOpen={(d) => openDeal(d.id)}
                     />
                   );
                 })}
@@ -2098,7 +2123,14 @@ export function DealsWorkspace({
                   return (
                   <tr key={deal.id} className="border-b border-line last:border-0 hover:bg-sunken">
                     <td className="px-4 py-2.5">
-                      <Link href={`/crm/deals/${deal.id}`} className="font-medium text-accent-ink">
+                      <Link
+                        href={`/crm/deals/${deal.id}`}
+                        onNavigate={(event) => {
+                          event.preventDefault();
+                          openDeal(deal.id);
+                        }}
+                        className="font-medium text-accent-ink"
+                      >
                         {deal.number}
                       </Link>
                     </td>
@@ -2150,7 +2182,7 @@ export function DealsWorkspace({
                 now={now}
                 cardExtras={combinedCardExtras}
                 onPreview={setPreviewDeal}
-                onOpen={(d) => router.push(`/crm/deals/${d.id}`)}
+                onOpen={(d) => openDeal(d.id)}
                 onAddDeal={openModal}
                 onError={setBoardMsg}
                 onRequestLoss={openLose}
@@ -2183,7 +2215,7 @@ export function DealsWorkspace({
                       extras={cardExtras(deal, stage.id)}
                       fmt={fmt}
                       onPreview={setPreviewDeal}
-                      onOpen={(d) => router.push(`/crm/deals/${d.id}`)}
+                      onOpen={(d) => openDeal(d.id)}
                     />
                   ))}
                 </Column>
@@ -2268,6 +2300,7 @@ export function DealsWorkspace({
         deal={previewDeal}
         stages={stages}
         onClose={() => setPreviewDeal(null)}
+        onOpenDeal={openDeal}
         onMoveStage={async (dealId, stageId) => {
           if (transitions.current.has(dealId)) { setBoardMsg(TRANSITION_PENDING_MSG); return; }
           const isCurrent = beginStageChange(dealId);

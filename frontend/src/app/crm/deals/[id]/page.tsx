@@ -1,9 +1,8 @@
 import { DealLossControl } from "@/components/kanban/lose-deal-modal";
 import { DealDocumentRegister } from "@/components/deal-document-register";
-import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
+import { DealBoardBackLink } from "@/components/kanban/deal-board-back-link";
 import { ChannelButtons } from "@/components/channels";
 import { DealActions } from "@/components/deal-actions";
 import { DealAiAssistant } from "@/components/deal-ai-assistant";
@@ -32,7 +31,7 @@ import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-
 import { PROGRESSION_STAGES, STAGE_BY_ID } from "@/lib/sales-stages";
 import type { DealDetail } from "@/lib/types";
 
-export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string }> }) {
+export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string }> }) {
   const { id } = await params;
   const query = await searchParams ?? {};
   const positive = (v: unknown): v is string => typeof v === "string" && /^[1-9]\d*$/.test(v) && Number.isSafeInteger(Number(v));
@@ -50,12 +49,7 @@ export default async function DealDetailPage({ params, searchParams }: { params:
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
       <div className="flex-1 overflow-y-auto bg-canvas text-ink">
         <div className="mx-auto max-w-[1280px] px-[22px] pb-10 pt-[18px]">
-        <Link
-          href="/crm/deals"
-          className="mb-3 inline-flex items-center gap-1 text-[12.5px] font-semibold text-muted hover:text-ink"
-        >
-          <ArrowLeft size={14} /> К сделкам
-        </Link>
+        <DealBoardBackLink dealId={id} token={query.boardReturn} />
 
         {/* ── ШАПКА ── */}
         <Card className="mb-3.5 px-[18px] py-[13px]">
