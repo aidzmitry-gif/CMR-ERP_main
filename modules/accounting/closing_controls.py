@@ -217,15 +217,21 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
     pending_bank = await pending_count(session, org_id, last)
 
     # Aggregate current evidence on the ledger side, including lines with no registration.
+    from modules.accounting.onec_vat_rehearsal import month_coverage
+
+    covered_input, covered_output = await month_coverage(session, org_id, month)
     input_lines = _vat_line_ids(org_id, first, last, "18").subquery("month_lines")
+    imported_input_line = input_lines.c.id.in_(covered_input)
     input_pending = or_(
         InputVatRegisterEntry.deduction_status.in_(input_vat_register.PENDING),
         InputVatRegisterEntry.eschf_status.in_(input_vat_register.PENDING_ESCHF),
     )
-    input_count, input_registered, input_unresolved = (await session.execute(select(
+    input_count, input_registered, input_unresolved, input_imported = (await session.execute(select(
         func.count(input_lines.c.id.distinct()),
-        func.count(InputVatRegisterEntry.line_id.distinct()),
+        func.count(case((or_(InputVatRegisterEntry.line_id.is_not(None), imported_input_line),
+                         input_lines.c.id)).distinct()),
         func.count(case((input_pending, 1))),
+        func.count(case((imported_input_line, input_lines.c.id)).distinct()),
     ).select_from(input_lines).outerjoin(
         InputVatRegisterEntry, and_(
             InputVatRegisterEntry.organization_id == org_id,
@@ -237,7 +243,10 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
     output_count = await session.scalar(select(func.count()).select_from(output_lines.subquery()))
     output_registered = 0
     output_unresolved = 0
+    imported_output_ids = set()
     if output_count:
+        if covered_output:
+            imported_output_ids = set(await session.scalars(output_lines.where(Line.id.in_(covered_output))))
         output_statuses = (await session.execute(select(
             OutputVatRegisterEntry.line_id, OutputVatRegisterEntry.tax_treatment, OutputVatRegisterEntry.eschf_status,
             OutputVatRegisterEntry.export_evidence,
@@ -246,7 +255,7 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
             OutputVatRegisterEntry.line_id.in_(output_lines),
             current_evidence(),
         ))).all()
-        output_registered = len({line_id for line_id, *_ in output_statuses})
+        output_registered = len({line_id for line_id, *_ in output_statuses} | imported_output_ids)
         output_unresolved = sum(
             output_needs_evidence(treatment, eschf, evidence)
             for _, treatment, eschf, evidence in output_statuses
@@ -693,9 +702,11 @@ async def snapshot(session, org_id: int, month: str, *, include_private_payroll:
         "vat": {"input_lines": input_count, "input_registered": input_registered,
                 "input_unregistered": input_unregistered,
                 "input_unresolved": int(input_unresolved),
+                "historical_input_lines": input_imported,
                 "output_lines": output_count, "output_registered": output_registered,
                 "output_unregistered": output_unregistered,
                 "output_unresolved": int(output_unresolved),
+                "historical_output_lines": len(imported_output_ids),
                 "statutory_certified": False},
         "fixed_assets": {"assets_due_by_date": asset_count,
                           "depreciation_receipts": depreciation_count,

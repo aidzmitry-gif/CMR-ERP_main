@@ -22,7 +22,7 @@ def load_verified(path, expected_digest):
     return json.loads(contents)
 
 
-async def stage_in_rehearsal(organization, package, currencies=None, *, close_quarter=None):
+async def stage_in_rehearsal(organization, package, currencies=None, *, close_quarter=None, historical_vat=None):
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -30,6 +30,7 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
     from modules.accounting.onec_ledger_close import finalize
     from modules.accounting.onec_ledger_intake import admit
     from modules.accounting.onec_ledger_replay import book_source
+    from modules.accounting.onec_vat_rehearsal import register
 
     target = make_url(os.environ["ONEC_REHEARSAL_DB_URL"])
     if target.drivername != "postgresql+psycopg" or target.host != "127.0.0.1":
@@ -44,6 +45,10 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
             booked = await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies)
         if close_quarter is None:
             return booked
+        if historical_vat is not None:
+            async with factory.begin() as session:
+                await register(session, organization, close_quarter, receipt["receipt_id"], receipt["digest"],
+                               historical_vat)
         async with factory.begin() as session:
             closed = await finalize(session, organization, close_quarter, receipt["receipt_id"], receipt["digest"])
         return {**booked, "historical_close": closed}
@@ -65,6 +70,8 @@ def main():
     parser.add_argument("--rehearsal-currencies", type=Path, help="Post rehearsal using the verified 1C reference-to-ISO map")
     parser.add_argument("--rehearsal-currencies-sha256")
     parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
+    parser.add_argument("--historical-vat", type=Path, help="Record reconciled 1C VAT registers before closing")
+    parser.add_argument("--historical-vat-sha256")
     args = parser.parse_args()
     if bool(args.replay) != bool(args.replay_sha256):
         parser.error("--replay and --replay-sha256 are required together")
@@ -77,6 +84,9 @@ def main():
         parser.error("--rehearsal-currencies requires its SHA-256 and --stage-org")
     if args.close_quarter and args.rehearsal_currencies is None:
         parser.error("--close-quarter requires --rehearsal-currencies")
+    if (bool(args.historical_vat) != bool(args.historical_vat_sha256)
+            or (args.historical_vat and not args.close_quarter)):
+        parser.error("--historical-vat requires its SHA-256 and --close-quarter")
     try:
         book = load_verified(args.book, args.book_sha256)
         certificate = load_verified(args.closing, args.closing_sha256)
@@ -93,10 +103,12 @@ def main():
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             currencies = (load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
                           if args.rehearsal_currencies else None)
+            historical_vat = (load_verified(args.historical_vat, args.historical_vat_sha256)
+                              if args.historical_vat else None)
             try:
                 result = asyncio.run(stage_in_rehearsal(
                     args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
-                    close_quarter=args.close_quarter,
+                    close_quarter=args.close_quarter, historical_vat=historical_vat,
                 ))
             except HistoricalReportPending as error:
                 parser.exit(1, f"{error}\n")

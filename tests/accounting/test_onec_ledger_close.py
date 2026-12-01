@@ -5,7 +5,13 @@ import pytest
 from sqlalchemy import func, select
 
 from core.domain.models import User
-from modules.accounting import onec_ledger_close, onec_ledger_intake, onec_ledger_replay, service
+from modules.accounting import (
+    onec_ledger_close,
+    onec_ledger_intake,
+    onec_ledger_replay,
+    onec_vat_rehearsal,
+    service,
+)
 from modules.accounting.closing_commands import checksum
 from modules.accounting.models import (
     AccessGrant,
@@ -17,6 +23,7 @@ from modules.accounting.models import (
     Policy,
 )
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
+from modules.accounting.onec_vat_source import REGISTERS
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
@@ -69,8 +76,25 @@ def _quarter_source(unp, *, historical_vat=False):
     }
 
 
-@pytest.mark.parametrize("historical_vat", (False, True), ids=("saved-report", "holds-unlinked-vat"))
-async def test_historical_quarter_closes_without_reposting_and_reopens_saved_report(issuance_pg, historical_vat):  # noqa: F811
+def _sales_register(posting):
+    org_ref = str(uuid4())
+    sales = {"Active": True, "LineNumber": "1", "Period": posting["period"],
+             "Recorder": posting["recorder"], "Recorder_Type": "StandardODATA." + posting["recorderType"],
+             "Организация_Key": org_ref, "НДС": "1.00"}
+    return {
+        "organization_ref": org_ref,
+        "registers": {
+            "format": 1, "scope": "2026-Q3",
+            "registers": {name: {"complete": True, "http": 200, "duplicates": 0, "readbackStable": True,
+                                 "inactiveInScope": 0, "rawCount": 1, "rows": [sales] if name == "sales" else []}
+                          for name in REGISTERS},
+        },
+        "returns": {"directOData": {"returns": [], "invoices": []}},
+    }
+
+
+@pytest.mark.parametrize("vat_case", ("no-vat", "missing-evidence", "historical-evidence"))
+async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, vat_case):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
     unp = "123456789"
@@ -92,7 +116,7 @@ async def test_historical_quarter_closes_without_reposting_and_reopens_saved_rep
                 organization_id=org_id, code=code, valid_from=start, title=code, category=category, cash=False,
                 currency_tracking=False, quantity_tracking=False, required_dimensions=[], normative_ref="Fixture",
             ))
-    package = _quarter_source(unp, historical_vat=historical_vat)
+    package = _quarter_source(unp, historical_vat=vat_case != "no-vat")
     digest = checksum(package)
     async with factory.begin() as session:
         source = await onec_ledger_intake.admit(session, org_id, package, digest)
@@ -101,7 +125,7 @@ async def test_historical_quarter_closes_without_reposting_and_reopens_saved_rep
             await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
         booked = await onec_ledger_replay.book_source(session, org_id, key, digest, {})
 
-    if historical_vat:
+    if vat_case == "missing-evidence":
         with pytest.raises(service.AccountingError, match=r"output_vat_register \(1\), непроведённых"):
             async with factory.begin() as session:
                 await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
@@ -110,12 +134,27 @@ async def test_historical_quarter_closes_without_reposting_and_reopens_saved_rep
             assert not await session.scalar(select(Period.id).where(Period.organization_id == org_id, Period.closed))
         return
 
+    if vat_case == "historical-evidence":
+        source_vat = _sales_register(package["book"]["source"]["ledger"][-1])
+        sale = source_vat["registers"]["registers"]["sales"]["rows"][0]
+        sale["НДС"] = "2.00"
+        with pytest.raises(service.AccountingError, match="не прошли сверку"):
+            async with factory.begin() as session:
+                await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+        sale["НДС"] = "1.00"
+        async with factory.begin() as session:
+            vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+
     async with factory.begin() as session:
         closed = await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
     first = await api.get(closed["report_path"])
     assert first.status_code == 200 and first.json()["report"]["status"] == "closed_periods"
     assert first.headers["Cache-Control"] == "private, no-store"
     assert first.json()["months"][-1]["closing_balances_cents"] == {"41": 1600}
+    if vat_case == "historical-evidence":
+        assert first.json()["report"]["historical_vat"] == vat_receipt
+        assert vat_receipt["signed_cents"] == {"output_accrual": 100}
+        assert first.json()["report"]["statutory_certified"] is False
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     async with factory.begin() as session:
@@ -125,4 +164,6 @@ async def test_historical_quarter_closes_without_reposting_and_reopens_saved_rep
         assert len(periods) == 3 and all(period.closed and period.closed_generation == period.generation for period in periods)
         with pytest.raises(service.AccountingError, match="новая сверка"):
             await onec_ledger_close.require_reopening_supported(session, org_id, "2026-08")
+        if vat_case == "historical-evidence":
+            assert await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat) == vat_receipt
     assert (await api.get(closed["report_path"])).json() == first.json()

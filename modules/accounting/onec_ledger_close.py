@@ -111,6 +111,7 @@ async def saved_report(session, org_id, quarter, receipt_id):
 
 
 async def finalize(session, org_id, quarter, receipt_id, digest):
+    from modules.accounting.onec_vat_rehearsal import quarter_result
     from modules.accounting.quarter_closing import quarter_months
 
     receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
@@ -133,6 +134,7 @@ async def finalize(session, org_id, quarter, receipt_id, digest):
     opening = await opening_import.read_receipt(session, org_id, booked["result"]["opening_receipt_id"])
     if opening is None or opening["source_digest"] != checksum(payload["opening"]):
         raise service.AccountingError("Начальные остатки не подтверждены квитанцией ERP по исходному пакету.")
+    historical_vat = await quarter_result(session, org_id, quarter, receipt_id, digest)
     before = await reports.report(session, org_id, start, end)
     checks = _monthly_checks(payload["book"]["source"], certificate, before, months)
     if before["pending_documents"] or len(before["opening_movements"]) != opening["control_totals"]["line_count"]:
@@ -166,6 +168,8 @@ async def finalize(session, org_id, quarter, receipt_id, digest):
                 "report": {key: after[key] for key in (
                     "from", "to", "status", "pending_documents", "trial_balance", "statutory_certified",
                 )}}
+    if historical_vat is not None:
+        snapshot["report"]["historical_vat"] = historical_vat
     saved = Audit(organization_id=org_id, action=ACTION, actor=ACTOR, detail={
         "quarter": quarter, "through_month": months[-1], "snapshot": snapshot, "digest": checksum(snapshot),
     })
