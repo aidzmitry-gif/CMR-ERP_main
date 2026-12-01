@@ -38,3 +38,34 @@ e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/procurement
 e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-scoped-claims.test.ts:generic-api-key:15
 e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:30
 e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:41
+
+# Reviewed CRM-FIN-Q3-001 browser and invoice test fixtures.
+# These entries identify only synthetic UUIDs, mock call tokens, and mocked method names.
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/deal-catalog-workflow.test.tsx:generic-api-key:22
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/deal-catalog-workflow.test.tsx:generic-api-key:23
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/deal-catalog-workflow.test.tsx:generic-api-key:24
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/deal-document-register.test.tsx:generic-api-key:271
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/deal-document-register.test.tsx:generic-api-key:281
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:23
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:27
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:451
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:490
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:529
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:557
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:599
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:647
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:778
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:78
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/invoice-late-reservation.test.tsx:generic-api-key:99
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:313
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:3546
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:3561
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:3597
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:574
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/catalog-picker-modal.test.tsx:generic-api-key:614
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/product-picker.test.tsx:generic-api-key:1811
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/product-picker.test.tsx:generic-api-key:1819
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/components/kanban/product-picker.test.tsx:generic-api-key:344
+2a2c1c8b839cb1942c3130df50600233cde5dcfb:frontend/src/lib/invoice-issuance-api-v3.test.ts:generic-api-key:1661
+2aff2517594e9c973adbb93a66506d12ea3e1424:frontend/src/components/kanban/deals-workspace.test.tsx:generic-api-key:157
+a1967b5a571b598d0d1a29e7e26ec245d18b28be:frontend/src/components/kanban/deal-drawer-preview.test.tsx:generic-api-key:613
