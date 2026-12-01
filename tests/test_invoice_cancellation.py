@@ -27,7 +27,7 @@ from tests.test_invoice_physical_shipments import configure_shipment_fixture, en
 
 
 async def prepared(api, session, *, wms_enabled=False):
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=not wms_enabled)
     if wms_enabled:
         from modules.wms.models import WarehouseDirectory
 
@@ -360,7 +360,7 @@ async def exercise_cancelled_invoice_replacement(api, session):
     from modules.sales.invoice_issuance import InvoiceIssuanceReceipt
     from modules.wms.invoice_reservations import InvoiceReservation
 
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     first_command, _ = await command(api, ids, base)
     first = await create(api, ids, first_command)
     assert first.status_code == 201, first.text

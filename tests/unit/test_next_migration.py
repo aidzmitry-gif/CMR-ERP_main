@@ -115,9 +115,12 @@ def test_release_head_preserves_the_joint_revision_and_exact_frozen_parents():
     duplicates = {revision for revision, count in Counter(definitions).items() if count > 1}
     assert not duplicates, f"Duplicate migration revisions: {sorted(duplicates)}"
     assert not parents - set(definitions), f"Missing migration parents: {sorted(parents - set(definitions))}"
-    assert {revision.revision for revision in scripts.walk_revisions()} == set(definitions)
-    # Registered additions preserve the exact frozen release and joint parents.
-    assert scripts.get_heads() == ["0204"]
+    heads = scripts.get_heads()
+    assert len(heads) == 1, f"Expected one release head, got {heads}"
+    release_chain = {revision.revision for revision in scripts.walk_revisions(head=heads[0])}
+    assert release_chain == set(definitions)
+    # Later migrations must preserve the frozen release and its exact joint parents.
+    assert "0204" in release_chain
     assert scripts.get_revision("0204").down_revision == "0203"
     assert scripts.get_revision("0203").down_revision == "0202"
     assert scripts.get_revision("0202").down_revision == "0201"

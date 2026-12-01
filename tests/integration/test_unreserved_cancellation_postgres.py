@@ -13,8 +13,10 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
@@ -69,7 +71,10 @@ async def unreserved_pg(issuance_pg):  # noqa: F811
             await apply_migration_action(session, "upgrade")
             await session.commit()
         else:
-            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0204"
+            scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+            head = scripts.get_current_head()
+            assert head and "0198" in {revision.revision for revision in scripts.walk_revisions(head=head)}
+            assert (await session.scalars(text("SELECT version_num FROM alembic_version"))).all() == [head]
     yield api, factory
 
 
