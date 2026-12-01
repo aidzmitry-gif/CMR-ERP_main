@@ -13,9 +13,11 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Callable
 
-from sqlalchemy import select
+from sqlalchemy import BigInteger, and_, case, cast, func, literal, or_, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.db.errors import is_retryable_transaction_error
 from core.domain.models import AuditLog, OutboxEvent
 
 logger = logging.getLogger("aios.eventbus")
@@ -35,6 +37,33 @@ def _call_id(value: object) -> str | None:
     return (value.strip() or None) if isinstance(value, str) else None
 
 
+def _organization_recovery_owner(organization_event_types):
+    raw_id = OutboxEvent.payload["organization_id"]
+    text_id = raw_id.as_string()
+    # PostgreSQL JSON text alone would identify the string "1" as organization 1.
+    # Guard the conversion as well so malformed data cannot abort discovery.
+    numeric_id = case((and_(
+        OutboxEvent.event_type.in_(organization_event_types), OutboxEvent.version == 1,
+        func.json_typeof(raw_id) == "number", text_id.regexp_match(r"^[1-9][0-9]{0,9}$"),
+    ), cast(text_id, BigInteger)))
+    return case((numeric_id <= 2147483647, numeric_id))
+
+
+def _organization_recovery_heads(event_types, owner):
+    pending = select(
+        OutboxEvent.id, owner.label("organization_id"),
+    ).where(
+        OutboxEvent.processed_at.is_(None), OutboxEvent.event_type.in_(event_types),
+    ).cte()
+    first = select(func.min(pending.c.id)).scalar_subquery()
+    barrier = select(func.min(pending.c.id)).where(pending.c.organization_id.is_(None)).scalar_subquery()
+    # Only the oldest row per book can advance. A shared dependency stays in
+    # order across all books, including rows before the recovery paging cursor.
+    return select(func.min(pending.c.id).label("event_id"), pending.c.organization_id).where(
+        or_(barrier.is_(None), pending.c.id < barrier, and_(pending.c.id == barrier, pending.c.id == first)),
+    ).group_by(pending.c.organization_id).subquery()
+
+
 @dataclass
 class EventContext:
     """Контекст доставки события обработчику: relay-сессия + фасад сервисов ядра.
@@ -47,6 +76,7 @@ class EventContext:
     session: AsyncSession
     services: object
     _after_commit: list[Callable[[], object]] | None = field(default=None, repr=False)
+    event_id: int | None = None
     occurred_at: datetime | None = None
 
     def after_commit(self, callback: Callable[[], object]) -> object | None:
@@ -70,13 +100,16 @@ class OutboxEventBus:
 
     def __init__(self) -> None:
         self._handlers: dict[str, list[Callable]] = defaultdict(list)
+        self._relay_cursors: dict[tuple[tuple[str, ...] | None, tuple[str, ...]], int] = {}
 
     def subscribe(self, event_type: str, handler: Callable) -> None:
         self._handlers[event_type].append(handler)
 
-    def emit(self, session: AsyncSession, event_type: str, payload: dict, version: int = 1) -> None:
+    def emit(self, session: AsyncSession, event_type: str, payload: dict, version: int = 1) -> OutboxEvent:
         """Записать событие в outbox в текущей транзакции (без немедленной доставки)."""
-        session.add(OutboxEvent(event_type=event_type, version=version, payload=payload))
+        event = OutboxEvent(event_type=event_type, version=version, payload=payload)
+        session.add(event)
+        return event
 
     async def dispatch(self, event_type: str, payload: dict, ctx: "EventContext | None" = None) -> None:
         """Вызвать подписчиков события (используется relay).
@@ -93,13 +126,16 @@ class OutboxEventBus:
         # Keep the shared relay context: handlers attach batch deduplication state
         # to it, and older callers also use duck-typed contexts.
         previous_date = getattr(ctx, "occurred_at", None)
+        previous_event_id = getattr(ctx, "event_id", None)
         if ctx is not None:
             ctx.occurred_at = event.created_at
+            ctx.event_id = event.id
         try:
             await self.dispatch(event.event_type, event.payload, ctx)
         finally:
             if ctx is not None:
                 ctx.occurred_at = previous_date
+                ctx.event_id = previous_event_id
         event.processed_at = datetime.now(timezone.utc)
         # Successful delivery and its immutable audit share the same transaction.
         session.add(
@@ -111,12 +147,92 @@ class OutboxEventBus:
             )
         )
 
+    async def relay_pending(self, session_factory, services, *, event_types=None, limit=100,
+                            organization_event_types=()) -> int:
+        """Deliver a bounded snapshot with a fresh transaction per event.
+
+        This worker owns its sessions. It never commits an ambient caller's work
+        or carries one event's domain locks into another event. All handlers of
+        one event, derived outbox rows, its audit and processed_at remain atomic.
+        Newly emitted events are picked up on the next pass. Ordinary failures
+        stop the normal pass; already committed earlier events remain durable.
+        An explicit organization-scoped recovery can continue with independent
+        books after rolling back the failed event.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Relay limit must be between 1 and 1000")
+        filter_key = tuple(sorted(set(event_types))) if event_types is not None else None
+        organization_key = tuple(sorted(set(organization_event_types)))
+        if organization_key and (filter_key is None or not set(organization_key) <= set(filter_key)):
+            raise ValueError("Organization recovery requires an explicit event filter")
+        cursor_key = (filter_key, organization_key)
+        cursor = self._relay_cursors.get(cursor_key, 0)
+        recovery_owner = None
+        async with session_factory() as discovery:
+            if organization_key and discovery.get_bind().dialect.name == "postgresql":
+                recovery_owner = _organization_recovery_owner(organization_key)
+                heads = _organization_recovery_heads(filter_key, recovery_owner)
+                event_id_column = heads.c.event_id
+                query = select(event_id_column, heads.c.organization_id)
+            else:
+                event_id_column = OutboxEvent.id
+                query = select(event_id_column, literal(None)).where(OutboxEvent.processed_at.is_(None))
+                if filter_key is not None:
+                    query = query.where(OutboxEvent.event_type.in_(filter_key))
+            ordered = query.order_by(event_id_column).limit(limit)
+            batch = (await discovery.execute(ordered.where(event_id_column > cursor))).all()
+            if not batch and cursor:
+                batch = (await discovery.execute(ordered)).all()
+        delivered = 0
+        for event_id, organization_id in batch:
+            notifications = []
+            async with session_factory() as session:
+                ctx = EventContext(session, services, _after_commit=notifications)
+                try:
+                    constraints = {}
+                    if recovery_owner is not None:
+                        predecessor = select(OutboxEvent.id).where(
+                            OutboxEvent.id < event_id, OutboxEvent.processed_at.is_(None),
+                            OutboxEvent.event_type.in_(filter_key),
+                        ).correlate(None)
+                        if organization_id is not None:
+                            predecessor = predecessor.where(
+                                or_(recovery_owner.is_(None), recovery_owner == organization_id),
+                            )
+                        # A producer may commit a smaller ID after discovery.
+                        # Read predecessors again in the statement locking this row.
+                        constraints["_predecessor_pending"] = predecessor.exists()
+                    delivered += await self.relay_once(session, ctx, event_types=filter_key,
+                                                       _only_event_id=event_id, **constraints)
+                except BaseException as error:
+                    self._relay_cursors[cursor_key] = event_id - 1
+                    await session.rollback()
+                    if (organization_id is None or not isinstance(error, Exception)
+                            or is_retryable_transaction_error(error)
+                            or (isinstance(error, DBAPIError) and error.connection_invalidated)):
+                        raise
+                    self._relay_cursors[cursor_key] = event_id
+                    logger.error("organization recovery relay error: event %d, organization %d (%s)",
+                                 event_id, organization_id, type(error).__name__)
+                    continue
+            # Scheduling hint only. Isolated poison/locked rows must not starve
+            # the next page. Ordinary errors stop before advancing this cursor.
+            self._relay_cursors[cursor_key] = event_id
+            for notify in notifications:
+                try:
+                    notify()
+                except Exception as exc:
+                    logger.error("post-commit relay notification error (%s)", type(exc).__name__)
+        return delivered
+
     async def relay_once(
         self,
         session: AsyncSession,
         ctx: "EventContext | None" = None,
         *,
         event_types=None,
+        _only_event_id: int | None = None,
+        _predecessor_pending=None,
     ) -> int:
         """Доставить необработанные события подписчикам и пометить processed_at.
 
@@ -135,6 +251,10 @@ class OutboxEventBus:
         )
         if event_types is not None:
             stmt = stmt.where(OutboxEvent.event_type.in_(event_types))
+        if _only_event_id is not None:
+            stmt = stmt.where(OutboxEvent.id == _only_event_id)
+        if _predecessor_pending is not None:
+            stmt = stmt.where(~_predecessor_pending)
         if session.get_bind().dialect.name == "postgresql":
             stmt = stmt.with_for_update(skip_locked=True)
         rows = (await session.execute(stmt)).scalars().all()

@@ -15,6 +15,7 @@ from sqlalchemy import engine_from_config, pool
 
 # Регистрируем модели на Base.metadata: сначала shared kernel ядра,
 # затем модели каждого включённого модуля (если у модуля они есть).
+import core.domain.document_source  # noqa: F401,E402
 import core.domain.models  # noqa: F401,E402
 from config.modules import ENABLED_MODULES
 from config.settings import get_settings
@@ -25,6 +26,15 @@ for _mod in ENABLED_MODULES:
         importlib.import_module(f"modules.{_mod}.models")
     except ModuleNotFoundError:
         pass
+
+if "accounting" in ENABLED_MODULES:
+    importlib.import_module("modules.accounting.shipment_return_reconciliation")
+    importlib.import_module("modules.accounting.shipment_return_posting")
+
+if "wms" in ENABLED_MODULES:
+    importlib.import_module("modules.wms.return_intake")
+    importlib.import_module("modules.wms.return_quality")
+    importlib.import_module("modules.wms.return_admission")
 
 config = context.config
 if config.config_file_name is not None:

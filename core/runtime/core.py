@@ -19,6 +19,7 @@ from core.runtime.contract import Permission, Reference, Role, TelegramCommand, 
 from core.services import Services
 
 logger = logging.getLogger("aios.core")
+TICK_COMMIT_FAILURE = "aios_tick_commit_failure"
 
 
 @dataclass
@@ -67,6 +68,8 @@ class Core:
         self.startup_hooks: list[Callable[[], Awaitable | None]] = []
         self.shutdown_hooks: list[Callable[[], Awaitable | None]] = []
         self.tick_hooks: list[Callable] = []
+        self.outbox_recovery_event_types: set[str] = set()
+        self.outbox_recovery_organization_event_types: set[str] = set()
         self.loaded_modules: list[str] = []
 
         # имя регистрирующегося сейчас модуля — выставляется загрузчиком,
@@ -147,6 +150,8 @@ class Core:
         """Периодический фоновый шаг (вызывается из фонового цикла каждую итерацию).
 
         Сигнатура хука: ``async def hook(session, services)``. Транзакцией владеет
-        цикл — он открывает сессию и коммитит после хука. В проде тяжёлые задачи —
-        Temporal/таймеры; здесь — лёгкий поллер (как relay/escalate)."""
+        цикл — он открывает сессию и коммитит после хука. Хук может передать
+        async callback(session) через session.info[TICK_COMMIT_FAILURE].
+        Цикл вызывает его только после ошибки commit в этой сессии.
+        В проде тяжёлые задачи — Temporal/таймеры; здесь — лёгкий поллер."""
         self.tick_hooks.append(hook)

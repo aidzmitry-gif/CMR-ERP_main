@@ -1,7 +1,9 @@
 "use client";
 
+import { userInitials } from "@/lib/user-initials";
 import clsx from "clsx";
 import {
+  AlertCircle,
   BarChart3,
   Boxes,
   Box,
@@ -17,6 +19,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
+  RefreshCw,
   Scale,
   Settings,
   ShoppingCart,
@@ -26,7 +29,7 @@ import {
   Workflow,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type IconCmp = React.ComponentType<{ size?: number }>;
@@ -57,8 +60,8 @@ const MODULES: ModuleItem[] = [
     sub: [
       { label: "Продажи", href: "/crm/sales" },
       { label: "Лиды", href: "/crm/leads" },
-      { label: "Клиенты" },
-      { label: "Контакты" },
+      { label: "Клиенты", href: "/crm/clients" },
+      { label: "Контакты", href: "/crm/contacts" },
       { label: "Сделки", href: "/crm/deals" },
       { label: "Звонки", href: "/crm/calls" },
       { label: "Каталог · подбор", href: "/crm/catalog" },
@@ -83,13 +86,19 @@ const MODULES: ModuleItem[] = [
     Icon: ShoppingCart,
     href: "/erp/procurement",
     sub: [
-      { label: "Воронка закупок", href: "/erp/procurement" },
-      { label: "Поставщики" },
+      { label: "Обзор и воронка", href: "/erp/procurement" },
+      { label: "План закупок", href: "/erp/procurement/planning" },
+      { label: "Заказы и машины", href: "/erp/procurement/orders" },
+      { label: "Накладные на поступление", href: "/erp/procurement/receipts" },
+      { label: "Запросы цен (RFQ)", href: "/erp/procurement/rfq" },
+      { label: "Поставщики", href: "/erp/procurement/suppliers" },
       { label: "Претензии поставщикам", href: "/erp/procurement/claims" },
-      { label: "Номенклатура · SKU" },
-      { label: "Документы" },
-      { label: "AI-агенты" },
-      { label: "Аналитика" },
+      { label: "Номенклатура · SKU", href: "/erp/spravochniki/sku" },
+      { label: "Калькулятор себестоимости", href: "/erp/procurement/cost-calc" },
+      { label: "Дополнительные расходы", href: "/erp/procurement/additional-expenses" },
+      { label: "Документы юрлица", href: "/erp/procurement/company-documents" },
+      { label: "Юрлица и связи", href: "/erp/procurement/ownership" },
+      { label: "AI-агенты (планируется)" },
     ],
   },
   {
@@ -121,6 +130,7 @@ const MODULES: ModuleItem[] = [
       { label: "Приёмка (QC)", href: "/erp/wms/receipts" },
       { label: "Задачи (подбор/размещение)", href: "/erp/wms/tasks" },
       { label: "Движения", href: "/erp/wms/movements" },
+      { label: "Резервы", href: "/erp/wms/reservations" },
       { label: "Размещение (ячейки)", href: "/erp/wms/locations" },
       { label: "Остатки 1С", href: "/erp/wms/stock" },
       { label: "Остаток (движения)", href: "/erp/wms/balances" },
@@ -133,6 +143,7 @@ const MODULES: ModuleItem[] = [
   },
   { slug: "logistics", label: "Логистика", Icon: Truck, href: "/erp/logistics" },
   { slug: "finance", label: "Финансы", Icon: Wallet, href: "/erp/finance" },
+  { slug: "accounting", label: "Бухгалтерия", Icon: Wallet, href: "/erp/accounting" },
   {
     slug: "marketing",
     label: "Маркетинг",
@@ -203,6 +214,7 @@ const MODULES: ModuleItem[] = [
     href: "/erp/spravochniki",
     sub: [
       { label: "Каталог", href: "/erp/spravochniki" },
+      { label: "План счетов", href: "/erp/spravochniki/accounts" },
       { label: "Контрагенты", href: "/erp/spravochniki/counterparty" },
       { label: "Курсы валют · НДС", href: "/erp/spravochniki/rates" },
       { label: "Дедупликация", href: "/erp/spravochniki/merge" },
@@ -213,17 +225,6 @@ const MODULES: ModuleItem[] = [
   },
   { slug: "it", label: "IT и настройки", Icon: Settings, href: "/erp/settings" },
 ];
-
-function initials(name: string): string {
-  return name
-    .replace(/[«».·/]/g, " ")
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0])
-    .join("")
-    .toUpperCase();
-}
 
 // localStorage-ключи пользовательских настроек сайдбара.
 // TODO(Step B): collapsed → cookie (как THEME_INIT_SCRIPT), уберёт width-флэш при первой отрисовке.
@@ -305,15 +306,17 @@ function applySubOrder(items: SubItem[], order: string[] | undefined): SubItem[]
 }
 
 interface SidebarProps {
-  // доступные UI-слаги модулей для текущей роли; null/undefined → показывать все
-  // (backend недоступен или standalone-рендер). Источник — матрица config/access.py.
+  // null/undefined сохраняет legacy/standalone-рендер всех модулей.
+  // Ошибка OIDC-доступа передаётся отдельно и всегда скрывает навигацию.
   allowedSlugs?: string[] | null;
+  accessUnavailable?: boolean;
   userName?: string;
   roleTitle?: string;
 }
 
-export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}) {
+export function Sidebar({ allowedSlugs, accessUnavailable = false, userName, roleTitle }: SidebarProps = {}) {
   const pathname = usePathname() || "";
+  const router = useRouter();
 
   // collapsed (rail) — пользовательский тоггл, в localStorage.
   // hoverExpanded — временное раскрытие при наведении (overlay, не толкает контент).
@@ -360,30 +363,21 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
 
   // Применяем пользовательский порядок + фильтр по правам.
   const visibleModules = useMemo(() => {
+    if (accessUnavailable) return [];
     const ordered = applyOrder(MODULES, order);
     return allowedSlugs == null ? ordered : ordered.filter((m) => allowedSlugs.includes(m.slug));
-  }, [order, allowedSlugs]);
+  }, [order, allowedSlugs, accessUnavailable]);
 
-  const crmActive =
-    pathname.startsWith("/crm/sales") ||
-    pathname.startsWith("/crm/deals") ||
-    pathname.startsWith("/crm/leads") ||
-    pathname.startsWith("/crm/calls") ||
-    pathname.startsWith("/crm/catalog") ||
-    pathname.startsWith("/crm/docs") ||
-    pathname.startsWith("/crm/regular") ||
-    pathname.startsWith("/crm/shipments") ||
-    pathname.startsWith("/crm/margin") ||
-    pathname.startsWith("/crm/plan") ||
-    pathname.startsWith("/crm/rop");
-
-  const marketingActive = pathname.startsWith("/erp/marketing");
+  function withinRoute(href?: string): boolean {
+    return !!href && (pathname === href || pathname.startsWith(href + "/"));
+  }
 
   function moduleActive(m: ModuleItem): boolean {
-    if (m.slug === "crm") return crmActive;
-    if (m.slug === "marketing") return marketingActive;
-    if (m.slug === "spravochniki") return pathname.startsWith("/erp/spravochniki");
-    return !!m.href && pathname === m.href;
+    // CRM includes tasks/mail and the legacy plan route; the owner dashboard
+    // belongs to Home. Borrowed links (such as procurement's SKU) keep their
+    // destination module's context rather than opening two module menus.
+    if (m.slug === "crm") return withinRoute("/crm") && !withinRoute("/crm/owner");
+    return withinRoute(m.href);
   }
 
   function subActive(href?: string): boolean {
@@ -657,13 +651,35 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
             </div>
           )}
 
+          {accessUnavailable ? (
+            <div role="alert" className={clsx(
+              "mb-3 text-sm text-amber-900 dark:text-amber-100",
+              showFull ? "rounded-lg border border-amber-400 bg-amber-50 p-3 dark:bg-amber-950" : "flex flex-col items-center gap-2",
+            )}>
+              <AlertCircle size={18} aria-hidden />
+              <p className={showFull ? "my-2" : "sr-only"}>Не удалось загрузить разделы. Повторите попытку.</p>
+              <button
+                type="button"
+                aria-label="Повторить загрузку разделов"
+                title="Повторить загрузку разделов"
+                onClick={() => router.refresh()}
+                className={clsx("inline-flex items-center justify-center gap-2 rounded border border-current hover:bg-amber-100 dark:hover:bg-amber-900", showFull ? "px-2 py-1" : "h-7 w-7")}
+              >
+                <RefreshCw size={14} aria-hidden />
+                {showFull && "Повторить"}
+              </button>
+            </div>
+          ) : visibleModules.length === 0 ? (
+            <p role="status" className={showFull ? "px-3 py-2 text-sm text-muted" : "sr-only"}>Нет доступных разделов.</p>
+          ) : null}
+
           {visibleModules.map((m) => {
             const active = moduleActive(m);
             const isDragSrc = draggingSlug === m.slug;
             const rowCls = clsx(
               "group relative flex items-center gap-3 rounded-lg text-sm font-medium transition-colors",
               showFull ? "px-3 py-2" : "h-10 justify-center",
-              active ? "bg-accent-soft text-accent-ink" : "text-muted hover:bg-sunken",
+              active ? m.slug === "procurement" ? "bg-accent text-white shadow-sm" : "bg-accent-soft text-accent-ink" : "text-muted hover:bg-sunken",
               editing && showFull && "cursor-grab active:cursor-grabbing",
               isDragSrc && "opacity-40",
             );
@@ -706,14 +722,14 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
                 {/* Подменю активного модуля — в раскрытом виде. В edit-mode подразделы
                     тоже становятся draggable (см. handleSubDrag*). */}
                 {showFull && m.sub && active && (
-                  <div className="mb-1 mt-1 flex flex-col">
+                  <div role="group" aria-label={m.slug === "procurement" ? "Разделы закупок" : `${m.label}: разделы`} className={clsx("mb-1 mt-1 flex flex-col", m.slug === "procurement" && "ml-5 border-l border-line pl-1")}>
                     {applySubOrder(m.sub, subOrder[m.slug]).map((s) => {
                       const sactive = subActive(s.href);
                       const isSubDragSrc =
                         draggingSub?.module === m.slug && draggingSub?.label === s.label;
                       const scls = clsx(
                         "flex items-center gap-2 rounded-lg py-1.5 pr-3 text-sm",
-                        editing ? "pl-4" : "pl-11",
+                        editing ? "pl-4" : m.slug === "procurement" ? "pl-3 text-[13px]" : "pl-11",
                         sactive
                           ? "font-medium text-accent-ink"
                           : "text-muted hover:bg-sunken",
@@ -729,7 +745,7 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
                               aria-hidden
                             />
                           )}
-                          <span className="truncate">{s.label}</span>
+                          <span className={m.slug === "procurement" ? "min-w-0 leading-5" : "truncate"}>{s.label}</span>
                         </>
                       );
                       return (
@@ -742,7 +758,7 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
                           onDragEnd={handleSubDragEnd}
                         >
                           {s.href && !editing ? (
-                            <Link href={s.href} className={scls}>
+                            <Link href={s.href} className={scls} aria-current={sactive ? "page" : undefined}>
                               {subBody}
                             </Link>
                           ) : (
@@ -794,7 +810,7 @@ export function Sidebar({ allowedSlugs, userName, roleTitle }: SidebarProps = {}
               className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-500 to-indigo-500 text-xs font-semibold text-white"
               title={`${userName} — Моя карточка`}
             >
-              {initials(userName)}
+              {userInitials(userName)}
             </Link>
             {showFull && (
               <>

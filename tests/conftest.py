@@ -32,6 +32,22 @@ from config.modules import ENABLED_MODULES
 from core.db.base import Base
 from core.runtime.app import create_app
 from core.runtime.deps import get_session
+from modules.procurement import (  # noqa: F401 — tables declared outside models.py
+    ownership,
+    receipt_documents,
+)
+from modules.sales import (  # noqa: F401 — immutable allocations/receipts
+    deal_loss,
+    invoice_cancellation,
+    invoice_issuance,
+    invoice_reconciliation,
+    invoice_settlements,
+)
+from modules.wms import (  # noqa: F401 — durable event tables
+    invoice_reservations,
+    primary_receipts,
+    reservation_events,
+)
 
 for _module in ENABLED_MODULES:
     try:
@@ -50,6 +66,17 @@ def tmp_path() -> Path:
     path = root / uuid4().hex
     path.mkdir()
     return path
+
+
+def make_private_test_dir(path: Path) -> None:
+    """Use private POSIX modes and inherited Windows ACLs for synthetic file roots."""
+    path.mkdir(mode=0o700 if os.name != "nt" else 0o777)
+
+
+@pytest.fixture
+def accounting_pg_revision(request):
+    """Use current head unless a migration roundtrip explicitly requests history."""
+    return getattr(request, "param", "head")
 
 
 @pytest_asyncio.fixture
@@ -74,6 +101,7 @@ AUTHED_HEADERS = {"X-User-Roles": "director"}
 @pytest_asyncio.fixture
 async def api(session):
     app = create_app()
+    app.state.core.services.db.session_factory = async_sessionmaker(session.bind, expire_on_commit=False)
 
     async def _override():
         yield session
@@ -90,6 +118,7 @@ async def api(session):
 async def ai_api(session):
     """API-клиент с включённым AI-слоем (mock-режим шлюза) — для AI-эндпоинтов."""
     app = create_app()
+    app.state.core.services.db.session_factory = async_sessionmaker(session.bind, expire_on_commit=False)
 
     async def _override():
         yield session
@@ -107,6 +136,7 @@ async def ai_api(session):
 async def api_no_gateways(session):
     """API-клиент с отключёнными шлюзами 1С/склад/ЕГР — для защитных 503-веток."""
     app = create_app()
+    app.state.core.services.db.session_factory = async_sessionmaker(session.bind, expire_on_commit=False)
 
     async def _override():
         yield session
@@ -128,6 +158,7 @@ async def services(session):
     """Сервисы загруженного приложения (event_bus, stock, …) — для прямого вызова
     фоновых шагов (``core.on_tick``) в тестах. Операции идут над тест-сессией ``session``."""
     app = create_app()
+    app.state.core.services.db.session_factory = async_sessionmaker(session.bind, expire_on_commit=False)
     return app.state.core.services
 
 
@@ -141,3 +172,15 @@ def pytest_collection_modifyitems(items) -> None:
             item.add_marker("integration")
         else:
             item.add_marker("api")
+
+
+@pytest_asyncio.fixture
+async def synthetic_sales_party(session):
+    """A complete local MDM buyer for API tests unrelated to party selection."""
+    from core.domain.models import Counterparty
+
+    party = Counterparty(name="c", legal_name="Synthetic buyer", unp="100000001",
+                         requisites={"legal_address": "Synthetic test address"})
+    session.add(party)
+    await session.commit()
+    return party

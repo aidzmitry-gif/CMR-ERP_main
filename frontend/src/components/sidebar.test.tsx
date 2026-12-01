@@ -50,6 +50,127 @@ vi.mock("next/navigation", () => ({
 import { Sidebar } from "@/components/sidebar";
 
 describe("Sidebar", () => {
+  it.each([
+    ["/erp/wms/inventory", "Склад: разделы", "Инвентаризация"],
+    ["/erp/wms/inventory/7", "Склад: разделы", "Инвентаризация"],
+    ["/erp/wms/locations/7/label", "Склад: разделы", "Размещение (ячейки)"],
+    ["/erp/wms/settings", "Склад: разделы", null],
+    ["/erp/production/norms", "Производство: разделы", "Нормы и нормативы"],
+    ["/erp/production/bom", "Производство: разделы", "Спецификации · BOM"],
+    ["/erp/hr/worktime", "HR: разделы", "Учёт времени"],
+    ["/erp/office/contracts", "Офис-менеджер: разделы", null],
+    ["/erp/knowledge/enrollments", "База знаний: разделы", null],
+    ["/crm/tasks", "CRM: разделы", null],
+    ["/crm/mail", "CRM: разделы", null],
+    ["/crm/plan", "CRM: разделы", null],
+  ])("сохраняет собственное подменю на %s", async (path, groupName, activeLabel) => {
+    mockUsePathname.mockReturnValue(path!);
+    render(<Sidebar />);
+    const group = await screen.findByRole("group", { name: groupName! });
+    expect(screen.getAllByRole("group")).toHaveLength(1);
+    if (activeLabel) {
+      expect(screen.getByRole("link", { name: activeLabel, exact: true })).toHaveAttribute("aria-current", "page");
+    }
+    expect(group).toBeVisible();
+    expect(screen.getByRole("link", { name: "Закупки", exact: true })).toHaveAttribute("href", "/erp/procurement");
+  });
+
+  it.each([
+    ["/erp/accounting/opening-stock", "Бухгалтерия"],
+    ["/erp/settings/access", "IT и настройки"],
+  ])("подсвечивает модуль без подменю на %s", async (path, label) => {
+    mockUsePathname.mockReturnValue(path);
+    render(<Sidebar />);
+    expect(await screen.findByRole("link", { name: label, exact: true })).toHaveClass("bg-accent-soft");
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+  });
+
+  it.each(["/erp/wms-shadow", "/erp/marketing-archive", "/erp/spravochniki-backup", "/crm2/clients"])(
+    "не раскрывает чужой модуль по похожему префиксу %s", async (path) => {
+      mockUsePathname.mockReturnValue(path);
+      render(<Sidebar />);
+      await screen.findByRole("link", { name: "CRM", exact: true });
+      expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    },
+  );
+
+  it("переход по общей ссылке SKU раскрывает Справочники, а не Закупки", async () => {
+    mockUsePathname.mockReturnValue("/erp/spravochniki/sku");
+    render(<Sidebar />);
+    expect(await screen.findByRole("group", { name: "Справочники: разделы" })).toBeVisible();
+    expect(screen.queryByRole("group", { name: "Разделы закупок" })).not.toBeInTheDocument();
+  });
+
+  it("вложенный адрес недоступного склада не раскрывает складские ссылки", async () => {
+    mockUsePathname.mockReturnValue("/erp/wms/inventory/7");
+    render(<Sidebar allowedSlugs={["crm"]} />);
+    await screen.findByRole("link", { name: "CRM", exact: true });
+    expect(screen.queryByRole("group")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Инвентаризация", exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Склад", exact: true })).not.toBeInTheDocument();
+  });
+
+  it("панель владельца остаётся отдельным разделом без раскрытого CRM", async () => {
+    mockUsePathname.mockReturnValue("/crm/owner");
+    render(<Sidebar />);
+    expect(await screen.findByRole("link", { name: "Главная", exact: true })).toHaveClass("bg-accent-soft");
+    expect(screen.queryByRole("group", { name: "CRM: разделы" })).not.toBeInTheDocument();
+  });
+
+  it.each(["/erp/procurement/planning", "/erp/procurement/orders/12", "/erp/procurement/rfq"])("keeps procurement navigation on %s", async (path) => {
+    mockUsePathname.mockReturnValue(path);
+    render(<Sidebar allowedSlugs={["procurement"]} />);
+    const group = await screen.findByRole("group", { name: "Разделы закупок" });
+    expect(group).toContainElement(screen.getByRole("link", { name: "Накладные на поступление" }));
+    const active = path.includes("/orders/") ? "Заказы и машины" : path.endsWith("/rfq") ? "Запросы цен (RFQ)" : "План закупок";
+    expect(screen.getByRole("link", { name: active })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Обзор и воронка" })).not.toHaveAttribute("aria-current");
+  });
+
+  it("shows unavailable access without exposing fallback module links", async () => {
+    render(<Sidebar accessUnavailable allowedSlugs={["home", "crm"]} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Не удалось загрузить разделы");
+    expect(screen.queryByText("Главная")).toBeNull();
+    expect(screen.queryByText("CRM")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Сделки", exact: true })).toBeNull();
+  });
+
+  it("distinguishes verified empty access from a loading failure", async () => {
+    render(<Sidebar allowedSlugs={[]} />);
+    expect(await screen.findByRole("status")).toHaveTextContent("Нет доступных разделов");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Повторить загрузку разделов" })).toBeNull();
+  });
+
+  it("offers one safe read retry in a collapsed sidebar", async () => {
+    localStorage.setItem("aios-sidebar-collapsed", "1");
+    render(<Sidebar accessUnavailable allowedSlugs={[]} />);
+    const retry = await screen.findByRole("button", { name: "Повторить загрузку разделов" });
+    fireEvent.click(retry);
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(localStorage.getItem("aios-sidebar-collapsed")).toBe("1");
+    expect(screen.queryByRole("link", { name: "Сделки", exact: true })).toBeNull();
+  });
+
+  it("restores only authorized navigation after access recovers", async () => {
+    const { rerender } = render(<Sidebar accessUnavailable allowedSlugs={[]} />);
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    rerender(<Sidebar accessUnavailable={false} allowedSlugs={["crm"]} />);
+    expect(await screen.findByRole("link", { name: "Сделки", exact: true })).toHaveAttribute("href", "/crm/deals");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Закупки")).toBeNull();
+  });
+
+  it.each([["/crm/clients", "Клиенты"], ["/crm/contacts", "Контакты"]])(
+    "раскрывает CRM и подключает навигацию на %s", async (path, label) => {
+      mockUsePathname.mockReturnValue(path);
+      render(<Sidebar allowedSlugs={["home", "crm"]} />);
+      const link = await screen.findByRole("link", { name: label, exact: true });
+      expect(link).toHaveAttribute("href", path);
+      expect(screen.getByRole("link", { name: "Сделки", exact: true })).toHaveAttribute("href", "/crm/deals");
+    },
+  );
   it("рендерит навигацию по модулям, включая лиды и сделки", async () => {
     // Сайдбар по умолчанию — свёрнутый rail (collapsed); подписи модулей есть в DOM
     // только при развороте (showFull). Разворачиваем через localStorage-настройку,

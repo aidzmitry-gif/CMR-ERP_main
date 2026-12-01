@@ -9,7 +9,10 @@ export default async function ProcurementSuppliersPage() {
 
   return (
     <AppShell crumbs={["ERP", "Закупки", "Поставщики"]}>
-      <ProcurementSuppliersTable initial={suppliers} />
+      <div className="flex min-w-0 flex-1 flex-col">
+
+        <ProcurementSuppliersTable initial={suppliers} />
+      </div>
     </AppShell>
   );
 }

@@ -1,6 +1,9 @@
 """Pydantic-схемы модуля Office."""
 from __future__ import annotations
 
+from datetime import date
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -46,6 +49,12 @@ class OfficeDocOut(BaseModel):
     finance_ref: str = ""
     legal_ref: str = ""
     overdue_days: int = 0
+
+
+class OfficeDocListOut(OfficeDocOut):
+    verified_delivery_status: Literal["planned", "assigned", "in_transit", "delivered", "withdrawn"] | None = None
+    verified_delivery_carrier: str | None = None
+    verified_delivery_on: date | None = None
 
 
 class StageUpdate(BaseModel):

@@ -9,6 +9,7 @@ from uuid import uuid4
 from httpx import ASGITransport, AsyncClient
 
 from config.settings import get_settings
+from core.domain.models import Counterparty
 
 
 async def test_health_and_modules_on_postgres(pg_app):
@@ -19,9 +20,17 @@ async def test_health_and_modules_on_postgres(pg_app):
 
 
 async def test_deal_crud_on_postgres(pg_app):
+    factory = pg_app._transport.app.state.core.services.db.session_factory
+    async with factory() as seed:
+        party = Counterparty(name="ООО ПГ", unp=str(100000000 + uuid4().int % 800000000),
+                             requisites={"address": "Synthetic legal address"})
+        seed.add(party)
+        await seed.commit()
+        party_id = party.id
     r = await pg_app.post(
         "/sales/deals",
-        json={"number": "PG-DEAL-1", "title": "Интеграция", "counterparty": "ООО ПГ", "amount": 1000},
+        json={"number": "PG-DEAL-1", "title": "Интеграция", "counterparty": "ООО ПГ",
+              "counterparty_id": party_id, "amount": 1000},
     )
     assert r.status_code == 201
     deal_id = r.json()["id"]
@@ -38,7 +47,19 @@ async def test_deal_crud_on_postgres(pg_app):
     assert any(e["event_type"] == "sales.deal.created" for e in events)
 
 
-async def test_lead_lifecycle_on_postgres(pg_app):
+async def test_lead_lifecycle_on_postgres(pg_app, postgres_url):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from core.domain.models import User
+    owner_name = f"PG Owner {uuid4().hex}"
+    engine = create_async_engine(postgres_url)
+    try:
+        async with async_sessionmaker(engine)() as session:
+            session.add(User(username=owner_name, full_name=owner_name, employee_id=1000000000 + uuid4().int % 1000000000,
+                             department="Продажи", role="sales", status="active"))
+            await session.commit()
+    finally:
+        await engine.dispose()
     lead = (
         await pg_app.post(
             "/leads",
@@ -46,7 +67,7 @@ async def test_lead_lifecycle_on_postgres(pg_app):
         )
     ).json()
     await pg_app.post(f"/leads/{lead['id']}/qualify")
-    routed = (await pg_app.post(f"/leads/{lead['id']}/route")).json()
+    routed = (await pg_app.post(f"/leads/{lead['id']}/route", json={"assigned_to": owner_name})).json()
     assert routed["assigned_to"]
 
     conv = await pg_app.post(f"/leads/{lead['id']}/convert")

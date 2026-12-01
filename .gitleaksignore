@@ -27,3 +27,14 @@ bbc20250497c932ecb0e79e4dafc1465449a134b:tests/test_identity_invitation.py:gener
 9f2bf3601140affcc4d6eb5eb078d9a52160e7af:connectors/docs/1c-odata-setup.md:curl-auth-user:122
 # documented placeholder credentials
 9f2bf3601140affcc4d6eb5eb078d9a52160e7af:connectors/docs/1c-odata-setup.md:curl-auth-user:129
+
+# Reviewed synthetic test operation UUIDs from accepted ERP frontend projection; no credentials.
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/accounting-payroll-evidence-upload.test.tsx:generic-api-key:6
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:6
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:11
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:16
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/accounting-payroll-organization-review.test.tsx:generic-api-key:10
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/components/erp/procurement-receipts.test.tsx:generic-api-key:207
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-scoped-claims.test.ts:generic-api-key:15
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:30
+e3ce5523f23fa91d6909af3d8f738a01c3f7b74e:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:41

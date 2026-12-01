@@ -1,24 +1,102 @@
 """Тесты ERP-модулей: создание записей и регистрация в ядре."""
+# ruff: noqa: F811 -- imported pytest fixture
+
+import pytest_asyncio
+
+from modules.office.shipping_associations import (  # noqa: F401
+    OfficeInvoiceAssociation,
+    ShippingReviewAssignment,
+)
+from tests.reservation_source import event_context, invoice
+from tests.test_logistics_invoice_binding import exact as logistics_invoice  # noqa: F401
+
+INVENTORY_CONFIRM = {"expected_source": "wms_physical", "journal_complete": True,
+                     "source_evidence": "Synthetic complete physical journal"}
 
 
-async def test_procurement(api):
-    r = await api.post(
-        "/procurement/requests", json={"supplier": "ООО Поставщик", "item": "Болты", "qty": 100}
+async def seed_opening_stock(session, org, sku, qty, warehouse, *, location_id=None):
+    """Test fixture: a pre-existing opening balance, never a supplier receipt."""
+    from decimal import Decimal
+
+    from modules.wms.models import StockMovement
+
+    session.add(StockMovement(organization_id=org, sku_code=sku, warehouse=warehouse,
+                              kind="in", qty=Decimal(str(qty)), reason="receipt",
+                              location_id=location_id, note="Synthetic opening balance"))
+    await session.commit()
+
+
+@pytest_asyncio.fixture
+async def erp_organization(api):
+    """Explicit actor and company grant through the real accounting API."""
+    api.headers["X-User"] = "erp-test-owner"
+    response = await api.post(
+        "/accounting/organizations",
+        json={"name": "Synthetic ERP company", "unp": "999999992"},
     )
-    assert r.status_code == 201
-    assert r.json()["stage"] == "need"
-    assert r.json()["number"].startswith("ЗАК-")
-    items = (await api.get("/procurement/requests")).json()
-    assert any(i["item"] == "Болты" for i in items)
-    # доска воронки: стадии по порядку, заявка в первой колонке
-    board = (await api.get("/procurement/board")).json()
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def test_procurement(api, session, erp_organization):
+    from datetime import date
+    from uuid import uuid4
+
+    from core.runtime.funnel import build_board
+    from modules.procurement import routes
+    from modules.procurement.models import PurchaseRequest
+    from modules.procurement.ownership import PurchaseOwnership
+    from modules.procurement.stages import STAGES
+
+    path = f"/procurement/organizations/{erp_organization}/requests"
+    headers = {"X-Expected-Principal": "erp-test-owner"}
+    command = {"request_key": str(uuid4()),
+               "document": {"supplier": "ООО Поставщик", "item": "Болты", "qty": 100, "amount": "0.00"},
+               "ownership_evidence": "Synthetic ERP request belongs to this test company"}
+    created = await api.post(path, json=command, headers=headers)
+    assert created.status_code == 201, created.text
+    receipt = created.json()
+    assert receipt["stage"] == "need"
+    assert receipt["number"].startswith(f"ЗАК-{date.today().year}-")
+    owner = await session.get(PurchaseOwnership, receipt["ownership_id"])
+    assert (owner.organization_id, owner.kind, owner.source_id) == (erp_organization, "request", receipt["request_id"])
+
+    listing_path = f"/procurement/organizations/{erp_organization}/owned-sources?kind=request"
+    listing = await api.get(listing_path)
+    assert listing.status_code == 200, listing.text
+    items = listing.json()["items"]
+    item = next(i for i in items if i["id"] == receipt["request_id"])
+    assert item["item"] == "Болты" and item["quantity"] == "100" and item["stage"] == "need"
+    # Common reads stay retired; a company-scoped success must not reopen them.
+    assert (await api.get("/procurement/requests")).status_code == 410
+    assert (await api.get("/procurement/board")).status_code == 410
+    # Retain the existing card/stage projection assertions using the owned row.
+    row = await session.get(PurchaseRequest, receipt["request_id"])
+    board = build_board(STAGES, [row], routes._to_card).model_dump()
     assert [s["id"] for s in board["stages"]][0] == "need"
     assert sum(s["count"] for s in board["stages"]) >= 1
-    # балл поставщика на карточке — реальный (по supplier_id); без привязки поставщика — пусто
-    await api.patch(f"/procurement/requests/{r.json()['id']}", json={"stage": "nego"})
-    board2 = (await api.get("/procurement/board")).json()
+
+    stage_path = path + f'/{receipt["request_id"]}/stage'
+    assert (await api.patch(stage_path, json={"expected_stage": "need", "stage": "nego"}, headers=headers)).status_code == 409
+    for expected, target in (("need", "sourcing"), ("sourcing", "nego")):
+        moved = await api.patch(stage_path, json={"expected_stage": expected, "stage": target}, headers=headers)
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["stage"] == target
+    row = await session.get(PurchaseRequest, receipt["request_id"], populate_existing=True)
+    board2 = build_board(STAGES, [row], routes._to_card).model_dump()
     nego = next(s for s in board2["stages"] if s["id"] == "nego")
-    assert nego["cards"][0]["score"] == ""  # supplier_id не задан → балла нет (не заглушка «8.7»)
+    assert nego["count"] == 1 and nego["cards"][0]["id"] == receipt["request_id"]
+    assert nego["cards"][0]["score"] == ""  # no supplier_id means no invented supplier score
+    current = await api.get(listing_path)
+    assert current.status_code == 200, current.text
+    assert next(i for i in current.json()["items"] if i["id"] == receipt["request_id"])["stage"] == "nego"
+    replay = await api.post(path, json=command, headers=headers)
+    assert replay.status_code == 201 and replay.json() == receipt
+    other = await api.post("/accounting/organizations", json={"name": "Other synthetic ERP company", "unp": "999999993"})
+    assert other.status_code == 201, other.text
+    other_listing = await api.get(f'/procurement/organizations/{other.json()["id"]}/owned-sources?kind=request')
+    assert other_listing.status_code == 200, other_listing.text
+    assert all(i["id"] != receipt["request_id"] for i in other_listing.json()["items"])
 
 
 async def test_production(api):
@@ -30,27 +108,62 @@ async def test_production(api):
     assert [s["id"] for s in board["stages"]][0] == "queue"
 
 
-async def test_wms(api):
-    r = await api.post("/wms/movements", json={"sku_code": "AKB-60", "kind": "in", "qty": 50})
-    assert r.status_code == 201
-    movements = (await api.get("/wms/movements")).json()
+async def test_wms(api, session, erp_organization):
+    from decimal import Decimal
+
+    from sqlalchemy import func, select
+
+    from core.domain.models import User
+    from modules.wms.models import WarehouseOp
+
+    # Explicit company/warehouse opening movement, not a supplier primary receipt.
+    r = await api.post("/wms/movements", json={"organization_id": erp_organization, "warehouse": "Минск",
+                        "sku_code": "AKB-60", "kind": "in", "qty": 50, "reason": "opening"})
+    assert r.status_code == 201, r.text
+    assert (r.json()["organization_id"], r.json()["warehouse"], r.json()["qty"]) == (erp_organization, "Минск", 50.0)
+    movements = (await api.get(f"/wms/movements?organization_id={erp_organization}&warehouse=Минск")).json()
     assert movements[0]["sku_code"] == "AKB-60" and movements[0]["kind"] == "in"
-    # воронка складских операций
+    # The retired unscoped writer cannot create a pretend warehouse operation.
+    assert await session.scalar(select(func.count()).select_from(WarehouseOp)) == 0
     op = await api.post("/wms/ops", json={"counterparty": "ООО Поставка", "title": "Металл", "items_count": 12, "amount": 500000})
-    assert op.status_code == 201 and op.json()["stage"] == "inbound"
-    moved = await api.patch(f"/wms/ops/{op.json()['id']}", json={"stage": "receiving"})
-    assert moved.json()["stage"] == "receiving"
-    assert len((await api.get("/wms/ops")).json()) >= 1
-    assert (await api.patch("/wms/ops/999999", json={"stage": "qc"})).status_code == 404
+    assert op.status_code == 409, op.text
+    assert await session.scalar(select(func.count()).select_from(WarehouseOp)) == 0
+    # Historical read compatibility has explicit legacy fixtures. Actual QC,
+    # acceptance and putaway/pick remain covered by unchanged test_wms_tasks.
+    waiting = WarehouseOp(number="ОП-LEGACY-1", counterparty="ООО Поставка", title="Металл",
+                          items_count=12, amount=Decimal("500000.00"), stage="inbound")
+    receiving = WarehouseOp(number="ОП-LEGACY-2", counterparty="ООО Поставка", title="Металл",
+                            items_count=12, amount=Decimal("500000.00"), stage="receiving")
+    session.add_all([waiting, receiving])
+    await session.commit()
+    moved = await api.patch(f"/wms/ops/{waiting.id}", json={"stage": "receiving"})
+    assert moved.status_code == 409, moved.text
+    assert (await api.patch("/wms/ops/999999", json={"stage": "qc"})).status_code == 409
+    await session.refresh(waiting)
+    await session.refresh(receiving)
+    assert waiting.stage == "inbound" and receiving.stage == "receiving"
+    assert waiting.items_count == receiving.items_count == 12
+    assert waiting.amount == receiving.amount == Decimal("500000.00")
+    assert await session.scalar(select(func.count()).select_from(WarehouseOp)) == 2
+    historical = (await api.get("/wms/ops")).json()
+    assert len(historical) >= 1
+    assert {row["id"] for row in historical} == {waiting.id, receiving.id}
     board = (await api.get("/wms/board")).json()
     assert [s["id"] for s in board["stages"]][0] == "inbound"
-    # на приёмке карточка получает soft-панель пересчёта и кнопку-действие
+    inbound = next(s for s in board["stages"] if s["id"] == "inbound")
+    assert inbound["count"] == 1 and inbound["cards"][0]["id"] == waiting.id
+    # Retain historical receiving-card details/action without claiming real QC.
     recv = next(s for s in board["stages"] if s["id"] == "receiving")
+    assert recv["count"] == 1 and recv["cards"][0]["id"] == receiving.id
     assert recv["cards"][0]["details"] and recv["cards"][0]["action"] == "Завершить приёмку"
     # RBAC воронки операций: чтение — wms.read (логистика ок), запись — wms.count (логистика 403)
-    assert (await api.get("/wms/ops", headers={"X-User-Roles": "logistics"})).status_code == 200
+    session.add(User(username="erp-history-logistician", full_name="Synthetic history reader", role="logistics", status="active"))
+    await session.commit()
+    logistics_headers = {"X-User": "erp-history-logistician", "X-User-Roles": "logistics"}
+    assert (await api.get("/wms/ops", headers=logistics_headers)).status_code == 200
     assert (await api.post("/wms/ops", json={"title": "x"},
-                           headers={"X-User-Roles": "logistics"})).status_code == 403
+                           headers=logistics_headers)).status_code == 403
+    assert await session.scalar(select(func.count()).select_from(WarehouseOp)) == 2
 
 
 async def test_wms_stock_mirror(api, session):
@@ -89,8 +202,8 @@ async def test_wms_stock_no_gateway(api_no_gateways):
     assert data["gateway"] is False and data["rows"] == []
 
 
-async def test_wms_inventory(api, session):
-    """Инвентаризация: populate из 1С → факт → расхождение в деньгах → проведение; RBAC."""
+async def test_wms_inventory(api, session, erp_organization):
+    """Физический журнал юрлица → пересчёт; стоимость из глобального зеркала не используется."""
     from decimal import Decimal
 
     from core.domain.models import Sku
@@ -101,19 +214,20 @@ async def test_wms_inventory(api, session):
                           qty_available=Decimal(41), cost=Decimal(230)))
     await session.commit()
 
-    # создать документ и наполнить ожидаемым из 1С
-    doc = (await api.post("/wms/inventory", json={"warehouse": "Минск"})).json()
+    await seed_opening_stock(session, erp_organization, "AKB-60", 41, "Минск")
+    payload = {"organization_id": erp_organization, "warehouse": "Минск", **INVENTORY_CONFIRM}
+    doc = (await api.post("/wms/inventory", json=payload)).json()
     assert doc["status"] == "open" and doc["number"].startswith("ИНВ-2026-")
     det = (await api.post(f"/wms/inventory/{doc['id']}/populate")).json()
     line = next(line for line in det["lines"] if line["sku_code"] == "AKB-60")
-    assert line["expected_qty"] == 41.0 and line["unit_cost"] == 230.0
+    assert line["expected_qty"] == 41.0 and line["unit_cost"] is None
     assert line["counted_qty"] is None and line["variance"] is None
 
-    # внести факт → недостача 3 шт = −690 BYN
+    # Недостача известна количественно; бухгалтерская стоимость требует отдельного источника.
     upd = (await api.patch(f"/wms/inventory/lines/{line['id']}", json={"counted_qty": 38})).json()
-    assert upd["variance"] == -3.0 and upd["variance_value"] == -690.0
+    assert upd["variance"] == -3.0 and upd["variance_value"] is None
     det = (await api.get(f"/wms/inventory/{doc['id']}")).json()
-    assert det["summary"]["shortages"] == 1 and det["summary"]["shortage_value"] == -690.0
+    assert det["summary"]["shortages"] == 1 and det["summary"]["shortage_value"] is None
 
     # провести → done; повторная правка строки запрещена (409)
     done = (await api.post(f"/wms/inventory/{doc['id']}/complete")).json()
@@ -122,24 +236,43 @@ async def test_wms_inventory(api, session):
     assert reedit.status_code == 409
 
     # RBAC: пересчёт (wms.count) только у склада; логистика (только wms.read) — 403
-    assert (await api.post("/wms/inventory", json={"warehouse": "Минск"},
-                           headers={"X-User-Roles": "warehouse"})).status_code == 201
-    assert (await api.post("/wms/inventory", json={"warehouse": "Минск"},
-                           headers={"X-User-Roles": "logistics"})).status_code == 403
+    from core.domain.models import User
+
+    session.add_all([
+        User(username="erp-test-counter", full_name="Synthetic warehouse counter", role="warehouse", status="active"),
+        User(username="erp-test-logistician", full_name="Synthetic inventory reader", role="logistics", status="active"),
+    ])
+    await session.commit()
+    warehouse_headers = {"X-User": "erp-test-counter", "X-User-Roles": "warehouse"}
+    logistics_headers = {"X-User": "erp-test-logistician", "X-User-Roles": "logistics"}
+    # A module role alone does not authorize this company's journal.
+    assert (await api.post("/wms/inventory", json=payload, headers=warehouse_headers)).status_code == 403
+    for subject in ("erp-test-counter", "erp-test-logistician"):
+        grant = await api.put(f"/accounting/organizations/{erp_organization}/members",
+                              json={"subject": subject, "role": "reader"})
+        assert grant.status_code == 200, grant.text
+    warehouse_count = await api.post("/wms/inventory", json=payload,
+                                     headers=warehouse_headers)
+    assert warehouse_count.status_code == 201, warehouse_count.text
+    assert (await api.post("/wms/inventory", json=payload,
+                           headers=logistics_headers)).status_code == 403
 
 
-async def test_wms_operational(api, session):
-    """Операции (приёмка/отгрузка/перемещение/коррекция) → движения + оперативный остаток."""
-    from types import SimpleNamespace
+async def test_wms_operational(api, session, erp_organization):
+    """Операции склада поверх начального остатка → движения и оперативный остаток."""
 
     from modules.wms.events import on_stock_released
+    from modules.wms.models import WarehouseDirectory
 
-    loc1 = (await api.post("/wms/locations", json={"warehouse": "Минск", "zone": "A", "code": "A-01"})).json()
-    loc2 = (await api.post("/wms/locations", json={"warehouse": "Минск", "zone": "A", "code": "A-02"})).json()
+    session.add(WarehouseDirectory(organization_id=erp_organization, name="Минск", title="Synthetic operation warehouse",
+                                   wms_enabled=True, created_by="erp-test-owner"))
+    await session.commit()
+    loc1 = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-01"})).json()
+    loc2 = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-02"})).json()
     assert loc1["is_active"] is True
 
-    base = {"sku_code": "AKB-60", "warehouse": "Минск"}
-    assert (await api.post("/wms/receipt", json={**base, "qty": 10, "location_id": loc1["id"]})).status_code == 201
+    base = {"organization_id": erp_organization, "sku_code": "AKB-60", "warehouse": "Минск"}
+    await seed_opening_stock(session, erp_organization, "AKB-60", 10, "Минск", location_id=loc1["id"])
     assert (await api.post("/wms/shipment", json={**base, "qty": 3, "location_id": loc1["id"]})).status_code == 201
     tr = await api.post("/wms/transfer", json={**base, "qty": 2, "from_location_id": loc1["id"], "to_location_id": loc2["id"]})
     assert tr.status_code == 201 and len(tr.json()) == 2 and tr.json()[0]["doc_ref"].startswith("TRF-")
@@ -159,19 +292,37 @@ async def test_wms_operational(api, session):
     assert (await api.post("/wms/transfer", json={**base, "qty": 1,
             "from_location_id": loc1["id"], "to_location_id": loc1["id"]})).status_code == 400
 
-    # снятие резерва (событие sales) → приходное движение reason=release
-    await on_stock_released({"items": [{"sku_code": "AKB-60", "warehouse": "Минск", "qty": 5}]},
-                            SimpleNamespace(session=session))
+    # Снятие резерва не создаёт физический приход и не меняет остаток.
+    from sqlalchemy import select
+
+    from modules.wms.events import on_stock_reserved
+    from modules.wms.models import StockMovement, Task
+    from modules.wms.reservation_events import ReservationEventState, ReservationPick
+
+    payload = {"document_id": 7, "organization_id": erp_organization,
+               "items": [{"sku_code": "AKB-60", "warehouse": "Минск", "qty": 5}]}
+    before_ids = list((await session.scalars(select(StockMovement.id).order_by(StockMovement.id))).all())
+    doc = await invoice(session, 7, payload["items"], erp_organization)
+    await on_stock_reserved(payload, event_context(session))
+    doc.reserve_status = "released"
+    await session.flush()
+    await on_stock_released(payload, event_context(session))
+    await on_stock_released(payload, event_context(session))
     await session.commit()
-    rel = (await api.get("/wms/movements?reason=release")).json()
-    assert rel and rel[0]["kind"] == "in" and rel[0]["qty"] == 5.0
+    picks = (await session.scalars(select(Task).join(ReservationPick).where(
+        ReservationPick.document_id == 7))).all()
+    assert len(picks) == 1 and picks[0].status == "canceled"
+    assert (await session.get(ReservationEventState, 7)).state == "released"
+    assert list((await session.scalars(select(StockMovement.id).order_by(StockMovement.id))).all()) == before_ids
+    assert (await api.get("/wms/movements?reason=release")).json() == []
+    assert (await api.get("/wms/balances?sku=AKB-60")).json() == bal
 
     # RBAC: операции (wms.count) только у склада; логистика (wms.read) — 403
-    assert (await api.post("/wms/receipt", json={**base, "qty": 1},
+    assert (await api.post("/wms/adjustment", json={**base, "qty": 1},
             headers={"X-User-Roles": "logistics"})).status_code == 403
 
 
-async def test_wms_inventory_adjustment_movements(api, session):
+async def test_wms_inventory_adjustment_movements(api, session, erp_organization):
     """Проведение инвентаризации пишет корректирующие движения в журнал WMS (не в 1С)."""
     from decimal import Decimal
 
@@ -183,25 +334,30 @@ async def test_wms_inventory_adjustment_movements(api, session):
                           qty_available=Decimal(30), cost=Decimal(300)))
     await session.commit()
 
-    doc = (await api.post("/wms/inventory", json={"warehouse": "Гомель"})).json()
+    await seed_opening_stock(session, erp_organization, "ZU-15A", 30, "Гомель")
+    doc = (await api.post("/wms/inventory", json={"organization_id": erp_organization, "warehouse": "Гомель", **INVENTORY_CONFIRM})).json()
     det = (await api.post(f"/wms/inventory/{doc['id']}/populate")).json()
     line = next(line for line in det["lines"] if line["sku_code"] == "ZU-15A")
     await api.patch(f"/wms/inventory/lines/{line['id']}", json={"counted_qty": 27})  # недостача 3
     assert (await api.post(f"/wms/inventory/{doc['id']}/complete")).json()["status"] == "done"
 
-    adj = (await api.get("/wms/movements?reason=adjustment")).json()
-    row = next(m for m in adj if m["sku_code"] == "ZU-15A")
+    response = await api.get("/wms/movements?reason=adjustment")
+    assert response.status_code == 200, response.text
+    adj = response.json()
+    matches = [m for m in adj if m["sku_code"] == "ZU-15A"]
+    assert len(matches) == 1, "Completed inventory must expose one owned adjustment"
+    row = matches[0]
     assert row["kind"] == "out" and row["qty"] == 3.0 and row["doc_ref"] == doc["number"]
 
 
-async def test_wms_receipt_qc(api, session):
+async def test_wms_receipt_qc(api, session, erp_organization):
     """Событие прихода → документ приёмки pending_qc БЕЗ движения; QC фиксирует решение."""
     from types import SimpleNamespace
 
     from modules.wms.events import on_goods_received
 
     await on_goods_received(
-        {"item": "AKB-60", "qty": 20, "warehouse": "Минск", "entity_ref": "purchase:7"},
+        {"organization_id": erp_organization, "item": "AKB-60", "qty": 20, "warehouse": "Минск", "entity_ref": "purchase:7"},
         SimpleNamespace(session=session),
     )
     await session.commit()
@@ -218,10 +374,10 @@ async def test_wms_receipt_qc(api, session):
 
     qc = await api.post(
         f"/wms/receipts/{rid}/qc",
-        json={"decisions": [{"line_id": line["id"], "accepted_qty": 18, "rejected_qty": 2,
+        json={"expected_revision": det["qc_revision"], "decisions": [{"line_id": line["id"], "accepted_qty": 18, "rejected_qty": 2,
                              "reject_reason": "бой"}], "decided_by": "Кладовщик"},
     )
-    assert qc.status_code == 200
+    assert qc.status_code == 200, qc.text
     l2 = qc.json()["lines"][0]
     assert l2["accepted_qty"] == 18.0 and l2["rejected_qty"] == 2.0 and l2["reject_reason"] == "бой"
 
@@ -230,24 +386,31 @@ async def test_wms_receipt_qc(api, session):
                            headers={"X-User-Roles": "logistics"})).status_code == 403
 
 
-async def test_wms_receipt_accept(api, session):
+async def test_wms_receipt_accept(api, session, erp_organization):
     """Проведение приёмки: приход по факту QC (брак не на балансе), идемпотентно."""
     from types import SimpleNamespace
 
     from modules.wms.events import on_goods_received
+    from modules.wms.models import WarehouseDirectory
+
+    session.add(WarehouseDirectory(organization_id=erp_organization, name="Брест", title="Synthetic receipt warehouse",
+                                   wms_enabled=True, created_by="erp-test-owner"))
+    await session.commit()
 
     await on_goods_received(
-        {"item": "AKB-100", "qty": 15, "warehouse": "Брест", "entity_ref": "purchase:9"},
+        {"organization_id": erp_organization, "item": "AKB-100", "qty": 15, "warehouse": "Брест", "entity_ref": "purchase:9"},
         SimpleNamespace(session=session),
     )
     await session.commit()
     rid = (await api.get("/wms/receipts?status=pending_qc")).json()[0]["id"]
-    line = (await api.get(f"/wms/receipts/{rid}")).json()["lines"][0]
-    await api.post(
+    det = (await api.get(f"/wms/receipts/{rid}")).json()
+    line = det["lines"][0]
+    qc = await api.post(
         f"/wms/receipts/{rid}/qc",
-        json={"decisions": [{"line_id": line["id"], "accepted_qty": 12, "rejected_qty": 3,
+        json={"expected_revision": det["qc_revision"], "decisions": [{"line_id": line["id"], "accepted_qty": 12, "rejected_qty": 3,
                              "reject_reason": "скол"}]},
     )
+    assert qc.status_code == 200, qc.text
     acc = await api.post(f"/wms/receipts/{rid}/accept")
     assert acc.status_code == 200 and acc.json()["status"] == "accepted"
 
@@ -263,24 +426,32 @@ async def test_wms_receipt_accept(api, session):
     assert len((await api.get("/wms/movements?reason=receipt")).json()) == len(mv)
 
 
-async def test_wms_tasks(api, session):
+async def test_wms_tasks(api, session, erp_organization):
     """accept приёмки → put-away задача; её завершение перемещает остаток; pick → out."""
     from types import SimpleNamespace
 
     from modules.wms.events import on_goods_received
+    from modules.wms.models import WarehouseDirectory
 
-    recv = (await api.post("/wms/locations", json={"warehouse": "Минск", "zone": "RECV", "code": "RECV-01"})).json()
-    perm = (await api.post("/wms/locations", json={"warehouse": "Минск", "zone": "A", "code": "A-10"})).json()
+    session.add(WarehouseDirectory(organization_id=erp_organization, name="Минск", title="Synthetic task warehouse",
+                                   wms_enabled=True, created_by="erp-test-owner"))
+    await session.commit()
+
+    recv = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "RECV", "code": "RECV-01"})).json()
+    perm = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-10"})).json()
     await on_goods_received(
-        {"item": "REBAR-10", "qty": 100, "warehouse": "Минск", "entity_ref": "purchase:11"},
+        {"organization_id": erp_organization, "item": "REBAR-10", "qty": 100, "warehouse": "Минск", "entity_ref": "purchase:11"},
         SimpleNamespace(session=session),
     )
     await session.commit()
     rid = (await api.get("/wms/receipts?status=pending_qc")).json()[0]["id"]
-    line = (await api.get(f"/wms/receipts/{rid}")).json()["lines"][0]
-    await api.post(f"/wms/receipts/{rid}/qc",
-                   json={"decisions": [{"line_id": line["id"], "accepted_qty": 100, "location_id": recv["id"]}]})
-    await api.post(f"/wms/receipts/{rid}/accept")
+    det = (await api.get(f"/wms/receipts/{rid}")).json()
+    line = det["lines"][0]
+    qc = await api.post(f"/wms/receipts/{rid}/qc",
+                   json={"expected_revision": det["qc_revision"], "decisions": [{"line_id": line["id"], "accepted_qty": 100, "location_id": recv["id"]}]})
+    assert qc.status_code == 200, qc.text
+    accepted = await api.post(f"/wms/receipts/{rid}/accept")
+    assert accepted.status_code == 200, accepted.text
 
     tasks = (await api.get("/wms/tasks?kind=putaway&status=open")).json()
     t = next(t for t in tasks if t["sku_code"] == "REBAR-10")
@@ -291,12 +462,12 @@ async def test_wms_tasks(api, session):
     assert bal.get("A-10") == 100.0 and bal.get("RECV-01", 0) == 0.0
 
     # put-away done без ячейки назначения → 400
-    t2 = (await api.post("/wms/tasks", json={"kind": "putaway", "sku_code": "X", "qty": 1,
+    t2 = (await api.post("/wms/tasks", json={"organization_id": erp_organization, "kind": "putaway", "sku_code": "X", "qty": 1,
                                              "warehouse": "Минск", "from_location_id": recv["id"]})).json()
     assert (await api.patch(f"/wms/tasks/{t2['id']}", json={"status": "done"})).status_code == 400
 
     # pick → расход reason=pick
-    tp = (await api.post("/wms/tasks", json={"kind": "pick", "sku_code": "REBAR-10", "qty": 20,
+    tp = (await api.post("/wms/tasks", json={"organization_id": erp_organization, "kind": "pick", "sku_code": "REBAR-10", "qty": 20,
                                              "warehouse": "Минск", "from_location_id": perm["id"]})).json()
     await api.patch(f"/wms/tasks/{tp['id']}", json={"status": "done"})
     picks = (await api.get("/wms/movements?reason=pick")).json()
@@ -307,22 +478,39 @@ async def test_wms_tasks(api, session):
                            headers={"X-User-Roles": "logistics"})).status_code == 403
 
 
-async def test_wms_outbound(api, session):
+async def test_wms_outbound(api, session, erp_organization):
     """Резерв из sales создаёт pick-задачи; упаковка (/pack) нейтральна для остатка."""
-    from types import SimpleNamespace
 
     from modules.wms.events import on_stock_reserved
+    from modules.wms.models import WarehouseDirectory
 
+    session.add(WarehouseDirectory(organization_id=erp_organization, name="Минск",
+        title="Synthetic outbound warehouse", wms_enabled=True, created_by="erp-test-owner"))
+    await session.commit()
+
+    await invoice(session, 5, [{"sku_code": "ROLL-3", "qty": "10"}], erp_organization)
     await on_stock_reserved(
-        {"doc_ref": "DEAL-5", "items": [{"sku_code": "ROLL-3", "warehouse": "Минск", "qty": 10}]},
-        SimpleNamespace(session=session),
+        {"document_id": 5, "organization_id": erp_organization, "doc_ref": "DEAL-5", "items": [{"sku_code": "ROLL-3", "warehouse": "Минск", "qty": 10}]},
+        event_context(session),
     )
     await session.commit()
-    picks = (await api.get("/wms/tasks?kind=pick&status=open")).json()
-    assert any(t["sku_code"] == "ROLL-3" and t["qty"] == 10.0 and t["doc_ref"] == "DEAL-5" for t in picks)
+    from sqlalchemy import select
+
+    from modules.wms.models import StockMovement, Task
+    from modules.wms.reservation_events import ReservationPick
+
+    assert await session.scalar(select(StockMovement.id)) is None
+    linked = (await session.scalars(select(Task).join(ReservationPick).where(
+        ReservationPick.document_id == 5))).all()
+    assert len(linked) == 1 and linked[0].qty == 10
+    assert linked[0].organization_id == erp_organization, "Reservation pick must retain source company"
+    response = await api.get("/wms/tasks?kind=pick&status=open")
+    assert response.status_code == 200, response.text
+    picks = response.json()
+    assert any(t["sku_code"] == "ROLL-3" and t["qty"] == 10.0 and t["doc_ref"] == "sales:document:5" for t in picks)
 
     before = sum(r["qty"] for r in (await api.get("/wms/balances?sku=ROLL-3")).json()["rows"])
-    pk = await api.post("/wms/pack", json={"sku_code": "ROLL-3", "qty": 10, "warehouse": "Минск", "doc_ref": "DEAL-5"})
+    pk = await api.post("/wms/pack", json={"organization_id": erp_organization, "sku_code": "ROLL-3", "qty": 10, "warehouse": "Минск", "doc_ref": "DEAL-5"})
     assert pk.status_code == 201 and len(pk.json()) == 2
     after = sum(r["qty"] for r in (await api.get("/wms/balances?sku=ROLL-3")).json()["rows"])
     assert after == before  # упаковка balance-нейтральна (физический расход — отгрузка)
@@ -331,7 +519,7 @@ async def test_wms_outbound(api, session):
                            headers={"X-User-Roles": "logistics"})).status_code == 403
 
 
-async def test_wms_reconciliation(api, session):
+async def test_wms_reconciliation(api, session, erp_organization):
     """Сверка теневого остатка WMS с зеркалом 1С: diff и его денежная оценка."""
     from decimal import Decimal
 
@@ -342,7 +530,7 @@ async def test_wms_reconciliation(api, session):
     session.add(StockItem(sku_code="LFP-12-100", warehouse="Минск",
                           qty_available=Decimal(14), cost=Decimal(1850)))
     await session.commit()
-    await api.post("/wms/receipt", json={"sku_code": "LFP-12-100", "qty": 10, "warehouse": "Минск"})
+    await seed_opening_stock(session, erp_organization, "LFP-12-100", 10, "Минск")
 
     rec = (await api.get("/wms/reconciliation")).json()
     assert rec["gateway"] is True
@@ -396,8 +584,8 @@ async def test_wms_alerts(api, session):
                            headers={"X-User-Roles": "logistics"})).status_code == 403
 
 
-async def test_wms_cycle_count(api, session):
-    """Запуск плана цикл-каунта → заполненный из 1С документ инвентаризации + сдвиг срока."""
+async def test_wms_cycle_count(api, session, erp_organization):
+    """Запуск плана → документ по физическому журналу юрлица + сдвиг срока."""
     from decimal import Decimal
 
     from core.domain.models import Sku
@@ -408,9 +596,10 @@ async def test_wms_cycle_count(api, session):
         StockItem(sku_code="ROLL-5", warehouse="Гомель", qty_available=Decimal(30), cost=Decimal(2100)),
     ])
     await session.commit()
+    await seed_opening_stock(session, erp_organization, "ROLL-5", 30, "Гомель")
     plan = (await api.post("/wms/cycle-plans",
-            json={"warehouse": "Гомель", "cadence_days": 7, "next_due_date": "2020-01-01"})).json()
-    det = (await api.post(f"/wms/cycle-plans/{plan['id']}/run")).json()
+            json={"organization_id": erp_organization, "warehouse": "Гомель", "cadence_days": 7, "next_due_date": "2020-01-01", **INVENTORY_CONFIRM})).json()
+    det = (await api.post(f"/wms/cycle-plans/{plan['id']}/run", json=INVENTORY_CONFIRM)).json()
     assert det["number"].startswith("ИНВ-") and det["warehouse"] == "Гомель"
     assert any(line["sku_code"] == "ROLL-5" and line["expected_qty"] == 30.0 for line in det["lines"])
 
@@ -441,7 +630,7 @@ async def test_wms_dashboard(api, session):
 # --------------------------------------------------------------------------- #
 #  Круг 5 — тест-харднинг WMS (edge-cases; падают на старом/откаченном коде)
 # --------------------------------------------------------------------------- #
-async def test_wms_accept_idempotent_exactly_one_mirror(api, session):
+async def test_wms_accept_idempotent_exactly_one_mirror(api, session, erp_organization):
     """QC-гейт: pending_qc БЕЗ движения; accept → ровно одно зеркало; повтор accept не плодит.
 
     Падал бы на старом коде, если убрать идемпотентность accept (3 accept → 3 движения =
@@ -450,19 +639,26 @@ async def test_wms_accept_idempotent_exactly_one_mirror(api, session):
     from types import SimpleNamespace
 
     from modules.wms.events import on_goods_received
+    from modules.wms.models import WarehouseDirectory
+
+    session.add(WarehouseDirectory(organization_id=erp_organization, name="Брест", title="Synthetic receipt warehouse",
+                                   wms_enabled=True, created_by="erp-test-owner"))
+    await session.commit()
 
     await on_goods_received(
-        {"item": "AKB-132", "qty": 10, "warehouse": "Брест", "entity_ref": "purchase:51"},
+        {"organization_id": erp_organization, "item": "AKB-132", "qty": 10, "warehouse": "Брест", "entity_ref": "purchase:51"},
         SimpleNamespace(session=session),
     )
     await session.commit()
     rid = (await api.get("/wms/receipts?status=pending_qc")).json()[0]["id"]
-    line = (await api.get(f"/wms/receipts/{rid}")).json()["lines"][0]
+    det = (await api.get(f"/wms/receipts/{rid}")).json()
+    line = det["lines"][0]
     # гейт: до accept движения прихода нет
     assert (await api.get("/wms/movements?reason=receipt")).json() == []
 
-    await api.post(f"/wms/receipts/{rid}/qc",
-                   json={"decisions": [{"line_id": line["id"], "accepted_qty": 8, "rejected_qty": 2}]})
+    qc = await api.post(f"/wms/receipts/{rid}/qc",
+                   json={"expected_revision": det["qc_revision"], "decisions": [{"line_id": line["id"], "accepted_qty": 8, "rejected_qty": 2}]})
+    assert qc.status_code == 200, qc.text
     assert (await api.post(f"/wms/receipts/{rid}/accept")).json()["status"] == "accepted"
 
     # три повторных accept не должны добавить ни одного лишнего движения
@@ -473,8 +669,11 @@ async def test_wms_accept_idempotent_exactly_one_mirror(api, session):
     assert len(mv) == 1 and mv[0]["qty"] == 8.0  # ровно одно зеркало по принятым 8 (брак 2 вне)
 
     # QC после проведения запрещён (статус уже accepted, не pending_qc)
-    assert (await api.post(f"/wms/receipts/{rid}/qc",
-                           json={"decisions": []})).status_code == 409
+    current = (await api.get(f"/wms/receipts/{rid}")).json()
+    blocked = await api.post(f"/wms/receipts/{rid}/qc",
+                            json={"expected_revision": current["qc_revision"], "decisions": []})
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"] == "Приёмка уже обработана"
 
 
 async def test_wms_alerts_emit_oversell_clamp_and_dedup(api, session):
@@ -529,7 +728,7 @@ async def test_wms_ops_funnel_rbac(api):
     assert (await api.get("/wms/ops", headers={"X-User-Roles": "sales"})).status_code == 403
 
 
-async def test_wms_reconciliation_does_not_overwrite_1c(api, session):
+async def test_wms_reconciliation_does_not_overwrite_1c(api, session, erp_organization):
     """Сверка отдаёт diff, но НЕ перетирает 1С (истина склада): StockItem не меняется.
 
     Падал бы, если бы сверка писала обратно в зеркало 1С (синхронизировала остаток),
@@ -545,7 +744,7 @@ async def test_wms_reconciliation_does_not_overwrite_1c(api, session):
                      qty_available=Decimal(14), cost=Decimal(1850))
     session.add(item)
     await session.commit()
-    await api.post("/wms/receipt", json={"sku_code": "LFP-24-200", "qty": 10, "warehouse": "Минск"})
+    await seed_opening_stock(session, erp_organization, "LFP-24-200", 10, "Минск")
 
     rec = (await api.get("/wms/reconciliation")).json()
     row = next(r for r in rec["rows"] if r["sku_code"] == "LFP-24-200")
@@ -556,12 +755,8 @@ async def test_wms_reconciliation_does_not_overwrite_1c(api, session):
     assert float(item.qty_available) == 14.0
 
 
-async def test_wms_cycle_count_correcting_movement_valued(api, session):
-    """Цикл-каунт: расхождение пересчёта → корректирующее движение + деньго-оценка (str-точность).
-
-    Падал бы, если проведение перестанет писать adjustment-движение (теневой остаток не
-    сойдётся) или сломается денежная оценка расхождения.
-    """
+async def test_wms_cycle_count_correcting_movement_unknown_cost(api, session, erp_organization):
+    """Корректировка принадлежит юрлицу; стоимость глобального зеркала не присваивается."""
     from decimal import Decimal
 
     from core.domain.models import Sku
@@ -573,28 +768,32 @@ async def test_wms_cycle_count_correcting_movement_valued(api, session):
                   qty_available=Decimal(30), cost=Decimal("1850.50")),
     ])
     await session.commit()
+    await seed_opening_stock(session, erp_organization, "ROLL-8", 30, "Гомель")
     plan = (await api.post("/wms/cycle-plans",
-            json={"warehouse": "Гомель", "cadence_days": 7, "next_due_date": "2020-01-01"})).json()
-    doc = (await api.post(f"/wms/cycle-plans/{plan['id']}/run")).json()
+            json={"organization_id": erp_organization, "warehouse": "Гомель", "cadence_days": 7, "next_due_date": "2020-01-01", **INVENTORY_CONFIRM})).json()
+    doc = (await api.post(f"/wms/cycle-plans/{plan['id']}/run", json=INVENTORY_CONFIRM)).json()
     line = next(line for line in doc["lines"] if line["sku_code"] == "ROLL-8")
     await api.patch(f"/wms/inventory/lines/{line['id']}", json={"counted_qty": 27})  # недостача 3
     assert (await api.post(f"/wms/inventory/{doc['id']}/complete")).json()["status"] == "done"
 
     # корректирующее движение в журнал WMS (не в 1С)
-    adj = next(m for m in (await api.get("/wms/movements?reason=adjustment")).json()
-               if m["sku_code"] == "ROLL-8")
+    response = await api.get("/wms/movements?reason=adjustment")
+    assert response.status_code == 200, response.text
+    matches = [m for m in response.json() if m["sku_code"] == "ROLL-8"]
+    assert len(matches) == 1, "Completed cycle count must expose one owned adjustment"
+    adj = matches[0]
     assert adj["kind"] == "out" and adj["qty"] == 3.0 and adj["doc_ref"] == doc["number"]
-    # деньго-оценка расхождения: −3 × 1850.50 = −5551.5 (точно, через Decimal(str()))
+    # Неподтверждённая стоимость не подменяется ценой из глобального StockItem.
     det = (await api.get(f"/wms/inventory/{doc['id']}")).json()
     dl = next(line for line in det["lines"] if line["sku_code"] == "ROLL-8")
-    assert dl["variance"] == -3.0 and dl["variance_value"] == -5551.5
-    assert det["summary"]["shortage_value"] == -5551.5
+    assert dl["variance"] == -3.0 and dl["variance_value"] is None
+    assert det["summary"]["shortage_value"] is None
 
 
-async def test_logistics(api):
+async def test_logistics(api, logistics_invoice):
     r = await api.post(
         "/logistics/shipments",
-        json={"customer": "ООО Клиент", "address": "Минск", "carrier": "СДЭК"},
+        json={"customer": "ООО Клиент", "address": "Минск", "carrier": "СДЭК", "invoice": logistics_invoice, "source_key": "erp-logistics"},
     )
     assert r.status_code == 201
     assert (await api.get("/logistics/shipments")).json()[0]["customer"] == "ООО Клиент"
@@ -642,7 +841,12 @@ async def test_hr(api):
     assert [s["id"] for s in board["stages"]] == ["new", "invite", "tech", "offer", "hired"]
 
 
-async def test_office(api):
+async def test_office(api, session):
+    from core.domain.models import User
+
+    session.add(User(username="office-erp-test", full_name="Synthetic director", role="director", status="active"))
+    await session.commit()
+    api.headers["X-User"] = "office-erp-test"
     r = await api.post("/office/docs", json={"company": "ООО Альфа", "title": "Поставка", "amount": 850000})
     assert r.status_code == 201 and r.json()["stage"] == "ready"
     assert len((await api.get("/office/docs")).json()) >= 1
@@ -650,7 +854,7 @@ async def test_office(api):
     assert moved.json()["stage"] == "paid"
     assert (await api.patch("/office/docs/999999", json={"stage": "paid"})).status_code == 404
     board = (await api.get("/office/board")).json()
-    assert [s["id"] for s in board["stages"]][0] == "ready"
+    assert [s["id"] for s in board["stages"]][:2] == ["draft", "ready"]
     assert sum(s["count"] for s in board["stages"]) >= 1
 
 
@@ -692,6 +896,7 @@ async def test_erp_modules_loaded(api):
         "wms",
         "logistics",
         "finance",
+        "accounting",
         "marketing",
         "service",
         "hr",

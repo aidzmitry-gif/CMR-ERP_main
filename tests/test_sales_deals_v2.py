@@ -1,6 +1,187 @@
 """БД-тесты «Сделки 2.0»: отказ+причины (SALES-40), история стадий (SALES-43),
 прогноз (SALES-44), счётчик непрочитанных (SALES-49). SQLite в памяти."""
 from datetime import date, datetime, timezone
+from decimal import Decimal
+
+import pytest
+import pytest_asyncio
+
+from core.domain.models import Counterparty
+
+
+@pytest_asyncio.fixture
+async def _deals_v2_parties(session):
+    """Seed complete directory parties without changing any deal or outcome guard."""
+    names = (
+        "Synthetic buyer",
+        "Synthetic zero",
+        "c",
+        "ООО R",
+        "ООО X",
+        "ООО Y",
+        "ООО V",
+        "ООО Z",
+        "ООО Без Истории",
+        "ООО Ждёт",
+        "ООО Журнал",
+        "ООО Параллель",
+        "ООО Повтор",
+        "ООО Срок",
+        "ООО Чат",
+        "Одноразовый",
+        "Постоянный",
+    )
+    for index, name in enumerate(names, 1):
+        session.add(Counterparty(
+            name=name, legal_name=name, unp=str(930000000 + index),
+            requisites={"legal_address": "Synthetic Sales v2 test address"},
+        ))
+    await session.commit()
+
+
+@pytest_asyncio.fixture
+async def _empty_loss_command(api, session):
+    """Use the current durable loss workflow only for deals without invoices."""
+    from sqlalchemy import select
+
+    from modules.accounting.models import AccessGrant, Organization
+    from modules.sales.accounting_ownership import DealOwnership
+    from modules.sales.models import DealDocument
+    from tests.test_deal_loss import loss_command
+
+    api.headers["X-User"] = "issuer"
+    api.headers["X-Expected-Principal"] = "issuer"
+    org = Organization(name="Synthetic no-document loss seller", unp="940000001")
+    session.add(org)
+    await session.flush()
+    org_id = org.id
+    session.add(AccessGrant(organization_id=org_id, subject="issuer", role="chief"))
+    await session.commit()
+
+    async def prepare(deal_id, **changes):
+        owner = await session.get(DealOwnership, deal_id)
+        if owner is None:
+            session.add(DealOwnership(
+                deal_id=deal_id, organization_id=org_id, snapshot={},
+                evidence="Synthetic exact no-document loss ownership", actor="issuer",
+            ))
+            await session.commit()
+        else:
+            assert owner.organization_id == org_id
+        assert (await session.scalars(select(DealDocument.id).where(
+            DealDocument.deal_id == deal_id, DealDocument.kind == "invoice",
+        ))).all() == []
+        return await loss_command(api, org_id, deal=deal_id, finalize_if_empty=True, **changes)
+
+    return prepare
+
+
+@pytest_asyncio.fixture
+async def _erp_invoice_command(api, session):
+    """Prepare the existing ERP issue contract for each original test deal."""
+    from sqlalchemy import select
+
+    from core.domain.models import Sku
+    from modules.accounting.models import AccessGrant, Organization
+    from modules.sales.accounting_ownership import DealOwnership
+    from modules.sales.client_document_register import DealClientBinding, preview_snapshot
+    from modules.sales.models import Deal, DealItem
+    from modules.wms.models import StockMovement, WarehouseDirectory
+
+    api.headers["X-User"] = "issuer"
+    org = Organization(name="Synthetic invoice seller", unp="950000001")
+    session.add(org)
+    await session.flush()
+    org_id = org.id
+    session.add(AccessGrant(organization_id=org_id, subject="issuer", role="chief"))
+    session.add(WarehouseDirectory(
+        organization_id=org_id, name="W", title="Synthetic warehouse",
+        created_by="issuer", wms_enabled=False, prohibit_negative_stock=True,
+    ))
+    await session.commit()
+    profile = await api.post(f"/accounting/organizations/{org_id}/seller-profiles", json={
+        "source_key": "synthetic-sales-v2-seller", "expected_revision": 0,
+        "effective_from": "2026-01-01", "currency": "BYN", "address": "Synthetic seller address",
+        "account": "TEST ACCOUNT", "bank": "TEST BANK", "bik": "TEST BIK",
+        "director": "Synthetic director", "evidence": "Synthetic seller review", "confirmed": True,
+    })
+    assert profile.status_code == 201, profile.text
+
+    async def prepare(deal_id, *, reserve_mode="on_order", preview=True):
+        deal = await session.get(Deal, deal_id)
+        assert deal is not None and deal.counterparty_id is not None
+        items = (await session.scalars(select(DealItem).where(
+            DealItem.deal_id == deal_id,
+        ).order_by(DealItem.id))).all()
+        if await session.get(DealOwnership, deal_id) is None:
+            session.add(DealOwnership(
+                deal_id=deal_id, organization_id=org_id, snapshot={},
+                evidence="Synthetic exact invoice ownership", actor="issuer",
+            ))
+            session.add(DealClientBinding(
+                deal_id=deal_id, organization_id=org_id, counterparty_id=deal.counterparty_id,
+                snapshot=await preview_snapshot(session, org_id, deal, deal.counterparty_id),
+                evidence="Synthetic exact invoice buyer", actor="issuer",
+            ))
+            # Populate the actual per-organization physical journal, not the cache.
+            for item in items:
+                sku = await session.get(Sku, item.sku_id)
+                if sku is not None:
+                    session.add(StockMovement(
+                        organization_id=org_id, sku_code=sku.code, warehouse="W", kind="in",
+                        qty=item.qty, reason="receipt",
+                    ))
+            await session.commit()
+        base = {
+            "organization_id": org_id, "currency": "BYN", "document_date": "2026-09-01",
+            "valid_until": "2026-09-06", "reserve_mode": reserve_mode,
+            "pricing": [{"item_id": item.id,
+                         "unit_price_net": format(item.unit_price, ".2f") if item.unit_price is not None else None,
+                         "vat_rate": "20.00"} for item in items],
+            "pricing_evidence": "Explicit synthetic confirmed goods-line prices",
+        }
+        if preview:
+            response = await api.post(f"/sales/deals/{deal_id}/invoice-preview", json=base)
+            assert response.status_code == 200, response.text
+            current = response.json()
+            if reserve_mode == "stock":
+                assert current["availability"]["organization_id"] == org_id
+                assert current["availability"]["source"] == "wms_physical"
+            else:
+                assert current["availability"] is None
+        else:
+            # Rejected-input controls have no accepted preview or financial receipt.
+            current = {"document_version": 1, "basis_digest": "0" * 64}
+        command = {
+            "kind": "invoice", **base, "request_key": f"sales-v2-issue-{deal_id}",
+            "expected_document_version": current["document_version"],
+            "expected_basis_digest": current["basis_digest"], "allocations": [],
+        }
+        if reserve_mode == "on_order":
+            command["unreserved_confirmed"] = True
+        else:
+            command.update(
+                allocations=[{"line_no": line["line_no"], "warehouse": "W", "qty": line["qty"]}
+                             for line in current["lines"]],
+                evidence="Synthetic complete physical journal", journal_complete=True,
+            )
+        return command
+
+    return prepare
+
+
+async def _assert_no_issued_invoice(session, deal_id):
+    from sqlalchemy import func, select
+
+    from modules.sales.invoice_issuance import InvoiceIssuanceReceipt
+    from modules.sales.models import DealDocument
+
+    assert await session.scalar(select(func.count()).select_from(DealDocument).where(
+        DealDocument.deal_id == deal_id, DealDocument.kind == "invoice",
+    )) == 0
+    assert await session.scalar(select(func.count()).select_from(InvoiceIssuanceReceipt).where(
+        InvoiceIssuanceReceipt.deal_id == deal_id,
+    )) == 0
 
 
 async def _new_deal(api, number, **extra):
@@ -10,33 +191,184 @@ async def _new_deal(api, number, **extra):
     return r.json()
 
 
+async def test_confirmed_item_prices_are_independent_and_original_stays_fixed(
+    api, session, _deals_v2_parties, _erp_invoice_command,
+):
+    from modules.sales.models import PriceQuote
+    from modules.sales.routes import _invoice_items
+
+    sku = await _seed_sku(session, "CONFIRMED-PRICE")
+    await session.commit()
+    a = await _new_deal(api, "PRICE-A", counterparty="Synthetic buyer")
+    b = await _new_deal(api, "PRICE-B", counterparty="Synthetic buyer")
+    lines = []
+    for deal, price in ((a, "100.00"), (b, "250.00")):
+        response = await api.post(
+            f"/sales/deals/{deal['id']}/items",
+            json={"sku_id": sku.id, "qty": 2, "unit_price": price},
+        )
+        assert response.status_code == 201, response.text
+        lines.append(response.json())
+        session.add(PriceQuote(sku_code=sku.code, counterparty=deal["counterparty"], price=Decimal(price)))
+        await session.commit()
+
+    documents = []
+    for deal, expected in ((a, Decimal("100")), (b, Decimal("250"))):
+        assert (await _invoice_items(session, deal["id"]))[0]["price"] == expected
+        detail = (await api.get(f"/sales/deals/{deal['id']}")).json()
+        assert Decimal(str(detail["items"][0]["unit_price"])) == expected
+        listed = (await api.get(f"/sales/deals/{deal['id']}/items")).json()
+        assert Decimal(str(listed[0]["unit_price"])) == expected
+        margin = (await api.get(f"/sales/deals/{deal['id']}/margin")).json()
+        assert Decimal(str(margin["lines"][0]["unit_price"])) == expected
+        issued = await api.post(
+            f"/sales/deals/{deal['id']}/documents",
+            json=await _erp_invoice_command(deal["id"]),
+        )
+        assert issued.status_code == 201, issued.text
+        doc = issued.json()["document"]
+        assert Decimal(str(doc["amount"])) == expected * 2 * Decimal("1.20")
+        documents.append(doc)
+
+    original_id = documents[0]["id"]
+    before = await api.get(f"/sales/documents/{original_id}/render")
+    assert before.status_code == 200, before.text
+    session.add(PriceQuote(sku_code=sku.code, counterparty=a["counterparty"], price=Decimal("999")))
+    await session.commit()
+    assert (await _invoice_items(session, a["id"]))[0]["price"] == Decimal("100")
+    changed = await api.patch(f"/sales/deal-items/{lines[0]['id']}", json={"unit_price": "120.00"})
+    assert changed.status_code == 200, changed.text
+    after = await api.get(f"/sales/documents/{original_id}/render")
+    assert after.status_code == 200
+    assert after.content == before.content
+    persisted = (await api.get(f"/sales/deals/{a['id']}/documents")).json()[0]
+    assert persisted["content_sha256"] == documents[0]["content_sha256"]
+    assert persisted["amount"] == 240.0
+
+
+async def test_item_null_zero_and_partial_update_contract(
+    api, session, _deals_v2_parties, _erp_invoice_command,
+):
+    from modules.sales.models import PriceQuote
+    from modules.sales.routes import _invoice_items
+
+    sku = await _seed_sku(session, "CONFIRMED-ZERO")
+    await session.commit()
+    deal = await _new_deal(api, "PRICE-ZERO", counterparty="Synthetic zero")
+    session.add(PriceQuote(sku_code=sku.code, counterparty=deal["counterparty"], price=Decimal("999")))
+    await session.commit()
+    added = await api.post(f"/sales/deals/{deal['id']}/items", json={"sku_id": sku.id, "qty": 2})
+    assert added.status_code == 201, added.text
+    item = added.json()
+    assert item["unit_price"] is None
+    endpoint = f"/sales/deals/{deal['id']}/documents"
+    rejected = await api.post(endpoint, json=await _erp_invoice_command(deal["id"], preview=False))
+    assert rejected.status_code == 422
+    assert any(error["loc"][-1] == "unit_price_net" for error in rejected.json()["detail"])
+    await _assert_no_issued_invoice(session, deal["id"])
+    # The shared-session test fixture needs the rollback performed by a real request's close.
+    await session.rollback()
+
+    patched = await api.patch(f"/sales/deal-items/{item['id']}", json={"unit_price": "0.00"})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["qty"] == 2 and patched.json()["unit_price"] == 0
+    quantity = await api.patch(f"/sales/deal-items/{item['id']}", json={"qty": 3})
+    assert quantity.status_code == 200 and quantity.json()["unit_price"] == 0
+    assert (await _invoice_items(session, deal["id"]))[0]["price"] == Decimal("0")
+    cleared = await api.patch(f"/sales/deal-items/{item['id']}", json={"unit_price": None})
+    assert cleared.status_code == 200 and cleared.json()["unit_price"] is None
+    assert cleared.json()["qty"] == 3
+    rejected = await api.post(endpoint, json=await _erp_invoice_command(deal["id"], preview=False))
+    assert rejected.status_code == 422
+    assert any(error["loc"][-1] == "unit_price_net" for error in rejected.json()["detail"])
+    await _assert_no_issued_invoice(session, deal["id"])
+    await session.rollback()
+
+    assert (await api.patch(f"/sales/deal-items/{item['id']}", json={"qty": None})).status_code == 422
+    assert (await api.patch(f"/sales/deal-items/{item['id']}", json={"unit_price": 0})).status_code == 200
+    issued = await api.post(endpoint, json=await _erp_invoice_command(deal["id"]))
+    assert issued.status_code == 201, issued.text
+    assert issued.json()["document"]["amount"] == 0
+
+
+@pytest.mark.parametrize("price", [-1, "NaN", "Infinity", "1000000000000", "1.001"])
+async def test_item_price_rejects_invalid_money(api, session, price, _deals_v2_parties):
+    sku = await _seed_sku(session, "CONFIRMED-INVALID")
+    deal = await _new_deal(api, "PRICE-INVALID")
+    endpoint = f"/sales/deals/{deal['id']}/items"
+    assert (await api.post(endpoint, json={"sku_id": sku.id, "unit_price": price})).status_code == 422
+    item = (await api.post(endpoint, json={"sku_id": sku.id, "unit_price": "10.50"})).json()
+    rejected = await api.patch(f"/sales/deal-items/{item['id']}", json={"unit_price": price})
+    assert rejected.status_code == 422
+    listed = (await api.get(endpoint)).json()
+    assert len(listed) == 1 and listed[0]["unit_price"] == 10.5
+
+
+async def test_item_price_database_rejects_negative(session):
+    from sqlalchemy.exc import IntegrityError
+
+    from modules.sales.models import Deal, DealItem
+
+    deal = Deal(number="PRICE-DB", title="Synthetic", counterparty="Synthetic")
+    session.add(deal)
+    await session.flush()
+    session.add(DealItem(deal_id=deal.id, sku_id=1, qty=1, unit_price=Decimal("-0.01")))
+    with pytest.raises(IntegrityError, match="ck_deal_item_unit_price_nonnegative"):
+        await session.flush()
+    await session.rollback()
+
+
+async def test_confirmed_price_cannot_issue_an_item_with_missing_sku(
+    api, session, _deals_v2_parties, _erp_invoice_command,
+):
+    from modules.sales.models import DealItem
+
+    deal = await _new_deal(api, "PRICE-ORPHAN")
+    session.add(DealItem(deal_id=deal["id"], sku_id=999999, qty=2, unit_price=Decimal("100")))
+    await session.commit()
+    result = await api.post(f"/sales/deals/{deal['id']}/documents", json=await _erp_invoice_command(
+        deal["id"], preview=False,
+    ))
+    assert result.status_code == 422
+    assert result.json()["detail"] == "Invoice goods require an active exact SKU and positive two-place quantity"
+    await _assert_no_issued_invoice(session, deal["id"])
+
+
 # ── SALES-40: отказ + причины ──────────────────────────────────────────────
 
-async def test_lose_requires_reason(api):
+async def test_lose_requires_reason(api, _deals_v2_parties, _empty_loss_command):
     deal = await _new_deal(api, "L-1", amount=1000)
 
     # без причины → 422
-    bad = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": ""})
+    bad = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="",
+    ))
     assert bad.status_code == 422
+    assert any(error["loc"][-1] == "reason_code" for error in bad.json()["detail"])
+    legacy = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "price"})
+    assert legacy.status_code == 422
 
     # с причиной → стадия lost, причина и дата проставлены
     ok = await api.post(
         f"/sales/deals/{deal['id']}/lose",
-        json={"reason_code": "price", "comment": "дорого"},
+        json=await _empty_loss_command(deal["id"], reason_code="price", comment="дорого"),
     )
     assert ok.status_code == 200
-    body = ok.json()
+    assert ok.json()["state"] == "finalized"
+    body = (await api.get(f"/sales/deals/{deal['id']}")).json()
     assert body["stage"] == "lost"
     assert body["lost_reason_code"] == "price"
     assert body["lost_comment"] == "дорого"
     assert body["closed_date"]
 
     # повторно закрыть в отказ нельзя
-    again = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "other"})
+    again = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="other",
+    ))
     assert again.status_code == 409
 
 
-async def test_lose_validates_against_dictionary(session, api):
+async def test_lose_validates_against_dictionary(session, api, _deals_v2_parties, _empty_loss_command):
     from modules.sales.models import LossReason
 
     session.add(LossReason(code="price", title="Дорого", sort_order=1, active=True))
@@ -44,11 +376,17 @@ async def test_lose_validates_against_dictionary(session, api):
 
     deal = await _new_deal(api, "L-2")
     # код вне справочника → 422
-    bad = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "zzz"})
+    bad = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="zzz",
+    ))
     assert bad.status_code == 422
+    assert bad.json()["detail"] == "Unknown loss reason"
     # валидный код → ок
-    ok = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "price"})
+    ok = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="price",
+    ))
     assert ok.status_code == 200
+    assert ok.json()["state"] == "finalized"
 
 
 async def test_loss_reasons_endpoint(session, api):
@@ -64,21 +402,35 @@ async def test_loss_reasons_endpoint(session, api):
     assert codes == ["b", "a"]  # только активные, по sort_order
 
 
-async def test_lost_emits_event(session, api):
+async def test_lost_emits_event(session, api, _deals_v2_parties, _empty_loss_command):
     from sqlalchemy import select
 
     from core.domain.models import OutboxEvent
 
     deal = await _new_deal(api, "L-3", amount=500)
-    await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "competitor"})
+    response = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="competitor",
+    ))
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert row["state"] == "finalized"
+    events = (await session.scalars(select(OutboxEvent).where(
+        OutboxEvent.event_type == "sales.deal.loss_finalized",
+    ))).all()
+    assert len(events) == 1
+    assert events[0].payload == {
+        "deal_id": deal["id"], "organization_id": row["organization_id"],
+        "request_id": row["request_id"], "resolution_id": row["resolution"]["resolution_id"],
+        "digest": row["resolution"]["digest"], "by": "issuer",
+    }
 
-    types = [e.event_type for e in (await session.execute(select(OutboxEvent))).scalars().all()]
-    assert "sales.deal.lost" in types
 
-
-async def test_lost_column_on_board(api):
+async def test_lost_column_on_board(api, _deals_v2_parties, _empty_loss_command):
     deal = await _new_deal(api, "L-4", amount=700)
-    await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "no_need"})
+    response = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="no_need",
+    ))
+    assert response.status_code == 200 and response.json()["state"] == "finalized"
 
     board = (await api.get("/sales/board")).json()
     stages = {s["id"]: s for s in board["stages"]}
@@ -90,7 +442,7 @@ async def test_lost_column_on_board(api):
 
 # ── SALES-40: выигрыш ───────────────────────────────────────────────────────
 
-async def test_win_deal(session, api):
+async def test_win_deal(session, api, _deals_v2_parties):
     from sqlalchemy import select
 
     from core.domain.models import OutboxEvent
@@ -111,7 +463,7 @@ async def test_win_deal(session, api):
 
 # ── Цикл 18 (фикс верификации): won-код воронки, реверс из closed ───────────
 
-async def test_win_deal_repeat_clients_resolves_rp_won(api):
+async def test_win_deal_repeat_clients_resolves_rp_won(api, _deals_v2_parties):
     """Фикс 1: win на сделке repeat_clients ставит ``rp_won`` (не литерал "won", которого
     нет в этой воронке) — иначе сделка выпадала бы с /board?funnel=repeat_clients."""
     await api.get("/sales/stages")  # материализовать канон всех воронок
@@ -131,21 +483,26 @@ async def test_win_deal_repeat_clients_resolves_rp_won(api):
     assert won_col["count"] == 1
 
 
-async def test_lose_deal_repeat_clients_resolves_rp_lost(api):
+async def test_lose_deal_repeat_clients_resolves_rp_lost(api, _deals_v2_parties, _empty_loss_command):
     """Тот же класс бага, что Фикс 1 (win): lose на сделке repeat_clients ставит ``rp_lost``
     (не литерал "lost", которого нет в этой воронке) — иначе закрытая сделка выпадала бы
     с /board?funnel=repeat_clients."""
     await api.get("/sales/stages")  # материализовать канон всех воронок
     deal = await _new_deal(api, "RP-L-1", stage="rp_request", funnel="repeat_clients", amount=800)
 
-    r = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "price"})
+    r = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="price",
+    ))
     assert r.status_code == 200
-    body = r.json()
+    assert r.json()["state"] == "finalized"
+    body = (await api.get(f"/sales/deals/{deal['id']}")).json()
     assert body["stage"] == "rp_lost"
     assert body["closed_date"]
 
     # повторно нельзя — 409 сверяется с ПРАВИЛЬНЫМ lost-кодом воронки, не с литералом "lost"
-    again = await api.post(f"/sales/deals/{deal['id']}/lose", json={"reason_code": "other"})
+    again = await api.post(f"/sales/deals/{deal['id']}/lose", json=await _empty_loss_command(
+        deal["id"], reason_code="other",
+    ))
     assert again.status_code == 409
 
     board = (await api.get("/sales/board?funnel=repeat_clients")).json()
@@ -153,7 +510,7 @@ async def test_lose_deal_repeat_clients_resolves_rp_lost(api):
     assert lost_col["count"] == 1
 
 
-async def test_reverse_from_won_clears_closed_date(api):
+async def test_reverse_from_won_clears_closed_date(api, _deals_v2_parties):
     """Фикс 2: реверс сделки из won в нетерминальную стадию сбрасывает ``closed_date`` —
     иначе сделка, возвращённая в работу, продолжает числиться закрытой в отчётах."""
     deal = await _new_deal(api, "REV-1", amount=900)
@@ -167,7 +524,7 @@ async def test_reverse_from_won_clears_closed_date(api):
 
 # ── SALES-43: история стадий и висяки ───────────────────────────────────────
 
-async def test_stage_history_recorded(api):
+async def test_stage_history_recorded(api, _deals_v2_parties):
     deal = await _new_deal(api, "H-1", stage="new")
     await api.patch(f"/sales/deals/{deal['id']}", json={"stage": "qual"})
     await api.patch(f"/sales/deals/{deal['id']}", json={"stage": "price_req"})
@@ -178,7 +535,421 @@ async def test_stage_history_recorded(api):
     assert ("qual", "price_req") in transitions
 
 
-async def test_stage_change_updates_stage_changed_at(session, api):
+async def test_stage_history_orders_imported_event_before_later_local_event(api, session, _deals_v2_parties):
+    from modules.sales.models import DealStageEvent
+
+    deal = await _new_deal(api, "H-MIXED", stage="new")
+    session.add(DealStageEvent(
+        deal_id=deal["id"], from_stage="new", to_stage="qual",
+        changed_at=datetime(2026, 1, 1, 9),
+    ))
+    await session.flush()
+    session.add(DealStageEvent(
+        deal_id=deal["id"], source_ref="bitrix:deal-stage:30:80",
+        from_stage=None, to_stage="new", changed_at=datetime(2024, 11, 2, 7),
+    ))
+    await session.commit()
+
+    history = (await api.get(f"/sales/deals/{deal['id']}/history")).json()
+    stages = [event["to_stage"] for event in history]
+    assert stages.index("new") < stages.index("qual")
+
+
+async def test_deal_timeline_comments_are_chronological_and_owner_scoped(api, session, _deals_v2_parties):
+    from modules.sales.models import CrmTimelineComment
+
+    deal = await _new_deal(api, "C-TIMELINE")
+    other = await _new_deal(api, "C-OTHER")
+    session.add_all([
+        CrmTimelineComment(
+            entity_type="deal", deal_id=deal["id"], source_ref="bitrix:timeline-comment:deal:8",
+            source_entity_id=str(deal["id"]), body="second", author_display="Manager",
+            created_at=datetime(2025, 1, 2, 9),
+        ),
+        CrmTimelineComment(
+            entity_type="deal", deal_id=deal["id"], source_ref="bitrix:timeline-comment:deal:7",
+            source_entity_id=str(deal["id"]), body="<script>text only</script>", author_display="Manager",
+            created_at=datetime(2025, 1, 1, 9),
+        ),
+        CrmTimelineComment(
+            entity_type="deal", deal_id=other["id"], source_ref="bitrix:timeline-comment:deal:9",
+            source_entity_id=str(other["id"]), body="other", author_display="Manager",
+            created_at=datetime(2025, 1, 1, 9),
+        ),
+    ])
+    await session.commit()
+
+    response = await api.get(f"/sales/deals/{deal['id']}/timeline/comments")
+    assert response.status_code == 200
+    assert [row["body"] for row in response.json()] == ["<script>text only</script>", "second"]
+    assert all(set(row) == {"id", "body", "author_display", "created_at"}
+               for row in response.json())
+    assert (await api.get("/sales/deals/999999/timeline/comments")).status_code == 404
+
+
+def test_timeline_attachment_storage_is_streamed_and_content_addressed(tmp_path):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from modules.sales import timeline_storage
+
+    storage_root = tmp_path.parent / f"timeline-{tmp_path.name[:8]}"
+    if os.name == "nt":
+        storage_root = Path("\\\\?\\" + str(storage_root.resolve()))
+    storage_root.mkdir()
+    stored = timeline_storage.store_attachment(
+        (chunk for chunk in (b"small ", b"chunks")), root=storage_root, max_size_bytes=12
+    )
+    repeated = timeline_storage.store_attachment(
+        (chunk for chunk in (b"small ", b"chunks")), root=storage_root, max_size_bytes=12
+    )
+    assert repeated == stored
+    assert (storage_root / stored.storage_path).read_bytes() == b"small chunks"
+    assert timeline_storage.verify_attachment(
+        SimpleNamespace(
+            sha256=stored.sha256,
+            storage_path=stored.storage_path,
+            size_bytes=stored.size_bytes,
+        ),
+        root=storage_root,
+    ) == (storage_root / stored.storage_path).resolve()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        concurrent = list(pool.map(
+            lambda _: timeline_storage.store_attachment([b"concurrent"], root=storage_root),
+            range(4),
+        ))
+    assert all(item == concurrent[0] for item in concurrent)
+    assert {path.name for path in storage_root.rglob("*") if path.is_file()} == {
+        stored.sha256, concurrent[0].sha256,
+    }
+    assert len(list((storage_root / ".staging").glob(".timeline-*"))) == 0
+
+    with pytest.raises(timeline_storage.AttachmentRejected):
+        timeline_storage.store_attachment((b"123", b"456"), root=storage_root, max_size_bytes=5)
+    with pytest.raises(timeline_storage.AttachmentRejected):
+        timeline_storage.store_attachment(
+            [], root=storage_root, max_size_bytes=timeline_storage.MAX_ATTACHMENT_BYTES + 1
+        )
+    assert not list((storage_root / ".staging").glob(".timeline-*"))
+
+
+def test_timeline_attachment_storage_fails_closed_on_corrupt_digest_path(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+
+    from modules.sales import timeline_storage
+
+    stored = timeline_storage.store_attachment([b"original"], root=tmp_path)
+    (tmp_path / stored.storage_path).write_bytes(b"tampered")
+    with pytest.raises(timeline_storage.AttachmentRejected):
+        timeline_storage.store_attachment([b"original"], root=tmp_path)
+
+    retry_root = tmp_path / "retry-root"
+    retry_root.mkdir()
+    retry_payload = b"retry after fsync failure"
+    retry_digest = hashlib.sha256(retry_payload).hexdigest()
+    resolved_retry_root = retry_root.resolve()
+    digest_directory = resolved_retry_root / retry_digest[:2] / retry_digest[2:4]
+    sync_calls = []
+    fail_once = True
+
+    def fail_root_sync_after_install(path):
+        nonlocal fail_once
+        path = Path(path)
+        sync_calls.append(path)
+        if path == resolved_retry_root and digest_directory.exists() and fail_once:
+            fail_once = False
+            raise OSError("simulated root directory fsync failure")
+
+    monkeypatch.setattr(timeline_storage, "_sync_directory", fail_root_sync_after_install)
+    with pytest.raises(timeline_storage.AttachmentRejected):
+        timeline_storage.store_attachment([retry_payload], root=retry_root)
+    assert fail_once is False
+
+    retry_sync_start = len(sync_calls)
+    retried = timeline_storage.store_attachment([retry_payload], root=retry_root)
+    assert retried.sha256 == retry_digest
+    expected_ancestors = set()
+    directory = digest_directory.resolve()
+    while True:
+        expected_ancestors.add(directory)
+        if directory.parent == directory:
+            break
+        directory = directory.parent
+    assert expected_ancestors <= set(sync_calls[retry_sync_start:])
+
+
+def test_timeline_attachment_model_uses_bigint_and_restrictive_comment_fk():
+    from sqlalchemy import BigInteger
+
+    from modules.sales.models import CrmTimelineAttachment
+
+    table = CrmTimelineAttachment.__table__
+    assert isinstance(table.c.size_bytes.type, BigInteger)
+    foreign_key = next(iter(table.c.comment_id.foreign_keys))
+    assert foreign_key.target_fullname == "sales.crm_timeline_comment.id"
+    assert foreign_key.ondelete is None
+    assert table.c.source_ref.nullable is False
+    assert any(constraint.name == "uq_crm_timeline_attachment_source_ref"
+               for constraint in table.constraints)
+
+
+async def test_deal_task_source_ref_allows_manual_rows_and_rejects_duplicate_sources(api, session, _deals_v2_parties):
+    from sqlalchemy import func, select
+    from sqlalchemy.exc import IntegrityError
+
+    from modules.sales.models import DealTask
+
+    table = DealTask.__table__
+    assert table.c.source_ref.nullable is True
+    assert table.c.source_ref.type.length == 128
+    assert any(constraint.name == "uq_deal_task_source_ref"
+               for constraint in table.constraints)
+
+    deal = await _new_deal(api, "DEAL-TASK-SOURCE-REF")
+    session.add_all([
+        DealTask(deal_id=deal["id"], title="Manual task A", source_ref=None),
+        DealTask(deal_id=deal["id"], title="Manual task B", source_ref=None),
+    ])
+    await session.commit()
+    assert await session.scalar(
+        select(func.count()).select_from(DealTask).where(DealTask.source_ref.is_(None))
+    ) == 2
+
+    session.add(DealTask(
+        deal_id=deal["id"], title="Imported task", source_ref="bitrix:task:9001",
+    ))
+    await session.commit()
+    session.add(DealTask(
+        deal_id=deal["id"], title="Duplicate imported task", source_ref="bitrix:task:9001",
+    ))
+    with pytest.raises(IntegrityError):
+        await session.flush()
+    await session.rollback()
+    assert await session.scalar(select(func.count()).select_from(DealTask)) == 3
+
+
+async def test_deal_task_fidelity_supports_unbound_tasks_and_ordered_crm_links(api, session, _deals_v2_parties):
+    from sqlalchemy import Boolean, Text, func, select
+    from sqlalchemy.exc import IntegrityError
+
+    from modules.sales.models import DealTask, DealTaskCrmLink
+
+    task_table = DealTask.__table__
+    link_table = DealTaskCrmLink.__table__
+    assert task_table.c.deal_id.nullable is True
+    assert isinstance(task_table.c.description.type, Text)
+    assert isinstance(task_table.c.description_in_bbcode.type, Boolean)
+    assert task_table.c.source_responsible_id.type.length == 64
+    assert task_table.c.source_status_code.type.length == 16
+    assert isinstance(link_table.c.raw_binding.type, Text)
+    assert link_table.c.raw_binding.nullable is True
+    assert link_table.c.deal_id.nullable is True
+    assert any(
+        constraint.name == "uq_deal_task_crm_link_task_ordinal"
+        for constraint in link_table.constraints
+    )
+
+    deal = await _new_deal(api, "DEAL-TASK-FIDELITY")
+    unbound_task = DealTask(
+        deal_id=None,
+        title="Unbound source task",
+        description="Long source description",
+        description_in_bbcode=False,
+        source_responsible_id="9001",
+        source_status_code="5",
+    )
+    linked_task = DealTask(deal_id=deal["id"], title="Multi-link source task")
+    session.add_all([unbound_task, linked_task])
+    await session.flush()
+    linked_task_id = linked_task.id
+    session.add_all([
+        DealTaskCrmLink(
+            task_id=linked_task_id,
+            ordinal=0,
+            raw_binding="D_" + "x" * 700,
+            entity_type="DEAL",
+            source_id="101",
+            deal_id=deal["id"],
+        ),
+        DealTaskCrmLink(
+            task_id=linked_task_id,
+            ordinal=1,
+            raw_binding="L_202",
+            entity_type="LEAD",
+            source_id="202",
+            deal_id=None,
+        ),
+    ])
+    await session.commit()
+
+    assert await session.scalar(
+        select(func.count()).select_from(DealTask).where(DealTask.deal_id.is_(None))
+    ) == 1
+    assert await session.scalar(
+        select(func.count()).select_from(DealTaskCrmLink).where(
+            DealTaskCrmLink.task_id == linked_task_id
+        )
+    ) == 2
+    persisted = await session.scalar(
+        select(DealTaskCrmLink.raw_binding).where(
+            DealTaskCrmLink.task_id == linked_task_id,
+            DealTaskCrmLink.ordinal == 0,
+        )
+    )
+    assert persisted == "D_" + "x" * 700
+
+    session.add(DealTaskCrmLink(
+        task_id=linked_task_id,
+        ordinal=1,
+        raw_binding="duplicate ordinal",
+    ))
+    with pytest.raises(IntegrityError):
+        await session.flush()
+    await session.rollback()
+    assert await session.scalar(
+        select(func.count()).select_from(DealTaskCrmLink).where(
+            DealTaskCrmLink.task_id == linked_task_id
+        )
+    ) == 2
+
+
+async def test_timeline_attachment_source_ref_is_unique(api, session, _deals_v2_parties):
+    from sqlalchemy.exc import IntegrityError
+
+    from modules.sales.models import CrmTimelineAttachment, CrmTimelineComment
+
+    deal = await _new_deal(api, "TIMELINE-ATTACHMENT-UNIQUE")
+    comment = CrmTimelineComment(
+        entity_type="deal", deal_id=deal["id"], body="comment", author_display="",
+        created_at=datetime(2025, 1, 1),
+    )
+    session.add(comment)
+    await session.flush()
+    common = {
+        "comment_id": comment.id, "source_ref": "bitrix:timeline-file:unique",
+        "sha256": "0" * 64, "size_bytes": 0, "filename": "file.bin",
+        "content_type": "application/octet-stream", "storage_path": "00/00/" + "0" * 64,
+    }
+    session.add_all([CrmTimelineAttachment(**common), CrmTimelineAttachment(**common)])
+    with pytest.raises(IntegrityError):
+        await session.flush()
+    await session.rollback()
+
+
+async def test_timeline_attachment_api_lists_private_metadata_and_streams_verified_file(
+    api, session, tmp_path, monkeypatch
+, _deals_v2_parties):
+    import asyncio
+    import tempfile
+
+    from modules.sales import routes as sales_routes
+    from modules.sales import timeline_storage
+    from modules.sales.models import CrmTimelineAttachment, CrmTimelineComment
+
+    monkeypatch.setattr(timeline_storage, "storage_root", lambda: tmp_path)
+    deal = await _new_deal(api, "TIMELINE-ATTACHMENT")
+    comment = CrmTimelineComment(
+        entity_type="deal", deal_id=deal["id"], source_ref="bitrix:timeline-comment:deal:50",
+        source_entity_id=str(deal["id"]), body="file attached", author_display="Manager",
+        created_at=datetime(2025, 1, 1),
+    )
+    session.add(comment)
+    await session.flush()
+    stored = timeline_storage.store_attachment([b"private attachment bytes"], root=tmp_path)
+    attachment = CrmTimelineAttachment(
+        comment_id=comment.id, source_ref="bitrix:timeline-file:50:1",
+        sha256=stored.sha256, size_bytes=stored.size_bytes,
+        filename="../../report\r\nX-Injected: yes.pdf", content_type="text/html",
+        storage_path=stored.storage_path,
+    )
+    session.add(attachment)
+    await session.commit()
+
+    base = f"/sales/deals/{deal['id']}/timeline/comments/{comment.id}/attachments"
+    listed = await api.get(base)
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == [{
+        "id": attachment.id,
+        "filename": "reportX-Injected: yes.pdf",
+        "content_type": attachment.content_type,
+        "size_bytes": stored.size_bytes,
+    }]
+    assert "storage_path" not in listed.text and "source_ref" not in listed.text
+    assert "sha256" not in listed.text
+
+    source_path = tmp_path / stored.storage_path
+    original_snapshot = timeline_storage.snapshot_attachment
+    snapshots = []
+
+    def snapshot_then_mutate_source(item):
+        snapshot = original_snapshot(item)
+        snapshots.append(snapshot)
+        if item.id == attachment.id:
+            source_path.write_bytes(b"source changed after snapshot verification")
+        return snapshot
+
+    monkeypatch.setattr(timeline_storage, "snapshot_attachment", snapshot_then_mutate_source)
+
+    downloaded = await api.get(f"{base}/{attachment.id}/download")
+    assert downloaded.status_code == 200, downloaded.text
+    assert downloaded.content == b"private attachment bytes"
+    assert snapshots[-1].closed
+    assert downloaded.headers["cache-control"] == "private, no-store"
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    disposition = downloaded.headers["content-disposition"]
+    assert "attachment" in disposition and "filename*=utf-8''report" in disposition
+    assert "X-Injected" in disposition and "\r" not in disposition and "\n" not in disposition
+    assert downloaded.headers["content-type"].startswith("text/html")
+
+    mismatch = await api.get(
+        f"/sales/deals/{deal['id']}/timeline/comments/{comment.id + 1}/attachments/{attachment.id}/download"
+    )
+    assert mismatch.status_code == 404
+
+    unsafe_path = CrmTimelineAttachment(
+        comment_id=comment.id, source_ref="bitrix:timeline-file:50:2",
+        sha256=stored.sha256, size_bytes=stored.size_bytes, filename="unsafe.txt",
+        content_type="text/plain", storage_path="../../outside-file",
+    )
+    session.add(unsafe_path)
+    await session.commit()
+    rejected_path = await api.get(f"{base}/{unsafe_path.id}/download")
+    assert rejected_path.status_code == 404
+    assert "outside-file" not in rejected_path.text
+
+    (tmp_path / stored.storage_path).write_bytes(b"corrupt")
+    corrupted = await api.get(f"{base}/{attachment.id}/download")
+    assert corrupted.status_code == 404
+    assert "corrupt" not in corrupted.text and stored.sha256 not in corrupted.text
+
+    cancelled_snapshot = tempfile.TemporaryFile(mode="w+b")
+    cancelled_snapshot.write(b"stream then cancel")
+    cancelled_snapshot.seek(0)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def cancel_during_body(message):
+        if message["type"] == "http.response.body" and message.get("body"):
+            raise asyncio.CancelledError
+
+    response = sales_routes._TimelineAttachmentStreamingResponse(
+        cancelled_snapshot, media_type="application/octet-stream"
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await response(
+            {"type": "http", "asgi": {"spec_version": "2.4"}},
+            receive,
+            cancel_during_body,
+        )
+    assert cancelled_snapshot.closed
+
+
+async def test_stage_change_updates_stage_changed_at(session, api, _deals_v2_parties):
     from modules.sales.models import Deal
 
     deal = await _new_deal(api, "H-2", stage="new")
@@ -192,7 +963,7 @@ async def test_stage_change_updates_stage_changed_at(session, api):
     assert obj2.stage_changed_at.year >= 2026  # обновилось при смене стадии
 
 
-async def test_stuck_deals_filter(session, api):
+async def test_stuck_deals_filter(session, api, _deals_v2_parties):
     from modules.sales.models import Deal
 
     stale = await _new_deal(api, "ST-1", stage="qual")
@@ -217,7 +988,7 @@ async def test_stuck_deals_filter(session, api):
 
 # ── SALES-44: вероятность и взвешенная сумма ───────────────────────────────
 
-async def test_probability_patch(api):
+async def test_probability_patch(api, _deals_v2_parties):
     deal = await _new_deal(api, "P-1", amount=1000)
     r = await api.patch(
         f"/sales/deals/{deal['id']}",
@@ -229,7 +1000,7 @@ async def test_probability_patch(api):
     assert body["expected_close_date"] == "30.06.2026"
 
 
-async def test_board_weighted(api):
+async def test_board_weighted(api, _deals_v2_parties):
     # явная вероятность
     await _new_deal(api, "WT-1", stage="has_price", amount=1000, probability=20)
     # без вероятности → дефолт стадии has_price = 45%
@@ -243,7 +1014,7 @@ async def test_board_weighted(api):
 
 # ── SALES-49: непрочитанные сообщения ──────────────────────────────────────
 
-async def test_chats_unread_and_mark_read(api):
+async def test_chats_unread_and_mark_read(api, _deals_v2_parties):
     deal = await _new_deal(api, "U-1", counterparty="ООО Чат")
     # входящее от клиента → непрочитано
     await api.post(
@@ -270,7 +1041,7 @@ async def test_chats_unread_and_mark_read(api):
 
 # ── Цикл 17: возраст ожидания ответа ────────────────────────────────────────
 
-async def test_chats_waiting_since(session, api):
+async def test_chats_waiting_since(session, api, _deals_v2_parties):
     """waiting_since = created_at САМОГО СТАРОГО непрочитанного входящего (MIN, не MAX).
 
     Цикл 18 (фикс верификации): оба сообщения создаются в один SQLite-тик (секундная точность
@@ -344,7 +1115,7 @@ async def test_stage_editor_lazy_seed_and_crud(api):
     assert (await api.delete("/sales/stages/nurture")).status_code == 204
 
 
-async def test_stage_delete_blocked_when_deals_exist(api):
+async def test_stage_delete_blocked_when_deals_exist(api, _deals_v2_parties):
     await api.get("/sales/stages")  # материализовать канон
     await _new_deal(api, "ST-1", stage="qual")
     # в стадии есть сделка → удаление запрещено (409, целостность Deal.stage)
@@ -384,7 +1155,7 @@ async def _seed_sku(session, code, title="t", unit="шт"):
     return sku
 
 
-async def test_deal_margin_priced_no_price_no_cost(api, session):
+async def test_deal_margin_priced_no_price_no_cost(api, session, _deals_v2_parties):
     """П1: margin отдаёт revenue/cogs/gross для priced; статусы no_price/no_cost для остальных."""
     from modules.sales.models import DealItem, PriceQuote
 
@@ -394,8 +1165,8 @@ async def test_deal_margin_priced_no_price_no_cost(api, session):
     sku3 = await _seed_sku(session, "SKU3", "A3")
     deal = await _new_deal(api, "MGN-1", counterparty="ООО X")
     session.add_all([
-        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5),
-        DealItem(deal_id=deal["id"], sku_id=sku2.id, qty=3),
+        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5, unit_price=15),
+        DealItem(deal_id=deal["id"], sku_id=sku2.id, qty=3, unit_price=20),
         DealItem(deal_id=deal["id"], sku_id=sku3.id, qty=2),
         PriceQuote(sku_code="SKU1", counterparty="ООО X", price=15),
         PriceQuote(sku_code="SKU2", counterparty="ООО X", price=20),
@@ -418,11 +1189,14 @@ async def test_deal_margin_priced_no_price_no_cost(api, session):
     assert statuses == {"SKU1": "priced", "SKU2": "no_cost", "SKU3": "no_price"}
 
 
-async def test_invoice_document_amount_includes_vat(api, session):
+async def test_invoice_document_amount_includes_vat(
+    api, session, _deals_v2_parties, _erp_invoice_command,
+):
     """Счёт клиенту — С НДС: сумма документа (→ дебиторка/1С/KPI «Оплаты с НДС») = грандтотал
     печатной формы (нетто+НДС 20%), а не нетто. Решение оператора «с НДС» (PLATFORM #1)."""
     from decimal import Decimal
 
+    from modules.integrations.models import StockItem
     from modules.sales.models import DealItem, PriceQuote
     from modules.sales.routes import _invoice_gross, _invoice_items, _invoice_line
 
@@ -435,23 +1209,30 @@ async def test_invoice_document_amount_includes_vat(api, session):
 
     sku1 = await _seed_sku(session, "VAT1")
     sku2 = await _seed_sku(session, "VAT2")
+    await session.commit()
     deal = await _new_deal(api, "VAT-1", counterparty="ООО V")
     session.add_all([
-        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5),  # 5×15 = 75 нетто → 90 с НДС
-        DealItem(deal_id=deal["id"], sku_id=sku2.id, qty=3),  # 3×20 = 60 нетто → 72 с НДС
+        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5, unit_price=15),  # 75 нетто → 90 с НДС
+        DealItem(deal_id=deal["id"], sku_id=sku2.id, qty=3, unit_price=20),  # 60 нетто → 72 с НДС
         PriceQuote(sku_code="VAT1", counterparty="ООО V", price=15),
         PriceQuote(sku_code="VAT2", counterparty="ООО V", price=20),
+        StockItem(sku_code="VAT1", qty_available=5, qty_reserved=0),
+        StockItem(sku_code="VAT2", qty_available=3, qty_reserved=0),
     ])
     await session.commit()
 
     items = await _invoice_items(session, deal["id"])
     assert _invoice_gross(items) == Decimal("162.00")  # (75+15)+(60+12); нетто было бы 135
 
-    doc = (await api.post(f"/sales/deals/{deal['id']}/documents", json={"kind": "invoice"})).json()
+    issued = await api.post(f"/sales/deals/{deal['id']}/documents", json=await _erp_invoice_command(
+        deal["id"], reserve_mode="stock",
+    ))
+    assert issued.status_code == 201, issued.text
+    doc = issued.json()["document"]
     assert doc["amount"] == 162.0  # С НДС, не 135.0 нетто
 
 
-async def test_deal_margin_facade_missing(api, session):
+async def test_deal_margin_facade_missing(api, session, _deals_v2_parties):
     """П1: фасад landed_cost None → cogs/gross_profit/margin_pct = None + reason."""
     from modules.sales.models import DealItem, PriceQuote
 
@@ -471,7 +1252,7 @@ async def test_deal_margin_facade_missing(api, session):
 
 
 # ── П4: мульти-воронки в /board ────────────────────────────────────────────────
-async def test_board_funnel_filter(api):
+async def test_board_funnel_filter(api, _deals_v2_parties):
     await api.get("/sales/stages")  # материализовать канон всех воронок
     await _new_deal(api, "F-1", stage="new")  # default funnel = new_clients
     await _new_deal(api, "F-2", stage="rp_request", funnel="repeat_clients")
@@ -487,7 +1268,7 @@ async def test_board_funnel_filter(api):
 
 
 # ── Слайс 3: воронка «Тендеры» ──────────────────────────────────────────────────
-async def test_board_funnel_tenders(api):
+async def test_board_funnel_tenders(api, _deals_v2_parties):
     await api.get("/sales/stages")  # материализовать канон всех воронок
     await _new_deal(api, "T-1", stage="tn_bidding", funnel="tenders")
     b_tn = (await api.get("/sales/board?funnel=tenders")).json()
@@ -502,7 +1283,7 @@ async def test_board_funnel_tenders(api):
 
 
 # ── П6: pipeline-аналитика ─────────────────────────────────────────────────────
-async def test_pipeline_analytics(api, session):
+async def test_pipeline_analytics(api, session, _deals_v2_parties):
     from modules.sales.models import Deal, DealStageEvent
 
     await api.get("/sales/stages")  # канон
@@ -528,7 +1309,7 @@ async def test_pipeline_analytics(api, session):
 
 
 # ── Период-срез конверсии/времени на стадии (pipeline/stage-metrics) ───────────
-async def test_pipeline_stage_metrics_period_window(api, session):
+async def test_pipeline_stage_metrics_period_window(api, session, _deals_v2_parties):
     """entered_count/avg_time_days/conv_next_pct считаются только по сегментам,
     попавшим в окно periода — переход вне окна (SM-OLD) не портит статистику."""
     from datetime import timedelta
@@ -649,7 +1430,7 @@ async def test_plan_decide_requires_approve_permission():
 
 
 # ── П10: handoff на win ────────────────────────────────────────────────────────
-async def test_handoff_on_won(api, session):
+async def test_handoff_on_won(api, session, _deals_v2_parties):
     """sales.deal.handoff появляется в outbox после перевода сделки в won."""
     from sqlalchemy import select
 
@@ -683,7 +1464,7 @@ async def test_handoff_on_won(api, session):
 
 
 # ── S3-1: взвешенный прогноз ВАЛОВОЙ МАРЖИ воронки ──────────────────────────────
-async def test_margin_forecast_weighted_gross(api, session):
+async def test_margin_forecast_weighted_gross(api, session, _deals_v2_parties):
     """S3-1: revenue/gross взвешены на вероятность; deals_priced=1/2 (priced + no_cost)."""
     from modules.sales.models import DealItem, PriceQuote
 
@@ -692,8 +1473,8 @@ async def test_margin_forecast_weighted_gross(api, session):
     a = await _new_deal(api, "MF-1", counterparty="ООО X", probability=40)
     b = await _new_deal(api, "MF-2", counterparty="ООО X", probability=10)
     session.add_all([
-        DealItem(deal_id=a["id"], sku_id=sku1.id, qty=5),   # priced: выручка 75, gross 25
-        DealItem(deal_id=b["id"], sku_id=sku2.id, qty=3),   # no_cost: выручка 60, без gross
+        DealItem(deal_id=a["id"], sku_id=sku1.id, qty=5, unit_price=15),   # priced: выручка 75, gross 25
+        DealItem(deal_id=b["id"], sku_id=sku2.id, qty=3, unit_price=20),   # no_cost: выручка 60, без gross
         PriceQuote(sku_code="SKU1", counterparty="ООО X", price=15),
         PriceQuote(sku_code="SKU2", counterparty="ООО X", price=20),
     ])
@@ -712,14 +1493,14 @@ async def test_margin_forecast_weighted_gross(api, session):
     assert r["reason"] is None
 
 
-async def test_margin_forecast_facade_missing(api, session):
+async def test_margin_forecast_facade_missing(api, session, _deals_v2_parties):
     """S3-1: фасада landed нет → gross_weighted=null + reason, выручка остаётся числом."""
     from modules.sales.models import DealItem, PriceQuote
 
     sku1 = await _seed_sku(session, "SKU1", "A1")
     a = await _new_deal(api, "MF-3", counterparty="ООО Y", probability=50)
     session.add_all([
-        DealItem(deal_id=a["id"], sku_id=sku1.id, qty=4),
+        DealItem(deal_id=a["id"], sku_id=sku1.id, qty=4, unit_price=10),
         PriceQuote(sku_code="SKU1", counterparty="ООО Y", price=10),
     ])
     await session.commit()
@@ -734,7 +1515,7 @@ async def test_margin_forecast_facade_missing(api, session):
 
 
 # ── S3-3: procurement.received → sales.supply.arrived ───────────────────────────
-async def test_procurement_received_signals_active_deals(api, session):
+async def test_procurement_received_signals_active_deals(api, session, _deals_v2_parties):
     """S3-3: поставка по SKU активной сделки → sales.supply.arrived; payload без sku не валит."""
     from sqlalchemy import select
 
@@ -776,7 +1557,7 @@ async def test_procurement_received_signals_active_deals(api, session):
 
 
 # ── S3-4: сверка маржи sales ↔ finance (sku-агрегат) ────────────────────────────
-async def test_margin_reconcile_with_and_without_finance(api, session):
+async def test_margin_reconcile_with_and_without_finance(api, session, _deals_v2_parties):
     """S3-4: без landed-событий → no_finance; с аудитом → delta/converged; actual бьёт estimated."""
     from core.domain.models import OutboxEvent
     from modules.sales.models import DealItem, PriceQuote
@@ -784,7 +1565,7 @@ async def test_margin_reconcile_with_and_without_finance(api, session):
     sku1 = await _seed_sku(session, "SKU1", "A1")
     deal = await _new_deal(api, "RC-1", counterparty="ООО R")
     session.add_all([
-        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5),
+        DealItem(deal_id=deal["id"], sku_id=sku1.id, qty=5, unit_price=15),
         PriceQuote(sku_code="SKU1", counterparty="ООО R", price=15),
     ])
     await session.commit()
@@ -915,7 +1696,7 @@ async def test_kpis_invalid_period_does_not_crash(api):
 
 
 # ── Крайняя дата отгрузки + штраф за опоздание → сигнал в закупки ───────────────
-async def test_deal_ship_deadline_and_penalty_persist(api):
+async def test_deal_ship_deadline_and_penalty_persist(api, _deals_v2_parties):
     """Поля крайней даты и штрафа сохраняются при создании и обновлении сделки."""
     deal = await _new_deal(
         api, "SD-1", ship_deadline="2026-07-15",
@@ -934,7 +1715,7 @@ async def test_deal_ship_deadline_and_penalty_persist(api):
     assert got["ship_deadline"] == "2026-07-20"
 
 
-async def test_ship_deadline_emits_to_procurement(api, session):
+async def test_ship_deadline_emits_to_procurement(api, session, _deals_v2_parties):
     """Выставление/смена крайней даты → sales.deal.ship_deadline.set (дата+штраф+позиции)."""
     from sqlalchemy import select
 
@@ -971,7 +1752,7 @@ async def test_ship_deadline_emits_to_procurement(api, session):
     assert len(evs2) == 1
 
 
-async def test_penalty_out_of_range_rejected(api):
+async def test_penalty_out_of_range_rejected(api, _deals_v2_parties):
     """Штраф вне диапазона режется в 422 на валидации, а не падает в 500 (overflow колонок БД)."""
     # ставка > Numeric(6,2) предела (9999.99) → 422
     r = await api.post("/sales/deals", json={
@@ -991,7 +1772,7 @@ async def test_penalty_out_of_range_rejected(api):
 
 # ── повтор прошлого заказа ──────────────────────────────────────────────────
 
-async def test_repeat_last_order_returns_prior_deal_items(api, session):
+async def test_repeat_last_order_returns_prior_deal_items(api, session, _deals_v2_parties):
     """Вторая сделка того же контрагента → позиции подтягиваются из первой (с позициями)."""
     from modules.sales.models import DealItem
 
@@ -1011,7 +1792,7 @@ async def test_repeat_last_order_returns_prior_deal_items(api, session):
     assert {(i["code"], i["qty"]) for i in items} == {("RLO-1", 5.0), ("RLO-2", 3.0)}
 
 
-async def test_repeat_last_order_empty_when_no_prior_deals(api):
+async def test_repeat_last_order_empty_when_no_prior_deals(api, _deals_v2_parties):
     """Нет предыдущих сделок контрагента с позициями → пустой список, статус 200."""
     deal = await _new_deal(api, "RLO-D3", counterparty="ООО Без Истории")
     r = await api.get(f"/sales/deals/{deal['id']}/repeat-last-order")
@@ -1025,7 +1806,7 @@ async def test_repeat_last_order_404_for_missing_deal(api):
     assert r.status_code == 404
 
 
-async def test_repeat_last_order_ignores_newer_parallel_deal(api, session):
+async def test_repeat_last_order_ignores_newer_parallel_deal(api, session, _deals_v2_parties):
     """Повтор берёт ПРЕДЫДУЩУЮ сделку (id меньше), а не более новую параллельную.
 
     Регрессия из code-review: раньше выбиралась «последняя другая» по created_at без
@@ -1051,7 +1832,7 @@ async def test_repeat_last_order_ignores_newer_parallel_deal(api, session):
 
 # ── Журнал продаж (GET /sales/journal) ──────────────────────────────────────────
 
-async def test_journal_only_won_deals(api):
+async def test_journal_only_won_deals(api, _deals_v2_parties):
     """Журнал отдаёт ТОЛЬКО won-сделки — активная и отказная в реестр не попадают."""
     active = await _new_deal(api, "JRN-ACT", amount=100)
     lost = await _new_deal(api, "JRN-LST", amount=200)
@@ -1066,7 +1847,7 @@ async def test_journal_only_won_deals(api):
     assert lost["id"] not in ids
 
 
-async def test_journal_funnel_aware_repeat_clients(api):
+async def test_journal_funnel_aware_repeat_clients(api, _deals_v2_parties):
     """Сделка repeat_clients, выигранная через /win (стадия ``rp_won``, не литерал "won"),
     попадает в журнал с funnel=repeat_clients — тот же класс бага, что Фикс 1 win/lose."""
     await api.get("/sales/stages")  # материализовать канон всех воронок
@@ -1079,17 +1860,62 @@ async def test_journal_funnel_aware_repeat_clients(api):
     assert row["funnel"] == "repeat_clients"
 
 
-async def test_journal_payment_paid_and_none(session, api):
+async def test_journal_payment_paid_and_none(session, api, _deals_v2_parties, _erp_invoice_command):
     """Оплаченный счёт → payment="paid"+invoice_number; сделка без счетов → payment="none"."""
     from core.services.eventbus import EventContext
+    from modules.accounting.models import Account, Policy
     from modules.sales.events import on_payment_paid
+    from modules.sales.models import DealDocument
+    from tests.accounting.test_invoice_settlements import bank
 
     paid_deal = await _new_deal(api, "JRN-PAY-1", amount=1000)
+    sku = await _seed_sku(session, "JRN-PAID-GOODS")
+    await session.commit()
+    item = await api.post(f"/sales/deals/{paid_deal['id']}/items", json={
+        "sku_id": sku.id, "qty": 1, "unit_price": "833.33",
+    })
+    assert item.status_code == 201, item.text
     doc = (
-        await api.post(f"/sales/deals/{paid_deal['id']}/documents", json={"kind": "invoice"})
-    ).json()
+        await api.post(f"/sales/deals/{paid_deal['id']}/documents", json=await _erp_invoice_command(
+            paid_deal["id"], reserve_mode="stock",
+        ))
+    )
+    assert doc.status_code == 201, doc.text
+    issued = doc.json()
+    org_id = issued["organization_id"]
+    doc = issued["document"]
     await on_payment_paid({"ref": doc["number"]}, EventContext(session, None))
     await session.commit()
+    # A legacy ref-only event cannot establish payment for a current ERP invoice.
+    assert (await session.get(DealDocument, doc["id"])).status == "issued"
+    policy = Policy(
+        organization_id=org_id, effective_from=date(2026, 1, 1), reference="TEST ONLY",
+        inventory_method="specific", allocation_basis="direct_cost",
+        depreciation_method="straight_line", normative_reference="synthetic fixture",
+        normative_verified=True, approved_by="issuer",
+    )
+    session.add(policy)
+    for code, cash in (("51", True), ("62", False)):
+        session.add(Account(
+            organization_id=org_id, code=code, title="Synthetic", category="asset",
+            valid_from=date(2026, 1, 1), required_dimensions=[], currency_tracking=True,
+            quantity_tracking=False, cash=cash, normative_ref="synthetic",
+        ))
+    await session.commit()
+    amount = format(Decimal(str(doc["amount"])), ".2f")
+    bank_entry = await bank(api, (org_id, policy.id), doc["id"], "journal-paid", amount=amount)
+    invoice_url = f"/sales/organizations/{org_id}/invoices/{doc['id']}"
+    settlement = await api.post(invoice_url + "/settlements", json={
+        "bank_entry_id": bank_entry, "source_key": "journal-paid", "amount": amount,
+        "evidence": "Synthetic posted bank receipt and exact invoice allocation",
+    })
+    assert settlement.status_code == 201, settlement.text
+    basis = await api.get(invoice_url + "/money-basis")
+    assert basis.status_code == 200, basis.text
+    assert basis.json()["money_state"] == "funds_held"
+    settlements = await api.get(invoice_url + "/settlements")
+    assert settlements.status_code == 200, settlements.text
+    assert Decimal(settlements.json()["net_received"]) == Decimal(amount)
     await api.post(f"/sales/deals/{paid_deal['id']}/win")
 
     unpaid_deal = await _new_deal(api, "JRN-PAY-2", amount=500)
@@ -1104,7 +1930,7 @@ async def test_journal_payment_paid_and_none(session, api):
     assert unpaid_row["invoice_number"] is None
 
 
-async def test_journal_sorted_by_closed_on_desc(session, api):
+async def test_journal_sorted_by_closed_on_desc(session, api, _deals_v2_parties):
     """Сортировка реестра: closed_on DESC (свежезакрытые — первыми)."""
     from sqlalchemy import select
 
@@ -1126,7 +1952,7 @@ async def test_journal_sorted_by_closed_on_desc(session, api):
     assert ids == [new["id"], old["id"]]  # DESC по closed_on
 
 
-async def test_journal_honest_margin_without_facade(session, api):
+async def test_journal_honest_margin_without_facade(session, api, _deals_v2_parties):
     """Честная деградация: без фасада landed_cost margin_pct is None + margin_reason непустой
     (НЕ 0 — дефолт тестового ядра, core.services.landed_cost is None, пока не подменён стендом)."""
     from modules.sales.models import DealItem
@@ -1147,7 +1973,7 @@ async def test_journal_honest_margin_without_facade(session, api):
 
 # ── Конструктор месячного плана продавца (GET /plan-sources, PUT /plan-items) ────
 
-async def test_plan_sources_regulars_cycle_and_single_order(session, api):
+async def test_plan_sources_regulars_cycle_and_single_order(session, api, _deals_v2_parties):
     """≥2 won-заказа одного контрагента → цикл перезаказа (среднее интервалов) и ожидание
     следующего в месяце; контрагент с 1 заказом — cycle_days/expected пусты, in_month=False."""
     from sqlalchemy import select
@@ -1185,7 +2011,7 @@ async def test_plan_sources_regulars_cycle_and_single_order(session, api):
     assert single["in_month"] is False
 
 
-async def test_plan_sources_committed_open_only(api):
+async def test_plan_sources_committed_open_only(api, _deals_v2_parties):
     """committed отдаёт ОТКРЫТУЮ сделку с expected_close_date в месяце; won-сделку — нет."""
     open_deal = await _new_deal(api, "CMT-1", amount=800, expected_close_date="15.08.2026")
     won_deal = await _new_deal(api, "CMT-2", amount=900, expected_close_date="20.08.2026")

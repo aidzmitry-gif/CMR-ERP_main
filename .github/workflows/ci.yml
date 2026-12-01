@@ -2,14 +2,52 @@ name: CI
 
 on:
   push:
+    branches-ignore:
+      - "agent/erp-ready-001-catalogue-qa-20261018"
   pull_request:
 
+# Push and pull_request can target the same commit. Keep one run for that SHA;
+# do not cancel a different commit whose backend run still provides useful evidence.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: true
 
 jobs:
+  accounting-quarter-close:
+    name: Accounting quarter close (PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      POSTGRES_BIN: /usr/lib/postgresql/16/bin
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Validate quarter fixture dates
+        shell: bash
+        run: |
+          python -B scripts/erp_quarter_close.py --erp-root . 2>&1 | tee "$RUNNER_TEMP/accounting-quarter-dates.log"
+      - name: Install deps
+        run: pip install --require-hashes -r requirements-dev.lock.txt
+      - name: Native dependencies for immutable document PDFs
+        run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+      - name: Run quarter close on isolated PostgreSQL
+        shell: bash
+        run: |
+          python -B scripts/run_accounting_quarter_close.py --postgres-bin "$POSTGRES_BIN" 2>&1 | tee "$RUNNER_TEMP/accounting-quarter-postgres.log"
+      - name: Upload quarter-close logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: accounting-quarter-close-logs
+          path: ${{ runner.temp }}/accounting-quarter-*.log
+          if-no-files-found: warn
+
   backend:
+    needs: accounting-quarter-close
     name: Backend (unit + api + integration)
     runs-on: ubuntu-latest
 
@@ -22,8 +60,37 @@ jobs:
           POSTGRES_DB: aios
         ports:
           - "5432:5432"
+          - "15436:5432"
         options: >-
           --health-cmd "pg_isready -U aios -d aios"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      crm-postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: joint_test
+          POSTGRES_PASSWORD: joint_test_local_only
+          POSTGRES_DB: joint_acceptance
+        ports:
+          - "15442:5432"
+        options: >-
+          --health-cmd "pg_isready -U joint_test -d joint_acceptance"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      eschf-postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: eschf_test
+          POSTGRES_PASSWORD: eschf_test
+          POSTGRES_DB: eschf_g04_test
+        ports:
+          - "15439:5432"
+        options: >-
+          --health-cmd "pg_isready -U eschf_test -d eschf_g04_test"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
@@ -33,6 +100,15 @@ jobs:
       AIOS_DATABASE_URL: postgresql+psycopg://aios:aios@localhost:5432/aios
       # CI — не прод: разрешаем dev-дефолтные креды (Settings P0-5 иначе отклоняет aios:aios)
       AIOS_ENVIRONMENT: dev
+      # Dedicated admin DB; accounting fixtures create/drop their own UUID databases.
+      ACCOUNTING_TEST_POSTGRES_URL: postgresql+psycopg://aios:aios@127.0.0.1:15436/accounting_test
+      # CRM lock fixtures use unique disposable schemas in this isolated service.
+      CRM_JOINT_POSTGRES_ACCEPTANCE: "1"
+      CRM_READY_OWNERS_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
+      CRM_READY_CALLS_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
+      CRM_READY_G02_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
+      # Isolated service: ESCHF fixtures reset only this explicitly guarded test DB.
+      ESCHF_TEST_DATABASE_URL: postgresql+psycopg://eschf_test:eschf_test@127.0.0.1:15439/eschf_g04_test
 
     steps:
       - uses: actions/checkout@v5
@@ -51,7 +127,20 @@ jobs:
         run: ruff check .
       - name: Apply migrations (Postgres)
         run: alembic upgrade head
+      - name: Apply migrations to isolated CRM acceptance database
+        env:
+          AIOS_DATABASE_URL: postgresql+psycopg://joint_test:joint_test_local_only@127.0.0.1:15442/joint_acceptance
+        run: alembic upgrade head
+      - name: Create isolated accounting acceptance database
+        run: |
+          python - <<'PY'
+          import psycopg
+          with psycopg.connect("postgresql://aios:aios@localhost:5432/aios", autocommit=True) as connection:
+              connection.execute("CREATE DATABASE accounting_test")
+          PY
       - name: Tests with coverage (unit + api + integration)
+        env:
+          PRODUCER_PG_EVIDENCE_DIR: ${{ runner.temp }}/producer-pg-evidence
         run: >-
           pytest -q
           --cov --cov-branch
@@ -76,6 +165,14 @@ jobs:
         with:
           name: coverage-backend
           path: coverage.xml
+
+      - name: Upload PostgreSQL acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: producer-postgres-evidence
+          path: ${{ runner.temp }}/producer-pg-evidence/
+          if-no-files-found: warn
 
   frontend:
     name: Frontend (unit + component, Vitest + RTL)
@@ -110,7 +207,8 @@ jobs:
 
   e2e:
     name: E2E (Playwright, критический путь)
-    runs-on: ubuntu-latest
+    # Playwright 1.60 cannot install Chromium on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:

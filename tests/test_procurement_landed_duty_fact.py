@@ -18,15 +18,22 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
 import core.services.sku_master as sku_master_mod
 from modules.procurement.landed_cost import LandedCostService
+from tests.test_procurement_landed_cost import _scoped_landed_order
 
 pytestmark = pytest.mark.asyncio
 
 SVC = LandedCostService()
+
+
+async def _owned_order(api, session, payload):
+    return await _scoped_landed_order(api, session, lines=payload["lines"],
+                                      freight_byn=payload.get("freight_byn", 0))
 
 
 def _patch_duty(monkeypatch, pct):
@@ -50,17 +57,21 @@ async def test_landed_plan_fact_reconcile(api, session, monkeypatch):
         "supplier": "Поставщик",
         "lines": [{"sku_code": "RECON-1", "qty": 10, "goods_value_byn": 1000}],
     }
-    r = await api.post("/procurement/orders", json=payload)
-    assert r.status_code == 201, r.text
-    order = r.json()
+    order = await _owned_order(api, session, payload)
 
     # ПЛАН: предпросмотр landed cost ДО приёмки (то, что видит закупщик в редакторе машины)
-    preview = (await api.get(f"/procurement/orders/{order['id']}/landed-preview")).json()
+    org = api.headers["X-Expected-Organization"]
+    preview_response = await api.get(f"/procurement/organizations/{org}/orders/{order['id']}/landed-preview")
+    assert preview_response.status_code == 200, preview_response.text
+    preview = preview_response.json()
     plan_unit = Decimal(str(preview["lines"][0]["unit_landed_cost_byn"]))
 
     # ФАКТ: реальная приёмка заказа — фиксация actual landed cost
-    r = await api.patch(f"/procurement/orders/{order['id']}", json={"status": "received"})
-    assert r.status_code == 200, r.text
+    received = await api.post(f"/procurement/organizations/{org}/orders/{order['id']}/edit-commands", json={
+        "version": 1, "request_key": str(uuid4()), "order_id": order["id"],
+        "action": "status", "payload": {"status": "received"}
+    })
+    assert received.status_code == 200, received.text
 
     fact = await SVC.last_landed_cost(session, "RECON-1")
     assert fact is not None

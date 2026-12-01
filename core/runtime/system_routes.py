@@ -1,10 +1,15 @@
 """Системные роуты ядра: health-check и интроспекция реестра подключённых модулей."""
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import re
 from datetime import date
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from sqlalchemy import func, select
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from pydantic import ValidationError
+from sqlalchemy import false, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -28,8 +33,10 @@ from core.domain.models import (
 )
 from core.domain.reference import NomenclatureCategory, SkuVersion, VatRate
 from core.runtime.access import roles_from_request
-from core.runtime.deps import get_session
+from core.runtime.deps import get_core, get_session
+from core.runtime.reference_routes import SkuCreateAttributesIn
 from core.services import (
+    counterparty_branches,
     mdm,
     reference_quality,
     reference_query,
@@ -38,7 +45,19 @@ from core.services import (
     sku_master,
     tnved,
 )
-from core.services.auth import CurrentUser, require_permission
+from core.services.auth import (
+    CurrentUser,
+    can_edit_global_sales_stages,
+    get_current_user,
+    has_permission,
+    require_permission,
+)
+from core.services.installation_settings import (
+    InstallationOrganizationUpdate,
+    current_instance,
+    read_settings,
+    save_settings,
+)
 from core.services.registry import RegistryError
 
 #: предел подъёма по дереву групп при построении breadcrumb (защита от цикла parent_id).
@@ -51,6 +70,14 @@ _INHERITABLE_ATTR_KEYS = (
     "Кол-во в коробке", "Габариты", "Объём",
 )
 
+
+def _sku_attributes_digest(sku: Sku) -> str:
+    """Version the exact own attributes and their unit/category context, not dynamic stock."""
+    snapshot = [sku.id, sku.code, sku.unit, sku.category_id, sku.attributes]
+    raw = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                     allow_nan=False).encode("utf-8")
+    return "v1-" + hashlib.sha256(raw).hexdigest()
+
 router = APIRouter(tags=["system"])
 
 # Системные мутации (MDM/справочники) живут под открытым префиксом /system (его пропускает
@@ -58,6 +85,30 @@ router = APIRouter(tags=["system"])
 # `system.write` есть только у супер-ролей (Админ/director/commercial), см. has_permission.
 # Гость и обычные роли получают 403. SECURITY.md P0-2.
 SYSTEM_WRITE = "system.write"
+
+
+@router.get("/system/instance-organization")
+async def instance_organization(core=Depends(get_core), session=Depends(get_session),
+                                user=Depends(get_current_user)):
+    # A legacy illustrative default is not an installation configuration.
+    explicit = "seller_unp" in core.config.model_fields_set
+    return await current_instance(
+        session, user, core.services.accounting, core.config.seller_unp if explicit else None,
+    )
+
+
+@router.get("/system/installation-organization")
+async def installation_organization_settings(core=Depends(get_core), session=Depends(get_session),
+                                             user=Depends(get_current_user)):
+    fallback = core.config.seller_unp if "seller_unp" in core.config.model_fields_set else None
+    return await read_settings(session, user, core.services.accounting, fallback,
+                               has_permission(core, user, SYSTEM_WRITE))
+
+
+@router.put("/system/installation-organization")
+async def update_installation_organization(command: InstallationOrganizationUpdate, core=Depends(get_core),
+                                           session=Depends(get_session), user=Depends(require_permission(SYSTEM_WRITE))):
+    return await save_settings(session, user, core.services.accounting, command)
 
 
 @router.get("/health")
@@ -100,6 +151,7 @@ async def system_access(request: Request) -> dict:
         "matrix": ACCESS_MATRIX,
         "roles": [{"slug": s, "title": ROLE_TITLES.get(s, s)} for s in ROLE_ORDER],
         "current_roles": current_roles,
+        "can_edit_global_sales_stages": can_edit_global_sales_stages(get_current_user(request)),
     }
 
 
@@ -177,8 +229,8 @@ async def system_references_ai_catalog(request: Request) -> dict:
         "tool": {
             "name": "reference.query",
             "endpoint": "/system/references/query",
-            "params": ["ref", "key", "as_of", "name", "category_id",
-                       "aggregate", "group_by", "resolve", "limit"],
+            "params": ["ref", "key", "as_of", "name", "category_id", "search",
+                       "category_subtree_id", "offset", "aggregate", "group_by", "resolve", "limit"],
             "note": "точные значения структурно, с историчностью as_of; pgvector — вторично",
             "capabilities": {
                 "aggregate": {
@@ -250,6 +302,30 @@ async def references_query(
         limit = max(1, min(int(payload.get("limit", 10)), _QUERY_LIMIT_MAX))  # clamp от DoS
     except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail="category_id/limit должны быть числами") from exc
+    search = None
+    category_subtree_id = None
+    offset = None
+    if ref == "core.skus" and payload.get("aggregate") is None and not bool(payload.get("resolve")):
+        if "search" in payload:
+            search = payload["search"]
+            if not isinstance(search, str) or len(search) > 512:
+                raise HTTPException(status_code=422, detail="search должен быть строкой до 512 символов")
+        if "category_subtree_id" in payload:
+            category_subtree_id = payload["category_subtree_id"]
+            if (type(category_subtree_id) is not int or category_subtree_id < 1
+                    or category_subtree_id > 9_007_199_254_740_991):
+                raise HTTPException(status_code=422, detail="category_subtree_id должен быть положительным целым ID")
+            if category_id is not None:
+                raise HTTPException(status_code=422, detail="укажите category_id или category_subtree_id, не оба")
+        has_catalog_filters = any(
+            field in payload for field in ("search", "category_subtree_id", "offset")
+        )
+        if "offset" in payload:
+            offset = payload["offset"]
+            if type(offset) is not int or offset < 0 or offset > 2_147_483_647:
+                raise HTTPException(status_code=422, detail="offset должен быть целым числом от 0 до 2147483647")
+        elif has_catalog_filters:
+            offset = 0
     try:
         return await reference_query.query(
             session,
@@ -262,6 +338,9 @@ async def references_query(
             group_by=payload.get("group_by"),
             resolve=bool(payload.get("resolve")),
             limit=limit,
+            search=search,
+            category_subtree_id=category_subtree_id,
+            offset=offset,
         )
     except reference_query.ReferenceQueryError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -402,8 +481,10 @@ async def mdm_merge(
         survivor = await mdm.merge(
             session, core.event_bus, int(payload["survivor_id"]), int(payload["duplicate_id"]),
             by=user.username,
+            reference_guard=getattr(core.services.touch_history, "has_deals", None),
         )
     except (KeyError, ValueError, TypeError) as exc:
+        await session.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     await session.commit()
     return {"id": survivor.id, "name": survivor.name, "unp": survivor.unp}
@@ -477,6 +558,55 @@ async def update_counterparty(
     return await _write_counterparty(counterparty_id, payload, request, session, user)
 
 
+@router.get("/system/mdm/counterparty/{counterparty_id}/branches")
+async def list_counterparty_branches(
+    counterparty_id: int,
+    session: AsyncSession = Depends(get_session),
+    _: CurrentUser = Depends(require_permission("sales.deal.read")),
+) -> dict:
+    try:
+        return await counterparty_branches.branches_for_parent(session, counterparty_id)
+    except mdm.CounterpartyWriteError as exc:
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+async def _write_counterparty_branch(
+    counterparty_id: int, branch_id: int | None, payload: counterparty_branches.BranchWrite,
+    session: AsyncSession, user: CurrentUser,
+) -> dict:
+    try:
+        branch = await counterparty_branches.save_branch(
+            session, counterparty_id, branch_id, payload, actor=user.username,
+        )
+        result = counterparty_branches.branch_dict(branch)
+        await session.commit()
+        return result
+    except mdm.CounterpartyWriteError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code, "message": str(exc)}) from exc
+    except StaleDataError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail={"code": "stale_revision", "message": "Филиал изменён. Обновите карточку"}) from exc
+
+
+@router.post("/system/mdm/counterparty/{counterparty_id}/branches", status_code=201)
+async def create_counterparty_branch(
+    counterparty_id: int, payload: counterparty_branches.BranchWrite,
+    session: AsyncSession = Depends(get_session),
+    user: CurrentUser = Depends(require_permission(SYSTEM_WRITE)),
+) -> dict:
+    return await _write_counterparty_branch(counterparty_id, None, payload, session, user)
+
+
+@router.patch("/system/mdm/counterparty/{counterparty_id}/branches/{branch_id}")
+async def update_counterparty_branch(
+    counterparty_id: int, branch_id: int, payload: counterparty_branches.BranchWrite,
+    session: AsyncSession = Depends(get_session),
+    user: CurrentUser = Depends(require_permission(SYSTEM_WRITE)),
+) -> dict:
+    return await _write_counterparty_branch(counterparty_id, branch_id, payload, session, user)
+
+
 @router.get("/system/mdm/counterparty/{counterparty_id}")
 async def mdm_counterparty_card(
     counterparty_id: int,
@@ -512,6 +642,7 @@ async def mdm_counterparty_card(
 async def sku_card(
     code: str,
     request: Request,
+    response: Response,
     session: AsyncSession = Depends(get_session),
     _: CurrentUser = Depends(require_permission("sales.deal.read")),
 ) -> dict:
@@ -527,6 +658,11 @@ async def sku_card(
     ).scalars().first()
     if sku is None:
         raise HTTPException(status_code=404, detail="номенклатура не найдена")
+    try:
+        response.headers["X-SKU-Attributes-Digest"] = _sku_attributes_digest(sku)
+    except (TypeError, ValueError):
+        # Malformed legacy data remains readable, but cannot be silently patched.
+        pass
 
     landed = None
     gateway = request.app.state.core.services.landed_cost
@@ -687,9 +823,52 @@ async def update_sku(
     None (а не «нули»). Сам факт смены аудируется ``reference.sku.changed``; живой расчёт маржи
     читает поля из ``Sku`` напрямую (``sku_master``), а не из истории, и от этого не страдает.
     """
-    sku = (await session.execute(select(Sku).where(Sku.code == code))).scalars().first()
+    partial = "attributes_patch" in payload or "expected_attributes_digest" in payload
+    if partial:
+        if set(payload) != {"attributes_patch", "expected_attributes_digest"}:
+            raise HTTPException(status_code=422, detail="Укажите только характеристики и версию карточки")
+        patch = payload["attributes_patch"]
+        digest = payload["expected_attributes_digest"]
+        if (not isinstance(patch, dict) or not patch or
+                not set(patch).issubset({"voltage_v", "capacity_ah", "edi_gtin"}) or
+                not isinstance(digest, str) or not re.fullmatch(r"v1-[0-9a-f]{64}", digest)):
+            raise HTTPException(status_code=422, detail="Некорректные характеристики или версия карточки")
+        try:
+            patch = SkuCreateAttributesIn.model_validate(patch).model_dump(exclude_unset=True)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail="Некорректные характеристики товара") from exc
+        if session.get_bind().dialect.name == "sqlite":
+            # SQLite ignores FOR UPDATE. Acquire its write lock without touching a row or firing triggers.
+            await session.execute(update(Sku).where(false()).values(id=Sku.id))
+    sku = (await session.execute(select(Sku).where(Sku.code == code)
+                                 .with_for_update().execution_options(populate_existing=True))).scalars().first()
     if sku is None:
         raise HTTPException(status_code=404, detail="номенклатура не найдена")
+    if partial:
+        if not isinstance(sku.attributes, dict):
+            raise HTTPException(status_code=409, detail="Некорректные данные карточки; требуется проверка")
+        try:
+            current_digest = _sku_attributes_digest(sku)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail="Некорректные данные карточки; требуется проверка") from exc
+        if not hmac.compare_digest(digest, current_digest):
+            raise HTTPException(status_code=409, detail="Карточка изменилась; обновите данные")
+        payload = {"attributes": {**sku.attributes, **patch}}
+    if "unit" in payload:
+        unit = payload["unit"]
+        if (not isinstance(unit, str) or not 1 <= len(unit) <= 16
+                or not sku_master.has_explicit_unit(unit)):
+            raise HTTPException(
+                status_code=422,
+                detail="Единица измерения должна содержать от 1 до 16 символов и не быть пустой",
+            )
+    try:
+        attributes = payload.get("attributes", sku.attributes)
+        unit = payload.get("unit", sku.unit)
+        sku_master.unit_physical_profile(attributes, unit)
+        sku_master.confirmed_edi_gtin(attributes, unit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     # реально изменившиеся мастер-поля (значение отличается). no-op PATCH — те же значения ИЛИ без
     # мастер-полей в payload — не эмитит событие и не плодит версию: downstream без ложного пересчёта.
     changed = [f for f in _SKU_EDITABLE if f in payload and getattr(sku, f) != payload[f]]
@@ -698,10 +877,12 @@ async def update_sku(
     if changed:
         try:
             await sku_history.record_sku_version(session, sku, date.today())
-        except ValueError:
+        except ValueError as exc:
             # повторная правка в тот же день: SCD2 не открывает вторую версию с той же даты —
             # обновляем снимок текущей открытой версии на месте (today-версия = последнее состояние дня).
             current = await scd2.current_version(session, SkuVersion, "sku_code", sku.code)
+            if partial and (current is None or current.start_date != date.today()):
+                raise HTTPException(status_code=409, detail="История товара не допускает изменение на эту дату") from exc
             if current is not None:
                 for field in sku_history.SNAPSHOT_FIELDS:
                     setattr(current, field, getattr(sku, field))
