@@ -52,5 +52,5 @@ zopfli==0.4.3
 brotli==1.2.1
 certifi==2026.10.19
 mako==1.4.2
-oauthlib==4.0.0
+oauthlib==4.0.1
 pillow==13.0.0

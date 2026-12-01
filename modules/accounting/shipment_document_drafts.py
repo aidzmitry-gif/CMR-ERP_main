@@ -212,7 +212,7 @@ def _verified_recipient_identity(organization_id: int, snapshot: dict, document,
     }
 
 
-async def verified_shipment_invoice(session, organization_id: int, receipt: dict, *, include_contract=False) -> dict:
+async def _verified_invoice_recipient(session, organization_id: int, receipt: dict):
     """Read the buyer and product data from the exact issued CRM invoice."""
     snapshot = receipt.get("snapshot") if isinstance(receipt, dict) else None
     if not isinstance(snapshot, dict):
@@ -252,6 +252,18 @@ async def verified_shipment_invoice(session, organization_id: int, receipt: dict
     recipient = _verified_recipient_identity(
         organization_id, snapshot, document, owner, binding, counterparty, issuance,
     )
+    return snapshot, document, invoice_snapshot, recipient
+
+
+async def verified_shipment_recipient(session, organization_id: int, receipt: dict) -> dict:
+    """Resolve the shipment recipient from the immutable issued CRM invoice."""
+    _, _, _, recipient = await _verified_invoice_recipient(session, organization_id, receipt)
+    return recipient
+
+
+async def verified_shipment_invoice(session, organization_id: int, receipt: dict, *, include_contract=False) -> dict:
+    """Read the buyer and product data from the exact issued CRM invoice."""
+    snapshot, document, invoice_snapshot, recipient = await _verified_invoice_recipient(session, organization_id, receipt)
     invoice_lines = invoice_snapshot.get("lines")
     if not isinstance(invoice_lines, list) or not invoice_lines:
         raise HTTPException(409, "Shipment invoice has no frozen product lines")
