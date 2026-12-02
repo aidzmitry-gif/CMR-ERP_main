@@ -23,6 +23,7 @@ from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.accounting.test_procurement_receipt_drafts import ensure_receipt_catalog_sku
 from tests.accounting.test_purchase_foreign_receipts import foreign_source
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+from tests.test_wms_organization import grant_warehouse_access
 
 
 @pytest_asyncio.fixture
@@ -159,8 +160,13 @@ async def test_pg_fx_partial_wms_qc_replay_and_reconciliation(foreign_pg):
     command = {"request_key": str(uuid4()), "expected_version": 1,
                "warehouse_id": 1, "warehouse": "warehouse1",
                "evidence": "Synthetic explicit source-SKU/warehouse correspondence",
+               "arrival_date": "2026-09-03",
                "lines": [{"position": 1, "sku_code": "sku1", "quantity": "1.25"}]}
     physical_path = f"/wms/organizations/{org}/primary-receipts/{source_id}"
+    denied = await api.post(physical_path, json=command)
+    assert denied.status_code == 403
+    async with factory() as session:
+        await grant_warehouse_access(session, org, "warehouse1", username="tester", receive=True)
     created = await api.post(physical_path, json=command)
     assert created.status_code == 201, created.text
     receipt_id = created.json()["receipt_id"]
@@ -171,6 +177,7 @@ async def test_pg_fx_partial_wms_qc_replay_and_reconciliation(foreign_pg):
     assert incomplete.status_code in {409, 422} and "QC" in incomplete.text
     async with factory() as session:
         binding = await session.scalar(select(PrimaryReceiptBinding))
+        assert binding.command["arrival_date"] == "2026-09-03"
         assert binding.source_snapshot["document"]["foreign_exchange"] == foreign_source()["foreign_exchange"]
         assert binding.source_snapshot["document"]["items"][0]["foreign_amounts"] == {"net_amount": "40.00", "vat_amount": "8.00"}
     detail = await api.get(f"/wms/receipts/{receipt_id}")

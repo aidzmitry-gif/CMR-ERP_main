@@ -52,7 +52,10 @@ async def test_receipt_save_replays_exact_create_and_edit_postgres(issuance_pg, 
     assert second.json()["organization_id"] == pg_book[0]
     assert second.json()["version"] == 2
     assert second.json()["revisions"][-1]["request_key"] == edit["key"]
-    assert second.json()["revisions"][-1]["document"] == ReceiptContent.model_validate(changed).model_dump(mode="json")
+    expected = ReceiptContent.model_validate(changed).model_dump(mode="json")
+    assert "lot_metadata" not in changed["items"][0]
+    del expected["items"][0]["lot_metadata"]
+    assert second.json()["revisions"][-1]["document"] == expected
     assert (await api.put(edit_path, json={**edit, "document": document()})).status_code == 409
 
     async with factory() as session:

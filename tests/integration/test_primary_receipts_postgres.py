@@ -147,7 +147,7 @@ async def test_concurrent_partial_receipts_serialize_limit_and_exact_replay(issu
             "DELETE FROM wms.stock_movement",
             "UPDATE wms.stock_movement SET doc_ref = 'unlinked'",
         ):
-            with pytest.raises(DBAPIError, match="arrival movements do not match"):
+            with pytest.raises(DBAPIError, match="Linked receipt movement is immutable"):
                 async with session.begin_nested():
                     await session.execute(text(statement))
                     await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
