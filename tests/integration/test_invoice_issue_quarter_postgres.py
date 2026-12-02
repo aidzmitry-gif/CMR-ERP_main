@@ -447,3 +447,124 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert reopened_sheet.status_code == 200, reopened_sheet.text
     assert reopened_sheet.content == before_close_sheet.content
     assert (await api.get(handoff_stock, headers=stock_headers["printer"])).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_electronic_waybill_rejection_then_acceptance_allows_exact_issue(issuance_pg, monkeypatch):  # noqa: F811
+    from hashlib import sha256
+
+    from tests.integration._invoice_issue_quarter import (
+        _actor,
+        _cargo_issue_payload,
+        _one_native_partial,
+        _world,
+    )
+
+    api, factory = issuance_pg
+    world = await _world(api, factory, mode="wms", accountant=True)
+    _actor(api, world, "wms")
+    endpoint, shipment = await _one_native_partial(api, world)
+    preview = await api.post(endpoint + "/cargo-preview", json=shipment)
+    assert preview.status_code == 200, preview.text
+    confirmed = await api.post(endpoint + "/cargo-confirm", json={
+        "shipment": shipment, "request_key": str(uuid4()), "expected_revision": 0,
+        "expected_cargo_digest": preview.json()["cargo_digest"], "gross_mass_kg": "12.550", "places": 2,
+    })
+    assert confirmed.status_code == 201, confirmed.text
+    cargo = confirmed.json()
+    electronic_url = endpoint.replace("/wms/", "/accounting/", 1).replace(
+        "/physical-shipments", "/document-shipments",
+    ) + "/electronic-waybill"
+    command = {
+        **world["identity"], "source_key": shipment["source_key"],
+        "cargo_confirmation_id": cargo["confirmation_id"],
+        "expected_cargo_confirmation_digest": cargo["digest"],
+    }
+
+    class LocalOperator:
+        name = "synthetic-loopback"
+        training_only = True
+
+        def __init__(self):
+            self.replies = {}
+
+        async def verified_reply(self, attempt):
+            return self.replies.get(attempt["request_key"])
+
+        def result(self, attempt, decision, **changes):
+            document_id = attempt["snapshot"]["message_identity"]["document_id"]
+            self.replies[attempt["request_key"]] = {
+                "organization_id": attempt["organization_id"], "attempt_key": attempt["request_key"],
+                "attempt_digest": attempt["digest"], "reference": f"TEST-{attempt['submission_id']}",
+                "decision": decision,
+                **({"evidence": {
+                    "message_type": "BLRAPN", "code": "2550", "subject_type": "BLRWBL",
+                    "subject_document_id": document_id,
+                    "message_sha256": sha256(f"Synthetic receipt for {document_id}".encode()).hexdigest(),
+                }} if decision == "accepted" else {}),
+                **changes,
+            }
+
+    operator = LocalOperator()
+    services = api._transport.app.state.core.services
+    monkeypatch.setattr(services, "electronic_waybill_operator", operator, raising=False)
+    _actor(api, world, "document")
+
+    async def stage(request):
+        response = await api.post(electronic_url, json=request)
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    async def check(attempt):
+        return await api.post(f"{electronic_url}/{attempt['submission_id']}/check", json={
+            **world["identity"], "expected_attempt_digest": attempt["digest"],
+        })
+
+    rejected_attempt = await stage({
+        **command, "request_key": str(uuid4()), "document_number": "EDO-TEST-001",
+    })
+    operator.result(rejected_attempt, "rejected", reason="Synthetic processing refusal")
+    rejected_response = await check(rejected_attempt)
+    assert rejected_response.status_code == 200 and rejected_response.json()["decision"] == "rejected"
+    rejected = rejected_response.json()
+
+    _actor(api, world, "wms")
+    denied = await api.post(endpoint, json={
+        **shipment, "electronic_waybill": {"receipt_id": rejected["receipt_id"], "digest": rejected["digest"]},
+    })
+    assert denied.status_code == 409
+    assert denied.json()["detail"] == "electronic_waybill_acceptance_required"
+    async with factory() as session:
+        assert await session.scalar(text(
+            "SELECT count(*) FROM wms.physical_shipment_act WHERE document_id = :document_id"
+        ), {"document_id": world["document_id"]}) == 0
+
+    _actor(api, world, "document")
+    accepted_attempt = await stage({
+        **command, "request_key": str(uuid4()), "document_number": "EDO-TEST-002",
+    })
+    operator.result(accepted_attempt, "accepted")
+    accepted_response = await check(accepted_attempt)
+    assert accepted_response.status_code == 200 and accepted_response.json()["decision"] == "accepted"
+    accepted = accepted_response.json()
+
+    _actor(api, world, "wms")
+    cargo_url = f"{endpoint}/cargo/{shipment['source_key']}"
+    recovered_response = await api.get(cargo_url)
+    assert recovered_response.status_code == 200, recovered_response.text
+    recovered = recovered_response.json()
+    assert recovered["release"] == {"electronic_waybill": {
+        "receipt_id": accepted["receipt_id"], "digest": accepted["digest"],
+    }}
+    issue = _cargo_issue_payload(recovered)
+    released = await api.post(cargo_url + "/issue", json=issue)
+    assert released.status_code == 201, released.text
+    replay = await api.post(cargo_url + "/issue", json=issue)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == released.json()
+
+    async with factory() as session:
+        links = (await session.execute(text(
+            "SELECT electronic_waybill_receipt_id, paper_waybill_id FROM wms.physical_shipment_act"
+        ))).all()
+    assert links == [(accepted["receipt_id"], None)]
