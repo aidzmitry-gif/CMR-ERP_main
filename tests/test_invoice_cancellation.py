@@ -428,13 +428,18 @@ async def test_cancel_failure_after_release_rolls_back_entire_package(api, sessi
     path, data = await cancel_request(api, org, facts)
     bus = api._transport.app.state.core.event_bus
     original_emit = bus.emit
+    faults = []
+
     def fail(session, event_type, payload, version=1):
         if event_type == "sales.invoice.cancelled":
+            faults.append(event_type)
             raise RuntimeError("Synthetic failure after release")
         return original_emit(session, event_type, payload, version)
+
     monkeypatch.setattr(bus, "emit", fail)
-    with pytest.raises(RuntimeError, match="Synthetic failure"):
-        await api.post(path, json=data)
+    response = await api.post(path, json=data)
+    assert response.status_code == 500
+    assert faults == ["sales.invoice.cancelled"]
     for model in (InvoiceCancellationReceipt, InvoiceReservationRelease):
         assert await session.scalar(select(func.count()).select_from(model)) == 0
     doc = await session.get(DealDocument, 1)
