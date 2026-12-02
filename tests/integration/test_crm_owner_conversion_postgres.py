@@ -15,14 +15,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from core.db.base import Base
-from core.domain.models import AuditLog, Counterparty, OutboxEvent, User
+from core.domain.models import AuditLog, Counterparty, IdentityInvitationRequest, OutboxEvent, User
+from core.domain.reference import Currency
+from core.services.auth import CurrentUser
 from core.services.crm_access import CrmAccess
 from core.services.eventbus import EventContext, OutboxEventBus
 from modules.leads.events import on_deal_created_from_lead
 from modules.leads.models import Lead, LeadItem
+from modules.leads.permissions import ROLES
 from modules.leads.routes import convert_lead
+from modules.sales.crm_client_lookup import SalesCrmClientLookup
 from modules.sales.events import on_lead_converted
 from modules.sales.models import CrmClient, Deal, Stage
+from modules.sales.reservation_source import SalesReservationSource
 from tests.integration.joint_postgres import is_joint_test_url
 
 
@@ -37,8 +42,8 @@ async def owner_factory():
     ) and not is_joint_test_url(url):
         pytest.fail("Use only the dedicated loopback CRM owner test database")
     schema = f"owners_{uuid4().hex}"
-    engine = create_async_engine(url).execution_options(schema_translate_map={
-        None: schema, "public": schema, "leads": schema, "sales": schema,
+    engine = create_async_engine(url, connect_args={"options": f"-c search_path={schema}"}).execution_options(schema_translate_map={
+        None: schema, "public": schema, "leads": schema, "sales": schema, "accounting": schema,
     })
     created = False
     try:
@@ -46,8 +51,8 @@ async def owner_factory():
             await conn.execute(CreateSchema(schema))
             await conn.run_sync(Base.metadata.create_all, tables=[
                 User.__table__, Lead.__table__, LeadItem.__table__,
-                Counterparty.__table__, CrmClient.__table__, Deal.__table__,
-                OutboxEvent.__table__, AuditLog.__table__, Stage.__table__,
+                Counterparty.__table__, Currency.__table__, CrmClient.__table__, Deal.__table__,
+                OutboxEvent.__table__, AuditLog.__table__, Stage.__table__, IdentityInvitationRequest.__table__,
             ])
         created = True
         yield async_sessionmaker(engine, expire_on_commit=False)
@@ -64,7 +69,8 @@ def _conversion_core(conversion_handler=on_lead_converted):
     bus = OutboxEventBus()
     bus.subscribe("leads.lead.converted", conversion_handler)
     bus.subscribe("sales.deal.created", on_deal_created_from_lead)
-    return SimpleNamespace(event_bus=bus, services=SimpleNamespace(event_bus=bus))
+    services = SimpleNamespace(event_bus=bus, crm_clients=SalesCrmClientLookup(), sales_source=SalesReservationSource())
+    return SimpleNamespace(event_bus=bus, services=services, roles=ROLES)
 
 
 async def _seed(factory):
@@ -102,7 +108,8 @@ async def _finish_tasks(*tasks):
 
 async def _convert(session, lead_id, core):
     try:
-        return await convert_lead(lead_id, core=core, session=session, access=CrmAccess("all"))
+        return await convert_lead(lead_id, core=core, session=session, access=CrmAccess("all"),
+                                  user=CurrentUser("conversion-operator", ["director"]))
     finally:
         await session.rollback()
 
@@ -253,7 +260,7 @@ async def test_background_relay_allows_pending_then_read_only_resume(owner_facto
 
         async def observe_relay(session, ctx, **kwargs):
             delivered = await original_relay(session, ctx, **kwargs)
-            if session is converter:
+            if kwargs.get("_only_event_id") is not None:
                 converter_deliveries.append(delivered)
             return delivered
 

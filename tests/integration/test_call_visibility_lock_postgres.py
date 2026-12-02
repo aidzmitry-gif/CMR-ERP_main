@@ -6,13 +6,23 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import text, update
+from sqlalchemy import DDL, MetaData, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from core.db.base import Base
+from core.domain.models import Counterparty
+from core.domain.reference import Currency
 from modules.sales.access import DealAccess, locked_call_for_write
-from modules.sales.models import CallLog, CrmClient, Deal, Stage
+from modules.sales.models import (
+    CALL_COMMENT_REVISION_SQL,
+    CALL_COMMENT_REVISION_TRIGGER_SQL,
+    CallLog,
+    CrmClient,
+    Deal,
+    Stage,
+)
 from tests.integration.joint_postgres import is_joint_test_url
 
 
@@ -25,14 +35,22 @@ async def call_factory():
     if (url.host, url.port, url.database) != ("127.0.0.1", 15440, "crm_ready_calls") and not is_joint_test_url(url):
         pytest.fail("Use only the dedicated loopback CRM calls test database")
     schema = f"calls_{uuid4().hex}"
-    engine = create_async_engine(url).execution_options(schema_translate_map={"sales": schema})
+    engine = create_async_engine(url).execution_options(schema_translate_map={
+        None: schema, "public": schema, "sales": schema,
+    })
+    metadata = MetaData(naming_convention=Base.metadata.naming_convention)
+    Deal.__table__.to_metadata(metadata)
+    call_table = CallLog.__table__.to_metadata(metadata)
     try:
         async with engine.begin() as conn:
             await conn.execute(CreateSchema(schema))
-            await conn.run_sync(Stage.__table__.create)
-            await conn.run_sync(CrmClient.__table__.create)
-            await conn.run_sync(Deal.__table__.create)
-            await conn.run_sync(CallLog.__table__.create)
+            await conn.run_sync(Base.metadata.create_all, tables=[
+                Counterparty.__table__, Currency.__table__, Stage.__table__, CrmClient.__table__, Deal.__table__,
+            ])
+            await conn.run_sync(call_table.create)
+            # SQL literals are outside schema_translate_map. Keep the trigger in the fixture's schema too.
+            await conn.execute(DDL(CALL_COMMENT_REVISION_SQL.replace("sales.", f"{schema}.")))
+            await conn.execute(DDL(CALL_COMMENT_REVISION_TRIGGER_SQL.replace("sales.", f"{schema}.")))
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         async with engine.begin() as conn:

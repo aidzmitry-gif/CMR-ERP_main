@@ -10,15 +10,25 @@ from sqlalchemy import func, select, text
 
 from core.db.base import Base
 from core.domain.models import OutboxEvent, Sku, User
+from core.services.auth import CurrentUser
 from core.services.crm_access import CrmAccess
 from core.services.eventbus import EventContext
+from modules.accounting.models import Organization
 from modules.leads.models import Lead, LeadItem
 from modules.leads.routes import convert_lead, create_lead, replace_items, route
 from modules.leads.schemas import LeadCreate, LeadItemIn, RouteIn
-from modules.sales.crm_client_lookup import SalesCrmClientLookup
-from modules.sales.models import CrmClient, CrmClientContact, Deal, DealItem, PriceQuote
+from modules.sales.catalog_price_models import CatalogPriceVersionRow
+from modules.sales.models import (
+    CrmClient,
+    CrmClientContact,
+    Deal,
+    DealItem,
+    DealStageEvent,
+    DealWinIntent,
+    PriceQuote,
+)
+from tests.integration.test_crm_owner_conversion_postgres import _conversion_core as core
 from tests.integration.test_crm_owner_conversion_postgres import (
-    _conversion_core,
     _finish_tasks,
     _pause_first_commit,
     _wait_for_lock,
@@ -28,13 +38,17 @@ from tests.integration.test_crm_owner_conversion_postgres import (
 )
 
 ACCESS = CrmAccess('own', 901)
+OWNER = CurrentUser('own-pg', ['sales'])
 
 
 @pytest_asyncio.fixture
 async def own_factory(owner_factory):
     async with owner_factory.kw['bind'].begin() as conn:
-        await conn.run_sync(Base.metadata.create_all, tables=[Base.metadata.tables["ref_nomenclature_category"], Sku.__table__, CrmClientContact.__table__,
-                                                            DealItem.__table__, PriceQuote.__table__])
+        await conn.run_sync(Base.metadata.create_all, tables=[
+            Base.metadata.tables["ref_nomenclature_category"], Sku.__table__, CrmClientContact.__table__,
+            Organization.__table__, CatalogPriceVersionRow.__table__, DealItem.__table__, PriceQuote.__table__,
+            DealWinIntent.__table__, DealStageEvent.__table__,
+        ])
     yield owner_factory
 
 
@@ -61,12 +75,6 @@ async def seed(factory):
         return SimpleNamespace(clients=[c.id for c in clients], lead=lead.id, sku=sku.id, contact=contact.id)
 
 
-def core():
-    result = _conversion_core()
-    result.services.crm_clients = SalesCrmClientLookup()
-    return result
-
-
 @pytest.mark.parametrize('different_client', [False, True])
 async def test_create_replay_serializes_or_conflicts_without_partial_row(own_factory, monkeypatch, different_client):
     data = await seed(own_factory)
@@ -79,7 +87,7 @@ async def test_create_replay_serializes_or_conflicts_without_partial_row(own_fac
             async def create(session, client_id):
                 try:
                     result = await create_lead(LeadCreate(crm_client_id=client_id, request_key='pg-replay-key'),
-                                               core=core(), session=session, access=ACCESS)
+                                               core=core(), session=session, access=ACCESS, user=OWNER)
                     return result.id
                 finally:
                     await session.rollback()
@@ -116,7 +124,7 @@ async def test_conversion_serializes_same_lead_and_preserves_snapshot(own_factor
             second_pid = await second.scalar(text('SELECT pg_backend_pid()'))
             async def convert(session):
                 try:
-                    return await convert_lead(data.lead, core=bus, session=session, access=ACCESS)
+                    return await convert_lead(data.lead, core=bus, session=session, access=ACCESS, user=OWNER)
                 finally:
                     await session.rollback()
             async def change():
@@ -158,12 +166,13 @@ async def test_owned_conversion_does_not_deliver_unrelated_pending_event(own_fac
     async with own_factory() as session:
         bus.event_bus.emit(session, 'intake.lead.received', {'private': 'synthetic unrelated'})
         await session.commit()
-        result = await convert_lead(data.lead, core=bus, session=session, access=ACCESS)
+        result = await convert_lead(data.lead, core=bus, session=session, access=ACCESS, user=OWNER)
         assert result.deal_id is not None and touched == []
         pending = await session.scalar(select(OutboxEvent).where(OutboxEvent.event_type == 'intake.lead.received'))
         assert pending.processed_at is None
         # Lost reply retry does not emit another conversion or process other types.
-        assert (await convert_lead(data.lead, core=bus, session=session, access=ACCESS)).deal_id == result.deal_id
+        replay = await convert_lead(data.lead, core=bus, session=session, access=ACCESS, user=OWNER)
+        assert replay.deal_id == result.deal_id
         assert touched == []
         assert await bus.event_bus.relay_once(session, EventContext(session, bus.services), event_types={'sales.deal.created'}) == 0
 
