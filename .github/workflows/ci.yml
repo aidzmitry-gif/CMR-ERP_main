@@ -46,10 +46,14 @@ jobs:
           path: ${{ runner.temp }}/accounting-quarter-*.log
           if-no-files-found: warn
 
-  backend:
+  backend-shards:
     needs: accounting-quarter-close
-    name: Backend (unit + api + integration)
+    name: Backend tests (${{ matrix.shard }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
 
     services:
       postgres:
@@ -122,10 +126,6 @@ jobs:
         run: pip install --require-hashes -r requirements-dev.lock.txt
       - name: Native dependencies for immutable document PDFs
         run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
-      - name: Invitation release gate (offline, secret-safe)
-        run: python scripts/invitation_release_gate.py
-      - name: Lint (ruff)
-        run: ruff check .
       - name: Apply migrations (Postgres)
         run: alembic upgrade head
       - name: Apply migrations to isolated CRM acceptance database
@@ -143,14 +143,18 @@ jobs:
           identity=$("$ACCOUNTING_POSTGRES_BIN/psql" -XAt -h 127.0.0.1 -p 15436 -U accounting_ci \
             -d accounting_test -c "SELECT current_database(), current_user, host(inet_server_addr()), current_setting('data_directory')")
           test "$identity" = "accounting_test|accounting_ci|127.0.0.1|$data"
-      - name: Tests with coverage (unit + api + integration)
+      - name: Run backend test shard
         env:
-          PRODUCER_PG_EVIDENCE_DIR: ${{ runner.temp }}/producer-pg-evidence
-        run: >-
-          pytest -q
-          --cov --cov-branch
-          --cov-report=xml --cov-report=term-missing
-          --cov-fail-under=90
+          SHARD_INDEX: ${{ matrix.shard }}
+          PRODUCER_PG_EVIDENCE_DIR: ${{ runner.temp }}/backend-shard/producer-pg-evidence
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/backend-shard"
+          mkdir -p "$evidence"
+          COVERAGE_FILE="$evidence/coverage-data.$SHARD_INDEX" python -m pytest -q \
+            -p scripts.backend_ci_shards --backend-shard "$SHARD_INDEX" 4 \
+            --backend-shard-manifest "$evidence/manifest.json" \
+            --cov --cov-branch --cov-report= --junitxml="$evidence/junit.xml"
       - name: Stop isolated accounting PostgreSQL
         if: always()
         shell: bash
@@ -159,6 +163,50 @@ jobs:
           if test -f "$data/postmaster.pid"; then
             "$ACCOUNTING_POSTGRES_BIN/pg_ctl" -D "$data" -m fast -w stop
           fi
+      - name: Upload shard evidence
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: backend-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/backend-shard/
+          if-no-files-found: error
+          overwrite: true
+
+  backend:
+    needs: backend-shards
+    if: always()
+    name: Backend (unit + api + integration)
+    runs-on: ubuntu-24.04
+    env:
+      COVERAGE_FILE: coverage-data
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install deps
+        run: pip install --require-hashes -r requirements-dev.lock.txt
+      - name: Invitation release gate (offline, secret-safe)
+        run: python scripts/invitation_release_gate.py
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Download backend evidence
+        if: always()
+        uses: actions/download-artifact@v5
+        with:
+          pattern: backend-shard-*
+          path: ${{ runner.temp }}/backend-shards
+      - name: Verify the full test collection and combine coverage
+        if: always()
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/backend-shards"
+          python -m scripts.backend_ci_shards "$evidence" 4
+          coverage combine "$evidence"/backend-shard-*/coverage-data.*
+          coverage xml -o coverage.xml
+          coverage report --fail-under=90
       - name: Coverage summary
         if: always()
         run: |
@@ -178,14 +226,21 @@ jobs:
         with:
           name: coverage-backend
           path: coverage.xml
+          overwrite: true
 
       - name: Upload PostgreSQL acceptance evidence
         if: always()
         uses: actions/upload-artifact@v5
         with:
           name: producer-postgres-evidence
-          path: ${{ runner.temp }}/producer-pg-evidence/
+          path: ${{ runner.temp }}/backend-shards/backend-shard-*/producer-pg-evidence/*.json
           if-no-files-found: warn
+          overwrite: true
+      - name: Require all backend test shards to pass
+        if: always()
+        env:
+          SHARDS_RESULT: ${{ needs.backend-shards.result }}
+        run: test "$SHARDS_RESULT" = success
 
   frontend:
     name: Frontend (unit + component, Vitest + RTL)

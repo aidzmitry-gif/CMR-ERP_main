@@ -228,7 +228,10 @@ async def test_fixed_asset_write_requires_same_principal_and_accounting_role(
     assert await _counts(db) == before
 
 
-@pytest.mark.parametrize("path", ["999999", f"depreciation-status/{uuid4()}"])
+@pytest.mark.parametrize("path", [
+    pytest.param("999999", id="unknown-asset"),
+    pytest.param(f"depreciation-status/{uuid4()}", id="unknown-receipt"),
+])
 async def test_missing_asset_or_receipt_returns_not_found(client, book, path):
     response = await client.get(f"/accounting/organizations/{book[0]}/fixed-assets/{path}")
     assert response.status_code == 404
