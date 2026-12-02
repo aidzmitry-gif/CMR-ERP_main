@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import subprocess
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,6 +27,8 @@ os.environ.setdefault("AIOS_ENVIRONMENT", "dev")
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import core.domain.models  # noqa: F401  — регистрация таблиц на Base.metadata
@@ -77,6 +81,89 @@ def make_private_test_dir(path: Path) -> None:
 def accounting_pg_revision(request):
     """Use current head unless a migration roundtrip explicitly requests history."""
     return getattr(request, "param", "head")
+
+
+@asynccontextmanager
+async def accounting_pg_database(revision, *, template=None, create_template=False):
+    """Own one disposable database on the explicit local accounting test server."""
+    url = os.getenv("ACCOUNTING_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("Set ACCOUNTING_TEST_POSTGRES_URL for isolated PostgreSQL acceptance")
+    parsed = make_url(url)
+    if parsed.host not in {"127.0.0.1", "localhost"} or parsed.database != "accounting_test":
+        pytest.fail("Refusing a non-local/non-test PostgreSQL target")
+    if template is not None and template.set(database=parsed.database) != parsed:
+        pytest.fail("Accounting PostgreSQL template belongs to a different test server")
+
+    prefix = "acc_template_" if create_template else "acc_test_"
+    database = prefix + uuid4().hex
+    target = parsed.set(database=database)
+    admin = create_async_engine(parsed, isolation_level="AUTOCOMMIT")
+    marker_sql = text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=:name")
+    marker = f"crm-acc-fixture:{database}"
+    created = False
+    try:
+        async with admin.connect() as conn:
+            clause = ""
+            if template is not None:
+                template_name = template.database
+                saved = await conn.scalar(marker_sql, {"name": template_name})
+                read_only = await conn.scalar(text("SELECT NOT datallowconn FROM pg_database WHERE datname=:name"),
+                                              {"name": template_name})
+                if saved != f"crm-acc-fixture:{template_name}" or read_only is not True:
+                    raise RuntimeError("Accounting PostgreSQL template was changed")
+                clause = f' TEMPLATE "{template_name}"'
+            await conn.execute(text(f'CREATE DATABASE "{database}"{clause}'))
+            created = True
+            await conn.execute(text(f'COMMENT ON DATABASE "{database}" IS \'{marker}\''))
+        if template is None:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-m", "alembic", "upgrade", revision],
+                env={**os.environ, "AIOS_DATABASE_URL": target.render_as_string(hide_password=False),
+                     "AIOS_ENVIRONMENT": "dev"},
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode:
+                raise RuntimeError("Isolated test migration failed:\n" + result.stderr[-3000:])
+        if create_template:
+            async with admin.connect() as conn:
+                await conn.execute(text(f'ALTER DATABASE "{database}" WITH ALLOW_CONNECTIONS false'))
+        yield target
+    finally:
+        try:
+            if created:
+                async with admin.connect() as conn:
+                    if await conn.scalar(marker_sql, {"name": database}) != marker:
+                        raise RuntimeError(f"Fixture database marker changed: {database}")
+                    # Disconnect may become visible after the test pool has been disposed.
+                    for _ in range(20):
+                        active = await conn.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=:name"),
+                                                   {"name": database})
+                        if not active:
+                            break
+                        await asyncio.sleep(0.1)
+                    if active:
+                        raise RuntimeError(f"Fixture database still has connections: {database}")
+                    await conn.execute(text(f'DROP DATABASE "{database}"'))
+        finally:
+            await admin.dispose()
+
+
+@pytest_asyncio.fixture(scope="session")
+async def _accounting_pg_head_template():
+    async with accounting_pg_database("head", create_template=True) as target:
+        yield target
+
+
+@pytest.fixture
+def accounting_pg_template(accounting_pg_revision, request):
+    # Migration roundtrip tests still start with an independent, real upgrade.
+    if accounting_pg_revision == "head":
+        return request.getfixturevalue("_accounting_pg_head_template")
+    return None
 
 
 @pytest_asyncio.fixture

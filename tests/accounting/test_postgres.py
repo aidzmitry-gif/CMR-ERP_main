@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -17,7 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from core.domain.reference import Currency
 from modules.accounting import service
 from modules.accounting.schemas import CloseInput
-from tests.conftest import make_private_test_dir
+from tests.conftest import accounting_pg_database, make_private_test_dir
 
 pytestmark = pytest.mark.integration
 
@@ -319,67 +316,13 @@ async def test_primary_receipt_http_concurrent_replay_and_snapshot(pg_factory, p
 
 
 @pytest_asyncio.fixture
-async def pg_factory(accounting_pg_revision):
-    from sqlalchemy.engine import make_url
-
-    url = os.getenv("ACCOUNTING_TEST_POSTGRES_URL")
-    if not url:
-        pytest.skip("Set ACCOUNTING_TEST_POSTGRES_URL for isolated PostgreSQL acceptance")
-    parsed = make_url(url)
-    if parsed.host not in {"127.0.0.1", "localhost"} or parsed.database != "accounting_test":
-        pytest.fail("Refusing a non-local/non-test PostgreSQL target")
-    admin = create_async_engine(url, isolation_level="AUTOCOMMIT")
-    database = "acc_test_" + uuid4().hex
-    engine = None
-    created = False
-    try:
-        async with admin.connect() as conn:
-            await conn.execute(text(f'CREATE DATABASE "{database}"'))
-            created = True
-            await conn.execute(text(f'COMMENT ON DATABASE "{database}" IS \'crm-acc-fixture:{database}\''))
-        engine = create_async_engine(parsed.set(database=database))
-        # Current API/domain evidence must use the registered release schema,
-        # including its SQL guards.  A hand-maintained accounting-only tail
-        # silently omitted later CRM/WMS revisions required by current models.
-        # Run in a child process so app settings/cache and the caller's URL stay
-        # unchanged; only this marked, freshly created database is migrated.
-        target = parsed.set(database=database).render_as_string(hide_password=False)
-        result = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, "-m", "alembic", "upgrade", accounting_pg_revision],
-            env={**os.environ, "AIOS_DATABASE_URL": target, "AIOS_ENVIRONMENT": "dev"},
-            cwd=Path(__file__).resolve().parents[2],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode:
-            raise RuntimeError("Isolated test migration failed:\n" + result.stderr[-3000:])
-        yield async_sessionmaker(engine, expire_on_commit=False)
-    finally:
+async def pg_factory(accounting_pg_revision, accounting_pg_template):
+    async with accounting_pg_database(accounting_pg_revision, template=accounting_pg_template) as target:
+        engine = create_async_engine(target)
         try:
-            if engine is not None:
-                await engine.dispose()
-            if created:
-                # Only this invocation's generated name; refuse an altered marker
-                # or live connections instead of terminating another process.
-                async with admin.connect() as conn:
-                    marker = await conn.scalar(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=:name"), {"name": database})
-                    if marker != f"crm-acc-fixture:{database}":
-                        raise RuntimeError(f"Fixture database marker changed: {database}")
-                    # Server-side disconnect visibility can lag pool disposal.
-                    # Observe boundedly; never terminate a remaining connection.
-                    for attempt in range(20):
-                        active = await conn.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=:name"), {"name": database})
-                        if not active:
-                            break
-                        await asyncio.sleep(0.1)
-                    if active:
-                        raise RuntimeError(f"Fixture database still has connections: {database}")
-                    await conn.execute(text(f'DROP DATABASE "{database}"'))
+            yield async_sessionmaker(engine, expire_on_commit=False)
         finally:
-            await admin.dispose()
-
-
+            await engine.dispose()
 
 @pytest_asyncio.fixture
 async def pg_book(pg_factory, db, book):
