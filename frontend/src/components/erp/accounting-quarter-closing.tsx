@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { businessDate } from "@/lib/business-date";
 import type { AccountMovement } from "./accounting-account-activity";
+import { downloadTrialBalance, type ExportReport } from "./accounting-export";
 
 type Status = "ready" | "blocked" | "closed";
 type BlockingSource = {
@@ -24,6 +25,7 @@ type Readiness = Issue & {
   basis_digest: string;
   blocking_month?: string;
   quarter_receipt_id?: number;
+  historical_cutover?: { receipt_id: number; digest: string };
   months: (Issue & { month: string; status: Status; automatic_checks?: { checks: Record<string, string> } })[];
   shipment_cost_review?: {
     scheduled_time: string | null;
@@ -46,9 +48,21 @@ type SavedSettlements = {
     document_date?: string; balance_kind: string; closing_byn: string;
   }[];
 };
+type HistoricalActivity = { inflow_cents: number; outflow_cents: number };
+type HistoricalReport = Omit<ExportReport, "organization_id" | "trial_balance"> & {
+  balance: { equity: string; difference: string };
+  historical_pnl: { totals: { net_profit: number; net_sales: number; gross_profit: number; operating_profit: number } };
+  historical_cashflow: { opening_cents: number; closing_cents: number; activities: Record<string, HistoricalActivity> };
+  historical_vat: { signed_cents: Record<string, number>; purchase_events: number };
+  historical_account_reconciliation: {
+    month: string;
+    accounts: { account: string; opening_cents: number; debit_cents: number; credit_cents: number; closing_cents: number }[];
+  }[];
+};
 type Saved = {
   organization_id: number; quarter: string; receipt_id: number; digest: string;
   organization_name?: string | null;
+  historical?: HistoricalReport;
   report: {
     from: string; to: string; pnl: { profit: string; income?: string; expenses?: string };
     balance: { equity: string; difference: string }; cashflow: { opening?: string; closing: string };
@@ -61,6 +75,8 @@ type Saved = {
   trade_settlements?: SavedSettlements;
   late_cost_reviews?: Record<string, { entries: { entry_id: number; source_version: number; source: string }[] }>;
 };
+type HistoricalSaved = Pick<Saved, "organization_id" | "quarter" | "receipt_id" | "digest"> & { report: HistoricalReport };
+type ReportKind = "pnl" | "balance" | "cashflow" | "trial" | "vat";
 type Attempt = { request_key: string; expected_basis_digest: string; automatic_evidence: true; include_expense_plan_fact: true };
 type PendingClose = { command: Attempt; principal: string };
 type ActSource = {
@@ -116,6 +132,28 @@ function moveQuarter(quarter: string, change: number) {
 
 function monthLabel(month: string) { return monthNames[Number(month.slice(5, 7)) - 1] ?? month; }
 function money(value: string) { return value.replace(".", ","); }
+
+function fromCents(cents: number) {
+  if (!Number.isSafeInteger(cents)) throw new Error("Сумма в сохранённом отчёте не подтверждена.");
+  const magnitude = String(Math.abs(cents)).padStart(3, "0");
+  return `${cents < 0 ? "-" : ""}${magnitude.slice(0, -2)}.${magnitude.slice(-2)}`;
+}
+
+function historicalReportView(saved: HistoricalSaved): Saved {
+  const report = saved.report;
+  if (report.status !== "closed_periods" || !Array.isArray(report.historical_account_reconciliation)
+      || !report.historical_vat?.signed_cents) {
+    throw new Error("В протоколе отсутствуют сохранённые отчёты 1С.");
+  }
+  return {
+    ...saved, historical: report,
+    report: {
+      from: report.from, to: report.to, balance: report.balance,
+      pnl: { profit: fromCents(report.historical_pnl.totals.net_profit) },
+      cashflow: { opening: fromCents(report.historical_cashflow.opening_cents), closing: fromCents(report.historical_cashflow.closing_cents) },
+    },
+  };
+}
 function onecDocument(source?: string) {
   const prefix = "1c:sale-cost:";
   const document = source?.startsWith(prefix) ? source.slice(prefix.length) : "";
@@ -326,8 +364,18 @@ function SavedBalance({ balance, settlements }: { balance: Saved["report"]["bala
   </div>;
 }
 
+function ReportAmounts({ rows }: { rows: readonly (readonly [string, number])[] }) {
+  return <dl className="my-2 space-y-1 text-sm">{rows.map(([label, amount]) =>
+    <div key={label} className="flex flex-wrap justify-between gap-x-3">
+      <dt>{label}</dt><dd className="tabular-nums">{money(fromCents(amount))} BYN</dd>
+    </div>)}</dl>;
+}
+
 function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: boolean; onClose: () => void }) {
   const { pnl, balance } = saved.report;
+  const historical = saved.historical;
+  const reports: [ReportKind, string][] = [["pnl", "ОПиУ"], ["balance", "Баланс"], ["cashflow", "ДДС"]];
+  if (historical) reports.push(["trial", "ОСВ"], ["vat", "НДС"]);
   const breakdown = useMemo(() => pnlAccounts(saved.report.pnl_movements ?? []), [saved.report.pnl_movements]);
   const sources = Object.values(saved.late_cost_reviews ?? {}).flatMap(review => review.entries)
     .filter(source => source.source.startsWith("procurement:additional-expense:"));
@@ -335,7 +383,7 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
   const [onec, setOnec] = useState<OnecSource>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const [reportKind, setReportKind] = useState<"pnl" | "balance" | "cashflow">("pnl");
+  const [reportKind, setReportKind] = useState<ReportKind>("pnl");
   const dialog = useRef<HTMLDialogElement | null>(null);
   const origin = useRef<HTMLButtonElement | null>(null);
   const sourceHeading = useRef<HTMLHeadingElement | null>(null);
@@ -346,6 +394,26 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
     return () => { if (current.open) current.close(); };
   }, []);
   useEffect(() => { if (source || onec) sourceHeading.current?.focus(); }, [source, onec]);
+
+  async function downloadHistoricalTrial() {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      const base = `/api/accounting/organizations/${saved.organization_id}/quarters/${saved.quarter}`;
+      const archive = await request<Pick<HistoricalSaved, "receipt_id" | "organization_id" | "quarter" | "digest"> & {
+        report: Omit<ExportReport, "organization_id">;
+      }>(`${base}/historical-onec-report/${saved.receipt_id}?view=trial`);
+      if (!matchesScope(archive, String(saved.organization_id), saved.quarter) || archive.receipt_id !== saved.receipt_id
+          || archive.digest !== saved.digest || archive.report.from !== saved.report.from || archive.report.to !== saved.report.to
+          || archive.report.status !== "closed_periods" || !Array.isArray(archive.report.trial_balance)) {
+        throw new Error("ERP вернула ведомость по другому протоколу.");
+      }
+      downloadTrialBalance({ ...archive.report, organization_id: saved.organization_id });
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Не удалось скачать ОСВ.");
+    } finally { setPending(false); }
+  }
 
   async function openOnec(row: NonNullable<Saved["report"]["onec_sales"]>[number], trigger: HTMLButtonElement) {
     const document = onecDocument(row.source);
@@ -398,17 +466,22 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
     style={{ position: "fixed", inset: "50% auto auto 50%", transform: "translate(-50%, -50%)", margin: 0 }}
     className="max-h-[min(85dvh,44rem)] w-[calc(100%_-_1.5rem)] max-w-xl overflow-auto rounded-xl border border-line bg-surface p-4 text-ink shadow-xl backdrop:bg-black/45 sm:p-6">
     <h2 id="quarter-saved-report" className="text-xl font-semibold">Сохранённые отчёты</h2>
-    <p className="mt-1 text-sm text-muted">Протокол № {saved.receipt_id}{active ? "" : " · Исторический"}</p>
+    <p className="mt-1 text-sm text-muted">Протокол № {saved.receipt_id}{historical ? " · Сверено с 1С" : active ? "" : " · Исторический"}</p>
     <p className="mt-1 flex flex-wrap gap-x-2 text-sm text-muted">
       <span>{reportDate(saved.report.from)}–{reportDate(saved.report.to)}</span>
       <span className="min-w-0 break-words">{saved.organization_name || `Юрлицо № ${saved.organization_id}`}</span>
     </p>
     <nav className="my-3 flex flex-wrap gap-2" aria-label="Виды отчётов">
-      {([["pnl", "ОПиУ"], ["balance", "Баланс"], ["cashflow", "ДДС"]] as const).map(([id, name]) =>
+      {reports.map(([id, name]) =>
         <Button key={id} variant={reportKind === id ? "primary" : "secondary"} aria-pressed={reportKind === id} onClick={() => setReportKind(id)}>{name}</Button>)}
     </nav>
     <div className="my-3">
       {reportKind === "pnl" && <div className={card}><h3 className="font-semibold">Отчёт о прибылях и убытках</h3><p>Прибыль <strong>{money(pnl.profit)} BYN</strong></p>
+        {historical && <ReportAmounts rows={[
+          ["Выручка без НДС", historical.historical_pnl.totals.net_sales],
+          ["Валовая прибыль", historical.historical_pnl.totals.gross_profit],
+          ["Прибыль от текущей деятельности", historical.historical_pnl.totals.operating_profit],
+        ]} />}
         {pnl.income !== undefined && <p>Доходы {money(pnl.income)} BYN</p>}
         {pnl.expenses !== undefined && <p>Расходы {money(pnl.expenses)} BYN</p>}
         {(breakdown.length > 0 || Boolean(saved.report.onec_sales?.length)) && <details className="mt-3 border-t border-line pt-2 text-sm">
@@ -430,7 +503,46 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
             )}</dl>
         </details>}</div>}
       {reportKind === "balance" && <SavedBalance balance={balance} settlements={saved.trade_settlements} />}
-      {reportKind === "cashflow" && <SavedCashflow report={saved.report} />}
+      {reportKind === "cashflow" && <><SavedCashflow report={saved.report} />
+        {historical && <div className={`${card} mt-2`}>
+          <ReportAmounts rows={[["Деньги на начало", historical.historical_cashflow.opening_cents]]} />
+          {([["operating", "Текущая деятельность"], ["investing", "Инвестиционная деятельность"],
+            ["financing", "Финансовая деятельность"], ["exchange_rate_effect", "Влияние курсов"]] as const).map(([key, title]) => {
+            const movement = historical.historical_cashflow.activities[key];
+            return movement && <section key={key} className="border-t border-line pt-2">
+              <h4 className="text-sm font-semibold">{title}</h4>
+              <ReportAmounts rows={[["Поступления", movement.inflow_cents], ["Выбытия", movement.outflow_cents]]} />
+            </section>;
+          })}
+        </div>}
+      </>}
+      {reportKind === "trial" && historical && <div className={card}>
+        <h3 className="font-semibold">Оборотно-сальдовая ведомость</h3>
+        {historical.historical_account_reconciliation.map(period => <details key={period.month} className="my-2 border-b border-line pb-2">
+          <summary className="cursor-pointer font-medium">{monthLabel(period.month)}</summary>
+          <div className="mt-2 overflow-x-auto"><table className="w-full text-right text-sm tabular-nums">
+            <thead><tr>{["Счёт", "На начало", "Дебет", "Кредит", "На конец"].map(label =>
+              <th className="whitespace-nowrap px-2 py-1" key={label} scope="col">{label}</th>)}</tr></thead>
+            <tbody>{period.accounts.map(account => <tr key={account.account} className="border-t border-line">
+              <th className="px-2 py-1" scope="row">{account.account}</th>
+              {[account.opening_cents, account.debit_cents, account.credit_cents, account.closing_cents].map((amount, slot) =>
+                <td className="whitespace-nowrap px-2 py-1" key={slot}>{money(fromCents(amount))}</td>)}
+            </tr>)}</tbody>
+          </table></div>
+        </details>)}
+        <Button variant="secondary" disabled={pending} onClick={() => void downloadHistoricalTrial()}>Скачать ОСВ с аналитикой</Button>
+      </div>}
+      {reportKind === "vat" && historical && <div className={card}>
+        <h3 className="font-semibold">Регистр НДС</h3>
+        <ReportAmounts rows={([
+          ["input_accrual", "Входящий НДС"], ["input_distribution", "Распределённый входящий НДС"],
+          ["output_accrual", "Начисленный НДС"], ["output_return", "НДС по возвратам"],
+        ] as const).flatMap(([key, label]) => {
+          const amount = historical.historical_vat.signed_cents[key];
+          return amount === undefined ? [] : [[label, amount] as const];
+        })} />
+        <p className="text-sm">Записей в книге покупок: {historical.historical_vat.purchase_events}</p>
+      </div>}
     </div>
     {error && <p role="alert">{error}</p>}
     {onec && <section className={card}>
@@ -482,6 +594,11 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
         async function readReadiness() {
           const current = await request<Readiness>(`${prefix}/financial-closing-readiness?automatic_evidence=true&include_cost_review=true`, { signal });
           if (!matchesScope(current, org, quarter) || !digestPattern.test(current.basis_digest) || !current.principal) throw new Error("ERP вернула готовность другого квартала.");
+          const cutover = current.historical_cutover;
+          if (cutover && (current.status !== "closed" || current.quarter_receipt_id !== undefined
+              || !Number.isSafeInteger(cutover.receipt_id) || cutover.receipt_id < 1 || !digestPattern.test(cutover.digest))) {
+            throw new Error("ERP вернула несогласованный протокол переноса.");
+          }
           return current;
         }
 
@@ -630,18 +747,26 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
     }
   }
 
-  async function openReport(id: number) {
+  async function openReport(id: number, cutover?: NonNullable<Readiness["historical_cutover"]>) {
     if (lock.current) return;
     lock.current = true;
     onBusyChange(true);
     setBusy(true);
     setError("");
     try {
-      const archive = await request<Saved>(`${prefix}/financial-closing-history/${id}/report`);
-      const receipt = receipts.find(row => row.receipt_id === id);
-      if (!matchesScope(archive, org, quarter) || archive.receipt_id !== id || !digestPattern.test(archive.digest)
-          || (receipt && archive.digest !== receipt.digest)) throw new Error("ERP вернула другой сохранённый отчёт.");
-      setSaved(archive);
+      if (cutover) {
+        const archive = await request<HistoricalSaved>(`${prefix}/historical-onec-report/${id}?view=summary`);
+        if (!matchesScope(archive, org, quarter) || archive.receipt_id !== id || archive.digest !== cutover.digest) {
+          throw new Error("ERP вернула другой сохранённый отчёт.");
+        }
+        setSaved(historicalReportView(archive));
+      } else {
+        const archive = await request<Saved>(`${prefix}/financial-closing-history/${id}/report`);
+        const receipt = receipts.find(row => row.receipt_id === id);
+        if (!matchesScope(archive, org, quarter) || archive.receipt_id !== id || !digestPattern.test(archive.digest)
+            || (receipt && archive.digest !== receipt.digest)) throw new Error("ERP вернула другой сохранённый отчёт.");
+        setSaved(archive);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Сохранённый отчёт недоступен.");
     } finally {
@@ -659,7 +784,8 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
   const vatKind = /^(input|output)_vat_(register|evidence)$/.exec(blockingSource?.kind ?? "");
   const vatMonth = blockingSource?.month;
   const historicalReceipts = receipts.filter(row => row.receipt_id !== readiness?.quarter_receipt_id);
-  const activeId = readiness?.quarter_receipt_id;
+  const cutover = readiness?.historical_cutover;
+  const activeId = cutover?.receipt_id ?? readiness?.quarter_receipt_id;
   const review = readiness?.shipment_cost_review;
   const hasCostSummary = !!(checks?.costing || review?.pending_retry || review?.last_run || review?.scheduled_time
     || review?.quarter_coverage?.registered_acts);
@@ -684,7 +810,7 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
         </div>
         {uncertain
           ? <Button disabled={busy} onClick={() => void closeQuarter()}>Проверить результат закрытия</Button>
-          : activeId ? <Button disabled={busy} onClick={() => void openReport(activeId)}>Открыть сохранённые отчёты</Button>
+          : activeId ? <Button disabled={busy} onClick={() => void openReport(activeId, cutover)}>Открыть сохранённые отчёты</Button>
             : readiness.status === "ready" ? <Button disabled={busy || loading} onClick={() => void closeQuarter()}>{busy ? "Закрываем квартал…" : "Закрыть квартал"}</Button>
               : <Button variant="secondary" disabled={loading || busy} onClick={() => { setError(""); void refresh(); }}>Обновить готовность</Button>}
       </section>
@@ -699,7 +825,8 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
           <dd className="font-semibold">{readiness.months.filter(row => row.status === "closed").length} из {readiness.months.length}</dd></div>
           <div><dt className="text-sm text-muted">Протокол</dt><dd className="font-semibold">{activeId ? `№ ${activeId}` : "—"}</dd></div></dl>
       </div>
-      {saved && <SavedQuarterReport key={saved.receipt_id} saved={saved} active={saved.receipt_id === activeId} onClose={() => setSaved(undefined)} />}
+      {saved && <SavedQuarterReport key={saved.digest} saved={saved}
+        active={saved.receipt_id === activeId && Boolean(saved.historical) === Boolean(cutover)} onClose={() => setSaved(undefined)} />}
       <div className={`grid gap-3 ${hasCostSummary ? "lg:grid-cols-[3fr_2fr]" : ""}`}>
         <section className={card}><h3 className="text-lg font-semibold">Операции закрытия · {monthLabel(month)}</h3>
           {selected?.blocker && <p className="mt-2 text-sm">{selected.blocker}</p>}

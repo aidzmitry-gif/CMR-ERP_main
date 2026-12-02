@@ -253,6 +253,54 @@ it("shows every native cost posting in a saved 1C sale's basis", async () => {
   expect(source).toHaveTextContent("строки проводок 1С № 3, 4");
 });
 
+it("opens all five reports from the verified cutover without sending a close command", async () => {
+  const { quarter_receipt_id: receipt_id, ...basis } = closed;
+  const cutover = { receipt_id, digest };
+  const archive = {
+    ...cutover, organization_id: ready.organization_id, quarter: ready.quarter,
+    report: {
+      ...reportPeriod, status: "closed_periods", pending_documents: 0, trial_balance: [],
+      balance: { equity: "120.00", difference: "0.00" },
+      historical_pnl: { totals: { net_profit: 12055, net_sales: 35010, gross_profit: 25011, operating_profit: 14020 } },
+      historical_cashflow: { opening_cents: 500, closing_cents: 9000, activities: {} },
+      historical_vat: { signed_cents: { output_accrual: 9806, output_return: -37 }, purchase_events: 2 },
+      historical_account_reconciliation: [{
+        month: "2026-07", accounts: [{ account: "41", opening_cents: 900, debit_cents: 1200, credit_cents: 800, closing_cents: 1300 }],
+      }],
+    },
+  };
+  let report = { ...archive, digest: "b".repeat(64) };
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    expect(init?.method).toBeUndefined();
+    if (url.endsWith("-history")) return response({ ...basis, receipts: [] });
+    if (url.includes("-readiness?")) return response({ ...basis, historical_cutover: cutover });
+    expect(url).toBe("/api/accounting/organizations/9/quarters/2026-Q3/historical-onec-report/5?view=summary");
+    return response(report);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  show();
+  const open = await screen.findByRole("button", { name: "Открыть сохранённые отчёты" });
+  expect(screen.getByText("Квартал закрыт")).toBeVisible();
+  expect(screen.getByText("3 из 3")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Закрыть квартал" })).toBeNull();
+  fireEvent.click(open);
+  expect(await screen.findByRole("alert")).toHaveTextContent("другой сохранённый отчёт");
+  report = archive;
+  fireEvent.click(open);
+  const dialog = (await screen.findByText("Сохранённые отчёты")).closest("dialog")!;
+  dialog.open = true;
+  const view = within(dialog);
+  expect(view.getByText("120,55 BYN")).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: "Баланс" }));
+  expect(view.getByText("Капитал 120,00 BYN")).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: "ДДС" }));
+  expect(view.getByText(/90,00 BYN/)).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: "ОСВ" }));
+  expect(view.getByRole("button", { name: "Скачать ОСВ с аналитикой" })).toBeVisible();
+  fireEvent.click(view.getByRole("button", { name: "НДС" }));
+  expect(view.getByText("-0,37 BYN")).toBeVisible();
+});
+
 it("refreshes readiness after a conflict without retrying the write", async () => {
   let attempted = false;
   const fetcher = vi.fn(async (url: string) => {

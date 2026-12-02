@@ -96,6 +96,37 @@ def _result(saved):
     }
 
 
+async def _verified_cutover_result(session, saved):
+    result = _result(saved)
+    snapshot = saved.detail["snapshot"]
+    await onec_ledger_intake.require_cutover_protocol(
+        session, saved.organization_id, snapshot["source_receipt_id"], snapshot["source_digest"],
+        snapshot["cutover_plan_sha256"],
+    )
+    return result
+
+
+async def active_cutover(session, org_id, quarter, months, periods):
+    """Find a reviewed cutover whose three closed generations are still current."""
+    saved = (await session.scalars(select(Audit).where(
+        Audit.organization_id == org_id, Audit.action == ACTION, Audit.actor == ACTOR,
+        Audit.detail["quarter"].as_string() == quarter,
+        Audit.detail["snapshot"]["cutover_plan_sha256"].as_string().is_not(None),
+    ))).one_or_none()
+    if saved is None:
+        return None
+    result = await _verified_cutover_result(session, saved)
+    checks = result["months"]
+    if (tuple(row["month"] for row in checks) != months or any(
+        (period := periods.get(row["month"])) is None
+        or not period.closed or period.closed_generation != row["closed_generation"]
+        or period.generation != row["closed_generation"]
+        for row in checks
+    )):
+        raise service.AccountingError("Сохранённый протокол 1С расходится с состоянием месяцев.")
+    return {"receipt_id": result["receipt_id"], "digest": result["digest"]}
+
+
 async def saved_report(session, org_id, quarter, receipt_id):
     from modules.accounting.onec_cost_intake import is_fixture
 
@@ -108,11 +139,7 @@ async def saved_report(session, org_id, quarter, receipt_id):
         plan = snapshot.get("cutover_plan_sha256")
         if plan is None and not await is_fixture(session):
             return None
-        result = _result(saved)
-        if plan is not None:
-            await onec_ledger_intake.require_cutover_protocol(
-                session, org_id, snapshot["source_receipt_id"], snapshot["source_digest"], plan,
-            )
+        result = await _verified_cutover_result(session, saved) if plan is not None else _result(saved)
         return {**result, "report": snapshot["report"]}
     return None
 

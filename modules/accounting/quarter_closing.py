@@ -22,6 +22,7 @@ from modules.accounting import (
     fx_revaluation,
     input_vat_register,
     monthly_fx_closing,
+    onec_ledger_close,
     output_vat_register,
     reports,
     service,
@@ -61,6 +62,17 @@ async def readiness(session, org_id: int, quarter: str, *, automatic_evidence=Fa
         Period.organization_id == org_id, Period.month.in_(months),
     ).execution_options(populate_existing=True))}
     closed_months = [row.month for row in periods.values() if row.closed]
+    if closed_months:
+        try:
+            cutover = await onec_ledger_close.active_cutover(session, org_id, quarter, months, periods)
+        except service.AccountingError as exc:
+            raise QuarterReceiptIntegrityError(str(exc)) from exc
+        if cutover is not None:
+            basis = {
+                "organization_id": org_id, "quarter": quarter, "historical_cutover": cutover,
+                "months": [{"month": month, "status": "closed", "blocker": None} for month in months],
+            }
+            return {**basis, "status": "closed", "basis_digest": checksum(basis)}
     active_closes = {}
     if closed_months:
         await closing_commands.authenticated_entries(session, org_id)

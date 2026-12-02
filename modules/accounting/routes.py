@@ -2510,13 +2510,16 @@ async def financial_closing_fx_requests(org_id: int, month: str, response: Respo
 async def quarter_closing_readiness(org_id: int, quarter: str, response: Response, automatic_evidence: bool = False,
                                     include_cost_review: bool = False,
                                     ctx=Depends(member), core=Depends(get_core)):
-    from modules.accounting.quarter_closing import readiness
+    from modules.accounting.quarter_closing import QuarterReceiptIntegrityError, readiness
 
     chief(ctx)
     response.headers["Cache-Control"] = "private, no-store"
-    result = await readiness(ctx[0], org_id, quarter, automatic_evidence=automatic_evidence,
-                             procurement=getattr(core.services, "procurement_source", None),
-                             sales_source=getattr(core.services, "sales_source", None))
+    try:
+        result = await readiness(ctx[0], org_id, quarter, automatic_evidence=automatic_evidence,
+                                 procurement=getattr(core.services, "procurement_source", None),
+                                 sales_source=getattr(core.services, "sales_source", None))
+    except QuarterReceiptIntegrityError as exc:
+        raise HTTPException(409, str(exc), headers={"Cache-Control": "private, no-store"}) from exc
     result["principal"] = ctx[1]
     if include_cost_review:
         from modules.accounting.cost_review_schedule import status_for_quarter
@@ -2593,6 +2596,7 @@ async def quarter_closing_saved_report(org_id: int, quarter: str, receipt_id: in
 
 @router.get("/organizations/{org_id}/quarters/{quarter}/historical-onec-report/{receipt_id}")
 async def historical_onec_saved_report(org_id: int, quarter: str, receipt_id: int, response: Response,
+                                      view: Literal["full", "summary", "trial"] = "full",
                                       ctx=Depends(member)):
     from modules.accounting.onec_ledger_close import saved_report
 
@@ -2604,6 +2608,24 @@ async def historical_onec_saved_report(org_id: int, quarter: str, receipt_id: in
         raise HTTPException(409, str(exc), headers=headers) from exc
     if report is None:
         raise HTTPException(404, "Сохранённая ОСВ по книге 1С не найдена.", headers=headers)
+    if view != "full":
+        saved = report["report"]
+        keys = ("from", "to", "status", "pending_documents")
+        selected = {key: saved[key] for key in keys}
+        if view == "trial":
+            selected["trial_balance"] = saved["trial_balance"]
+        else:
+            selected.update({
+                key: saved[key] for key in ("balance", "historical_vat", "historical_account_reconciliation")
+                if key in saved
+            })
+            if "historical_pnl" in saved:
+                selected["historical_pnl"] = {"totals": saved["historical_pnl"]["totals"]}
+            if "historical_cashflow" in saved:
+                selected["historical_cashflow"] = {
+                    key: saved["historical_cashflow"][key] for key in ("opening_cents", "closing_cents", "activities")
+                }
+        report["report"] = selected
     response.headers.update(headers)
     return report
 
