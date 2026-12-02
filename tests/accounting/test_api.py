@@ -5,10 +5,12 @@ import pytest
 from sqlalchemy import select
 
 from core.domain.models import User
+from core.runtime.core import Core
 from core.services.auth import CurrentUser, get_current_user
+from core.services.eventbus import OutboxEventBus
 from modules.accounting import service
 from modules.accounting.models import AccessGrant, Account, Inbox
-from modules.accounting.module import AccountingModule, get_module, on_posting_requested
+from modules.accounting.module import AccountingModule, get_module
 from modules.accounting.schemas import CloseInput, PostingInput
 
 
@@ -205,38 +207,51 @@ async def test_analytics_and_tracking_validation(db, book, posting):
 
 
 async def test_event_adapter_and_registration(db, book, posting):
-    from modules.accounting import expense_routes, routes
+    from modules.accounting import (
+        additional_expense_auto_post,
+        expense_routes,
+        routes,
+        shipment_auto_post,
+        shipment_return_posting,
+    )
+    from modules.accounting.return_payout_approval import router as payout_router
     from modules.accounting.stock_issue_source import router as stock_issue_router
+    from modules.accounting.supplier_expense_payment_plans import router as payment_plan_router
 
-    registered = []
-    routers = []
-
-    def include_router(router, *, prefix):
-        routers.append((router, prefix))
-        registered.append("router")
-
-    core = SimpleNamespace(services=SimpleNamespace(), include_router=include_router,
-                           subscribe=lambda *a: registered.append("event"),
-                           register_widget=lambda *a: registered.append("widget"),
-                           register_reference=lambda *a: registered.append("reference"))
+    bus = OutboxEventBus()
+    config = SimpleNamespace(accounting_cost_review_time="", accounting_onec_cost_intake=False)
+    core = Core(SimpleNamespace(config=config, event_bus=bus))
     module = get_module()
     assert isinstance(module, AccountingModule)
     module.register(core)
-    assert registered == ["router", "router", "router", "router", "event", "widget", "reference"]
-    assert routers[:3] == [(routes.router, "/accounting"), (expense_routes.router, "/accounting"),
-                           (stock_issue_router, "/accounting")]
-    shipment_router, shipment_prefix = routers[3]
-    assert shipment_prefix == "/accounting"
-    prefix = "/organizations/{org}/invoices/{document}/document-shipments"
-    assert [(route.path, route.methods) for route in shipment_router.routes] == [
-        (prefix + "/preview", {"POST"}), (prefix, {"POST"}),
-        (prefix + "/by-key/{key}", {"GET"}), (prefix + "/history", {"POST"}),
+    assert [route.prefix for route in core.routers] == ["/accounting"] * 7
+    assert [route.router for route in core.routers[:-1]] == [
+        routes.router, shipment_return_posting.router, payout_router, payment_plan_router,
+        expense_routes.router, stock_issue_router,
     ]
+    assert [widget.key for widget in core.widgets] == ["accounting"]
+    assert [item.reference.key for item in core.references] == ["accounting.chart"]
+    assert len(core.tick_hooks) == 2
+    recovery_events = {additional_expense_auto_post.REGISTRATION_EVENT, shipment_auto_post.EVENT_TYPE}
+    assert recovery_events <= core.outbox_recovery_organization_event_types <= core.outbox_recovery_event_types
+    shipment_router = core.routers[-1].router
+    prefix = "/organizations/{org}/invoices/{document}/document-shipments"
+    assert {(route.path.removeprefix(prefix), method) for route in shipment_router.routes
+            if route.path.startswith(prefix) for method in route.methods} == {
+        ("", "POST"), ("/preview", "POST"), ("/by-key/{key}", "GET"), ("/history", "POST"),
+        ("/cargo", "GET"), ("/cargo/{key}/paper-blank-options", "GET"), ("/cargo/{key}/paper-preview", "GET"),
+        ("/cargo/{key}/paper-preview", "POST"), ("/cargo/{key}/paper-print-handoff", "GET"),
+        ("/cargo/{key}/paper-print-handoff", "POST"), ("/paper-waybill", "POST"),
+        ("/paper-waybill/{registration_id}/cancel", "POST"), ("/paper-waybill/{registration_id}/route-events", "POST"),
+        ("/paper-waybill/{registration_id}/route-events", "GET"),
+        ("/paper-waybill/{registration_id}/route-events/{event_id}/print", "GET"),
+        ("/electronic-waybill", "POST"), ("/electronic-waybill/{submission_id}/check", "POST"), ("/reconcile", "POST"),
+    }
     ctx = SimpleNamespace(session=db)
     with pytest.raises(service.AccountingError, match="organization"):
-        await on_posting_requested({"organization_id": None}, ctx)
-    await on_posting_requested(dict(organization_id=book[0], event_key="evt", month="2026-09",
-                                   posting=posting().model_dump(mode="json")), ctx)
+        await bus.dispatch("accounting.posting.requested", {"organization_id": None}, ctx)
+    await bus.dispatch("accounting.posting.requested", dict(organization_id=book[0], event_key="evt", month="2026-09",
+                                                           posting=posting().model_dump(mode="json")), ctx)
     assert await db.scalar(select(Inbox.id)) is not None
 
 
