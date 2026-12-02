@@ -4,6 +4,8 @@ The WMS source gateway is a narrow fixture here; these tests prove the accountin
 query/route identity contract, not the PostgreSQL WMS verifier or full runtime.
 """
 
+# ruff: noqa: F811 -- pytest fixtures imported by name
+
 import hashlib
 from copy import deepcopy
 from datetime import date, datetime
@@ -22,11 +24,11 @@ from modules.sales.accounting_ownership import DealOwnership
 from modules.sales.models import Deal, DealDocument
 from modules.wms.invoice_reservations import InvoiceReservation, _digest
 from modules.wms.invoice_shipments import PhysicalShipmentAct
+from tests.accounting.conftest import book, client, db, posting  # noqa: F401
 from tests.accounting.test_inventory_cost import move
 from tests.accounting.test_shipment_preview import fixture as shipment_fixture
 from tests.accounting.test_shipment_profit import posted
 
-pytest_plugins = ("tests.accounting.conftest",)
 _PATTERN_SOURCE_KEY = r"Aa%_Z\tail"
 
 
