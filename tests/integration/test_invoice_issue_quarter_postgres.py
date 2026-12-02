@@ -15,6 +15,8 @@ from core.runtime.deps import get_session
 from modules.accounting import shipment_auto_post
 from modules.accounting.models import (
     AccessGrant,
+    Entry,
+    FinancialQuarterCloseReceipt,
     Line,
     Organization,
     ShipmentAccountingReceipt,
@@ -478,8 +480,33 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert receipt["report"]["balance"]["difference"] == "0.00"
     assert receipt["report"]["pnl"]["profit"] == "360.00"
     assert receipt["report"]["cashflow"]["closing"] == "264.00"
+
+    async def closing_counts():
+        async with factory() as session:
+            return (await session.execute(select(
+                select(func.count()).select_from(Entry).where(Entry.organization_id == org).scalar_subquery(),
+                select(func.count()).select_from(FinancialQuarterCloseReceipt).where(
+                    FinancialQuarterCloseReceipt.organization_id == org,
+                ).scalar_subquery(),
+            ))).one()
+
+    before_recovery = await closing_counts()
+    peer = "quarter-peer-" + uuid4().hex[:8]
+    async with factory.begin() as session:
+        session.add(AccessGrant(organization_id=org, subject=peer, role="chief"))
+    status_url = f"{quarter}-status/{command['request_key']}"
+    recovered = await api.get(status_url)
+    assert recovered.status_code == 200 and recovered.json() == receipt, recovered.text
+    assert recovered.headers["cache-control"] == "private, no-store"
+    assert recovered.json()["actor"] == api.headers["X-User"] and recovered.json()["active"]
+    peer_result = await api.get(status_url, headers={"X-User": peer})
+    assert peer_result.status_code == 404, peer_result.text
+    reader_result = await api.get(status_url, headers=stock_headers["printer"])
+    assert reader_result.status_code == 403, reader_result.text
+
     replay = await api.post(quarter + "-confirm", json=command)
     assert replay.status_code == 201 and replay.json() == receipt
+    assert await closing_counts() == before_recovery
     archived = await api.get(f"{quarter}-history/{receipt['receipt_id']}/report")
     assert archived.status_code == 200, archived.text
     archived_report = archived.json()
