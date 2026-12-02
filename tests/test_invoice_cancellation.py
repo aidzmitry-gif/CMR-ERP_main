@@ -469,8 +469,25 @@ async def test_pg_atomic_cancellation_and_deferred_package(issuance_pg, paid_ref
             await session.rollback()
 
 
+async def assert_cancellation_package_rejected(api, path, data, caplog):
+    with caplog.at_level("ERROR", logger="aios.app"):
+        response = await api.post(path, json=data)
+    assert response.status_code == 500, response.text
+    assert response.text == "Internal Server Error"
+    assert response.headers["Cache-Control"] == "private, no-store"
+    failures = [
+        record.exc_info[1] for record in caplog.records
+        if record.name == "aios.app"
+        and record.getMessage() == "Unhandled failure while serving a private invoice route"
+        and record.exc_info
+    ]
+    assert len(failures) == 1
+    assert isinstance(failures[0], DBAPIError)
+    assert failures[0].orig.diag.message_primary == "Incomplete or inconsistent invoice cancellation package"
+
+
 @pytest.mark.integration
-async def test_pg_cancellation_rejects_direct_status_and_incomplete_package(issuance_pg, monkeypatch):
+async def test_pg_cancellation_rejects_direct_status_and_incomplete_package(issuance_pg, monkeypatch, caplog):
     from core.domain.models import OutboxEvent
     from modules.sales.invoice_cancellation import InvoiceCancellationReceipt
     from modules.wms.invoice_reservations import InvoiceReservationRelease
@@ -491,8 +508,7 @@ async def test_pg_cancellation_rejects_direct_status_and_incomplete_package(issu
         if event_type != "sales.invoice.cancelled":
             emit(session, event_type, payload, version)
     monkeypatch.setattr(bus, "emit", missing_event)
-    with pytest.raises(DBAPIError, match="cancellation package"):
-        await api.post(path, json=data)
+    await assert_cancellation_package_rejected(api, path, data, caplog)
     async with factory() as session:
         for model in (InvoiceCancellationReceipt, InvoiceReservationRelease):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
@@ -507,7 +523,9 @@ async def test_pg_cancellation_rejects_direct_status_and_incomplete_package(issu
 
 @pytest.mark.integration
 @pytest.mark.parametrize("correction", [False, True])
-async def test_pg_cancellation_package_rechecks_bank_written_after_application_review(issuance_pg, monkeypatch, correction):
+async def test_pg_cancellation_package_rechecks_bank_written_after_application_review(
+    issuance_pg, monkeypatch, correction, caplog,
+):
     from modules.accounting import service as accounting_service
     from modules.accounting.documents import BankDocument
     from modules.accounting.models import Entry
@@ -541,8 +559,7 @@ async def test_pg_cancellation_package_rechecks_bank_written_after_application_r
         await accounting_service.post(session, org, posting, "issuer")
         return result
     monkeypatch.setattr(wms, "release_invoice", faulty_writer)
-    with pytest.raises(DBAPIError, match="cancellation package"):
-        await api.post(path, json=data)
+    await assert_cancellation_package_rejected(api, path, data, caplog)
     async with factory() as session:
         for model in (InvoiceCancellationReceipt, InvoiceReservationRelease):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
@@ -553,7 +570,9 @@ async def test_pg_cancellation_package_rechecks_bank_written_after_application_r
 
 
 @pytest.mark.integration
-async def test_pg_cancellation_rejects_malformed_saved_sections_even_with_faulty_verifier(issuance_pg, monkeypatch):
+async def test_pg_cancellation_rejects_malformed_saved_sections_even_with_faulty_verifier(
+    issuance_pg, monkeypatch, caplog,
+):
     from dataclasses import replace
 
     from core.services.wms import no_shipment_review_digest
@@ -589,8 +608,9 @@ async def test_pg_cancellation_rejects_malformed_saved_sections_even_with_faulty
         # Inject an internal verification defect; immutable database guards remain enabled.
         return replace(verified, stored_review_digest=bad_digest, proof=proof)
     monkeypatch.setattr(cancellation, "prepare_fulfillment_verifier", faulty_verifier)
-    with pytest.raises(DBAPIError, match="cancellation package"):
-        await api.post(path, json={**data, "fulfillment_review_id": bad_id, "expected_review_digest": bad_digest})
+    await assert_cancellation_package_rejected(
+        api, path, {**data, "fulfillment_review_id": bad_id, "expected_review_digest": bad_digest}, caplog,
+    )
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(cancellation.InvoiceCancellationReceipt)) == 0
         assert await session.scalar(select(func.count()).select_from(InvoiceReservationRelease)) == 0
@@ -599,7 +619,7 @@ async def test_pg_cancellation_rejects_malformed_saved_sections_even_with_faulty
 
 
 @pytest.mark.integration
-async def test_pg_cancellation_requires_actual_withdrawal_of_bound_targets(issuance_pg, monkeypatch):
+async def test_pg_cancellation_requires_actual_withdrawal_of_bound_targets(issuance_pg, monkeypatch, caplog):
     from modules.logistics.models import CarrierRfq, Shipment
     from modules.sales.invoice_cancellation import InvoiceCancellationReceipt
     from modules.wms.invoice_reservations import InvoiceReservationRelease
@@ -626,8 +646,7 @@ async def test_pg_cancellation_requires_actual_withdrawal_of_bound_targets(issua
             "coverage_gaps": kwargs["current_snapshot"]["coverage_gaps"]}
         return {**body, "sha256": snapshot_hash(body)}
     monkeypatch.setattr(gateway, "withdraw_unexecuted_invoice", omit_withdrawal)
-    with pytest.raises(DBAPIError, match="cancellation package"):
-        await api.post(path, json=data)
+    await assert_cancellation_package_rejected(api, path, data, caplog)
     async with factory() as session:
         for model in (InvoiceCancellationReceipt, InvoiceReservationRelease):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
