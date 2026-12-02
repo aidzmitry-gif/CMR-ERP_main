@@ -174,14 +174,17 @@ async def test_pg_long_author_issue_reserve_delivery_and_truncate_guard(issuance
     from modules.accounting.gateway import AccountingService
     from modules.sales.reservation_source import SalesReservationSource
     from modules.wms.events import on_stock_reserved
+    from tests.test_catalog_invoice_issuance import _grant_invoice_access
 
     client, factory = issuance_pg
     async with factory() as session:
         ids, base = await seed(client, session, suffix=uuid4().hex[:8], wms_enabled=True)
-        actor = "issuer-" + "x" * 193
+        # Exercise the maximum username accepted by the persisted CRM identity.
+        actor = "issuer-" + "x" * 121
         session.add(AccessGrant(organization_id=ids["org"], subject=actor, role="chief"))
         await session.commit()
     client.headers["X-User"] = actor
+    await _grant_invoice_access(client, ids, username=actor)
     cmd, _ = await command(client, ids, base, key=uuid4().hex)
     issued = await create(client, ids, cmd)
     assert issued.status_code == 201, issued.text
