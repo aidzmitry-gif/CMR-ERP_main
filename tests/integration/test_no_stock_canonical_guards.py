@@ -241,6 +241,7 @@ async def test_draft_original_json_parity(registered_api, number):
                                 "money_after_review_before_commit", "fulfillment_after_review_before_commit"])
 async def test_draft_no_stock_races(registered_api, monkeypatch, case):
     import asyncio
+    from contextvars import ContextVar
     from copy import deepcopy
 
     from sqlalchemy import func, select
@@ -257,17 +258,23 @@ async def test_draft_no_stock_races(registered_api, monkeypatch, case):
     from modules.wms.invoice_reservations import InvoiceReservation
     from modules.wms.models import StockMovement, Task
     from tests.accounting.test_bank_documents import document
+    from tests.test_catalog_invoice_issuance import _grant_invoice_access
 
     api, factory = registered_api
     core = api._transport.app.state.core
+    late_reservation = case == "late_reserve_against_cancel"
     async with factory() as session:
         ids, doc, _ = await _atomic_on_order(api, session, refunded=case == "money_after_review_before_commit")
+        if late_reservation:
+            await _grant_invoice_access(api, ids)
         original = (doc.original_html, deepcopy(doc.snapshot_json), doc.content_sha256)
         physical = (await session.execute(select(StockMovement.id, StockMovement.qty).order_by(StockMovement.id))).all()
         path, data = await _atomic_command(api, session, ids, doc)
     if case in {"late_reserve_against_cancel", "two_cancellations"}:
         original_lock = accounting_service.lock_organization
         both = asyncio.Event()
+        reserve_locked = asyncio.Event()
+        reserve_request = ContextVar("reserve_request", default=False)
         entered = set()
         pids = set()
 
@@ -279,20 +286,34 @@ async def test_draft_no_stock_races(registered_api, monkeypatch, case):
                 if len(entered) == 2:
                     both.set()
                 await asyncio.wait_for(both.wait(), timeout=5)
-            return await original_lock(session, organization_id)
+                if late_reservation and not reserve_request.get():
+                    await asyncio.wait_for(reserve_locked.wait(), timeout=5)
+            organization = await original_lock(session, organization_id)
+            if reserve_request.get():
+                reserve_locked.set()
+            return organization
 
         monkeypatch.setattr(accounting_service, "lock_organization", overlapping)
-        if case == "late_reserve_against_cancel":
-            second = api.post("/sales/deals/1/documents/1/reservation", json={"organization_id": ids["org"],
-                "request_key": "concurrent-later-reservation", "expected_document_version": data["expected_version"],
-                "expected_content_sha256": data["expected_content_sha256"],
-                "allocations": [{"line_no": 1, "warehouse": "W", "qty": "2.00"}],
-                "evidence": "Synthetic complete stock journal", "journal_complete": True})
+        if late_reservation:
+            async def reserve_first():
+                token = reserve_request.set(True)
+                try:
+                    return await api.post("/sales/deals/1/documents/1/reservation", json={"organization_id": ids["org"],
+                        "request_key": "concurrent-later-reservation", "expected_document_version": data["expected_version"],
+                        "expected_content_sha256": data["expected_content_sha256"],
+                        "allocations": [{"line_no": 1, "warehouse": "W", "qty": "2.00"}],
+                        "evidence": "Synthetic complete stock journal", "journal_complete": True})
+                finally:
+                    reserve_request.reset(token)
+
+            second = reserve_first()
         else:
             second = api.post(path, json={**data, "request_key": str(uuid4())})
         responses = await asyncio.gather(api.post(path, json=data), second)
         assert len(pids) == len(entered) == 2, "Two live PostgreSQL transactions must overlap before their actual book lock"
         assert sorted(r.status_code for r in responses) == [201, 409], [r.text for r in responses]
+        if late_reservation:
+            assert [r.status_code for r in responses] == [409, 201], [r.text for r in responses]
         async with factory() as session:
             doc = await session.get(DealDocument, 1)
             count = await session.scalar(select(func.count()).select_from(cancellation.InvoiceCancellationReceipt))

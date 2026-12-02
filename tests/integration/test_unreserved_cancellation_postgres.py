@@ -103,12 +103,12 @@ async def test_pg_draft_never_reserved_followup(unreserved_pg, exercise):
     ("test_pg_cancellation_rejects_malformed_saved_sections_even_with_faulty_verifier", {"monkeypatch": True}),
     ("test_pg_cancellation_requires_actual_withdrawal_of_bound_targets", {"monkeypatch": True}),
 ])
-async def test_pg_original_reserved_contract_on_changed_guards(unreserved_pg, monkeypatch, name, options):
+async def test_pg_original_reserved_contract_on_changed_guards(unreserved_pg, monkeypatch, caplog, name, options):
     from tests import test_invoice_cancellation as original
 
     kwargs = {**options}
     if "monkeypatch" in kwargs:
-        kwargs["monkeypatch"] = monkeypatch
+        kwargs.update(monkeypatch=monkeypatch, caplog=caplog)
     await getattr(original, name)(unreserved_pg, **kwargs)
 
 
