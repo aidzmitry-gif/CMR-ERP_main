@@ -192,7 +192,7 @@ async def test_priority_intake_precedes_telephony_poison_and_is_idempotent(
         with pytest.raises(asyncio.CancelledError):
             await runtime_app._background_loop(services)
 
-    assert any(record.getMessage() == "background loop error" for record in caplog.records)
+    assert any(record.getMessage() == "general outbox relay error" for record in caplog.records)
     async with services.db.session_factory() as check:
         saved_receipt = await check.get(IntakeReceipt, receipt.id)
         leads = (await check.execute(select(Lead))).scalars().all()

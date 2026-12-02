@@ -187,15 +187,18 @@ async def test_unreserved_cancellation_failure_rolls_back_and_allows_same_comman
         "version": invoice["version"], "content_sha256": invoice["content_sha256"]})
     bus = api._transport.app.state.core.event_bus
     original_emit = bus.emit
+    injected = []
 
     def fail(current_session, event_type, payload, version=1):
         if event_type == "sales.invoice.cancelled":
+            injected.append(event_type)
             raise RuntimeError("Synthetic failure after never-reserved cancellation")
         return original_emit(current_session, event_type, payload, version)
 
     monkeypatch.setattr(bus, "emit", fail)
-    with pytest.raises(RuntimeError, match="Synthetic failure"):
-        await api.post(path, json=data)
+    response = await api.post(path, json=data)
+    assert response.status_code == 500, response.text
+    assert injected == ["sales.invoice.cancelled"]
     assert await session.scalar(select(func.count()).select_from(InvoiceCancellationReceipt)) == 0
     assert await session.scalar(select(func.count()).select_from(InvoiceReservationRelease)) == 0
     doc = await session.get(DealDocument, invoice["id"])

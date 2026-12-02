@@ -1,6 +1,7 @@
 """Добор покрытия ядра: зависимости, шина, Telegram, согласования, системные роуты."""
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import text
 
 # --- deps.get_session: реальная зависимость (в API-тестах она подменяется) ---
@@ -18,9 +19,17 @@ async def test_get_session_inits_engine_when_needed():
     gen = get_session(request)
     session = await gen.__anext__()
     try:
-        assert (await session.execute(text("SELECT 1"))).scalar() == 1
+        assert session.bind is db.engine and db.session_factory is not None
+        with pytest.raises(RuntimeError, match="schema has not passed 0220 bootstrap"):
+            await session.execute(text("SELECT 1"))
     finally:
         await gen.aclose()
+    await db.connect()
+    try:
+        async with db.session_factory() as session:
+            assert (await session.execute(text("SELECT 1"))).scalar() == 1
+    finally:
+        await db.disconnect()
 
 
 # --- eventbus: интроспекция нестандартного «обработчика» ---

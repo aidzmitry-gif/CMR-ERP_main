@@ -1,12 +1,14 @@
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 from tests.test_invoice_late_reservation import late_reservation_flow
+from tests.test_invoice_physical_shipments import configure_shipment_fixture
 
 
 async def test_pg_later_reservation(issuance_pg):  # noqa: F811
     api, factory = issuance_pg
     async with factory() as session:
         ids, doc_id, digest = await late_reservation_flow(api, session, concurrent=True, wms_enabled=True)
+        await configure_shipment_fixture(api, session, ids["org"])
     from sqlalchemy import func, select
 
     from core.services.eventbus import OutboxEventBus
@@ -35,6 +37,7 @@ async def test_pg_later_reservation(issuance_pg):  # noqa: F811
         assert response.status_code == 200, response.text
         basis = response.json()
         body = {**identity, "source_key": str(uuid4()), "operation_date": date.today().isoformat(),
+                "execution_context": basis["execution_context"],
                 "expected_reservation_digest": basis["reservation_digest"],
                 "expected_remaining_digest": basis["remaining_digest"],
                 "expected_physical_digest": basis["physical_digest"],

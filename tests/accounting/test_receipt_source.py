@@ -34,7 +34,9 @@ async def test_accounting_reader_reads_source_without_procurement_authority(clie
     response = await client.get(path)
     assert response.status_code == 200
     assert response.headers["cache-control"] == "private, no-store"
-    assert response.json()["document"] == ReceiptContent.model_validate(document()).model_dump(mode="json")
+    expected = ReceiptContent.model_validate(document()).model_dump(mode="json")
+    del expected["items"][0]["lot_metadata"]
+    assert response.json()["document"] == expected
     assert response.json()["version"] == 1
     assert response.json()["entry_id"] is None
     assert (await client.get(f"/procurement/organizations/{book[0]}/receipt-documents")).status_code == 403

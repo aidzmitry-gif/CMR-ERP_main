@@ -24,10 +24,11 @@ async def test_accountant_posts_and_replays_without_warehouse_write(physical_pg)
         await session.commit()
     factory, org, act, data = await prepare_accounting(physical_pg)
     root = f"/accounting/organizations/{org}/shipments/{act['source_key']}"
+    accountant = "shipment-accountant"
     async with factory() as session:
-        await session.execute(update(AccessGrant).where(AccessGrant.organization_id == org).values(role="accountant"))
+        session.add(AccessGrant(organization_id=org, subject=accountant, role="accountant"))
         session.add(User(
-            username="allocator",
+            username=accountant,
             full_name="Synthetic finance accountant",
             role="finance",
             status="active",
@@ -35,7 +36,7 @@ async def test_accountant_posts_and_replays_without_warehouse_write(physical_pg)
         entries = await session.scalar(select(func.count()).select_from(Entry))
         stock = await session.scalar(select(func.count()).select_from(StockMovement))
         await session.commit()
-    api.headers["X-User-Roles"] = "finance"
+    api.headers.update({"X-User": accountant, "X-User-Roles": "finance"})
     preview = await api.post(root + "/preview", json=data.model_dump(mode="json"))
     assert preview.status_code == 200, preview.text
     body = {**data.model_dump(mode="json"), "expected_basis_digest": preview.json()["basis_digest"]}
@@ -53,7 +54,9 @@ async def test_accountant_posts_and_replays_without_warehouse_write(physical_pg)
         assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt)) == 1
         assert await session.scalar(select(SourceControl.entry_id).where(
             SourceControl.source == created.json()["source"])) == created.json()["anchor_entry_id"]
-        await session.execute(update(AccessGrant).where(AccessGrant.organization_id == org).values(role="reader"))
+        await session.execute(update(AccessGrant).where(
+            AccessGrant.organization_id == org, AccessGrant.subject == accountant,
+        ).values(role="reader"))
         await session.commit()
     assert (await api.post(root + "/confirm", json=body)).status_code == 403
     assert (await api.post(root.replace(f"/{org}/", "/999999/") + "/confirm", json=body)).status_code == 403
