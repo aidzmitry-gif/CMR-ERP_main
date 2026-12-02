@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 from datetime import date, datetime
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select
@@ -32,13 +32,13 @@ from modules.accounting.models import (
 )
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
-from modules.accounting.onec_vat_source import REGISTERS
+from modules.accounting.onec_vat_source import REGISTERS, RETURN_TYPE
 from scripts.verify_onec_report_documents import expected_scope, verify_target
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
 
-def _quarter_source(unp, *, historical_vat=False, historical_cash=False):
+def _quarter_source(unp, *, historical_vat=False, historical_cash=False, historical_vat_return=False):
     deb = {"account": "41", "accountRef": "source-inventory", "dimensions": []}
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": []}
     for row in (deb, cr):
@@ -65,7 +65,7 @@ def _quarter_source(unp, *, historical_vat=False, historical_cash=False):
          "departmentRef": None, "activityRef": None}
         for code, key, amount in (("41", "source-inventory", 100), ("84", "source-equity", -100))
     ]
-    if historical_vat:
+    if historical_vat or historical_vat_return:
         vat_debit = {**deb, "account": "90.02", "accountRef": "source-output-vat"}
         vat_credit = {**cr, "account": "68.02.1", "accountRef": "source-vat-payable"}
         for side in (vat_debit, vat_credit):
@@ -78,6 +78,13 @@ def _quarter_source(unp, *, historical_vat=False, historical_cash=False):
                 item[3] += 100
         positions.append({**positions[0], "accountCode": "18", "accountRef": "source-input-vat"})
         positions[1]["amountBynCents"] = -200
+    if historical_vat_return:
+        ledger.append({"recorderType": RETURN_TYPE, "recorder": str(uuid4()), "line": 1,
+                       "period": "2026-08-15T00:00:00", "bynCents": -100,
+                       "sides": {"Dr": vat_debit, "Cr": vat_credit}})
+        for item in turnover:
+            if item[0] == "2026-08":
+                item[3] -= 100
     if historical_cash:
         dims = [[str(uuid4()), label, str(uuid4())] for label in (BANK_DIMENSION, ARTICLE_DIMENSION)]
         bank = {**deb, "account": "51", "accountRef": "source-bank", "dimensions": dims}
@@ -145,7 +152,8 @@ def _cash_register(posting):
     }
 
 
-@pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "bank-cashflow", "historical-fx"))
+@pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
+                                   "bank-cashflow", "historical-fx"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
@@ -176,7 +184,9 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 cash=True, currency_tracking=True, quantity_tracking=False, required_dimensions=[],
                 normative_ref="Fixture",
             ))
-    package = _quarter_source(unp, historical_vat=case in {"historical-evidence", "missing-evidence"},
+    package = _quarter_source(unp, historical_vat=case in {"historical-evidence", "missing-evidence",
+                                                           "historical-vat-return"},
+                              historical_vat_return=case == "historical-vat-return",
                               historical_cash=case == "bank-cashflow")
     currencies = {}
     if case == "historical-fx":
@@ -207,8 +217,11 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             assert not await session.scalar(select(Period.id).where(Period.organization_id == org_id, Period.closed))
         return
 
+    if case in {"historical-evidence", "historical-vat-return"}:
+        sale_posting = next(row for row in package["book"]["source"]["ledger"]
+                            if row["recorderType"] == "Document_sale")
+        source_vat = _sales_register(sale_posting)
     if case == "historical-evidence":
-        source_vat = _sales_register(package["book"]["source"]["ledger"][-1])
         sale = source_vat["registers"]["registers"]["sales"]["rows"][0]
         sale["НДС"] = "2.00"
         with pytest.raises(service.AccountingError, match="не прошли сверку"):
@@ -217,6 +230,30 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         sale["НДС"] = "1.00"
         async with factory.begin() as session:
             vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+
+    if case == "historical-vat-return":
+        return_posting = next(row for row in package["book"]["source"]["ledger"]
+                              if row["recorderType"] == RETURN_TYPE)
+        return_guid = return_posting["recorder"]
+        sale_guid = sale_posting["recorder"]
+        return_day = return_posting["period"][:10]
+        sale_day = sale_posting["period"][:10]
+        direct = source_vat["returns"]["directOData"]
+        direct["returns"] = [{"ref": return_guid, "date": return_day}]
+        direct["invoices"] = [{"ref": sale_guid, "date": sale_day, "posted": True,
+                               "electronic": True, "sourceReturns": [str(uuid4())]}]
+        with pytest.raises(service.AccountingError):
+            async with factory.begin() as session:
+                await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+        async with factory() as session:
+            assert await session.scalar(select(func.count(Audit.id)).where(
+                Audit.organization_id == org_id, Audit.action == onec_vat_rehearsal.ACTION,
+            )) == 0
+        direct["invoices"][0]["sourceReturns"] = [return_guid]
+        async with factory.begin() as session:
+            vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+        assert vat_receipt["signed_cents"] == {"output_accrual": 100, "output_return": -100}
+        assert vat_receipt["ledger_lines"] == {"output_accrual": 1, "output_return": 1}
 
     cash = None
     if case == "bank-cashflow":
@@ -241,6 +278,31 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     if case == "historical-evidence":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         assert vat_receipt["signed_cents"] == {"output_accrual": 100}
+    if case == "historical-vat-return":
+        assert first.json()["report"]["historical_vat"] == vat_receipt
+        path = closed["report_path"] + "/sources"
+        params = {"kind": "vat", "group": "output_return", "digest": closed["digest"], "limit": 10}
+        sources = await api.get(path, params=params)
+        assert sources.status_code == 200 and sources.headers["Cache-Control"] == "private, no-store"
+        assert sources.json()["total"] == 1
+        row, = sources.json()["rows"]
+        assert (row["group"], row["cents"], row["date"], row["direction"],
+                row["recorder_type"], row["recorder"]) == (
+            "output_return", -100, return_day, "Dr", RETURN_TYPE, return_guid,
+        )
+        assert row["entry_id"] > 0 and row["line_id"] > 0
+        expected_source = onec_ledger_replay.entry_source(RETURN_TYPE, UUID(return_guid), return_day)
+        assert row["posting_source"] == expected_source
+        posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
+        assert posting.status_code == 200 and posting.json()["source"] == expected_source
+        registered_line, = [line for line in posting.json()["lines"] if line["id"] == row["line_id"]]
+        assert (registered_line["account_code"], registered_line["side"], registered_line["amount"]) == (
+            "90.02", "credit", "1.00",
+        )
+        assert {(line["account_code"], line["side"], line["amount"])
+                for line in posting.json()["lines"]} == {
+            ("90.02", "credit", "1.00"), ("68.02.1", "debit", "1.00"),
+        }
     if case == "bank-cashflow":
         cashflow = first.json()["report"]["historical_cashflow"]
         assert cashflow["opening_cents"] == 0 and cashflow["closing_cents"] == 100
@@ -368,6 +430,13 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert len(periods) == 3 and all(period.closed and period.closed_generation == period.generation for period in periods)
         with pytest.raises(service.AccountingError, match="новая сверка"):
             await onec_ledger_close.require_reopening_supported(session, org_id, "2026-08")
-        if case == "historical-evidence":
+        if case in {"historical-evidence", "historical-vat-return"}:
             assert await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat) == vat_receipt
+            assert await session.scalar(select(func.count(Audit.id)).where(
+                Audit.organization_id == org_id, Audit.action == onec_vat_rehearsal.ACTION,
+            )) == 1
+        if case == "historical-vat-return":
+            assert await session.scalar(select(func.count(Audit.id)).where(
+                Audit.organization_id == org_id, Audit.action == onec_ledger_close.ACTION,
+            )) == 1
     assert (await api.get(closed["report_path"])).json() == first.json()
