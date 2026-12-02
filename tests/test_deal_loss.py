@@ -159,7 +159,7 @@ async def test_generic_patch_cannot_set_effective_lost_pair(api, session, funnel
 
 
 async def test_pending_freezes_stages_issuance_and_physical_fulfillment_but_allows_replay(api, session):
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     issued_data, _ = await command(api, ids, base)
     assert (await create(api, ids, issued_data)).status_code == 201
     _, row = await submit(api, ids["org"])
@@ -384,18 +384,33 @@ async def test_funnel_only_patch_cannot_reinterpret_same_code_as_lost(api, sessi
 
 
 async def test_two_issued_invoices_require_both_cancellations(api, session):
-    ids, base = await seed(api, session)
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from tests.test_catalog_invoice_issuance import _catalog_body, _publish_catalog_price
+
+    ids, base = await seed(api, session, reserve_access=True)
+    deal = await session.get(Deal, ids["deal"])
+    deal.counterparty_id = ids["buyer"]
+    await session.commit()
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    base.update(document_date=today.isoformat(), valid_until=(today + timedelta(days=1)).isoformat())
     first, _ = await command(api, ids, base)
     assert (await create(api, ids, first)).status_code == 201
-    # The new-invoice route deliberately permits only the first invoice. Model
-    # an already-existing second draft, then issue it through the real API.
-    draft = DealDocument(deal_id=ids["deal"], kind="invoice", number="SECOND", version=2)
-    session.add(draft)
-    await session.commit()
-    draft_id = draft.id
-    second, _ = await command(api, ids, base, doc_id=draft_id, key="second-invoice")
-    created = await api.post(f"/sales/documents/{draft_id}/issue", json=second)
-    assert created.status_code == 200, created.text
+    price = await _publish_catalog_price(session, ids, gross_unit="120.00")
+    added = await api.post(f"/sales/deals/{ids['deal']}/items", json={
+        "sku_id": ids["sku"], "qty": "2.00", "request_key": str(uuid4()),
+        "catalog_context": {"organization_id": ids["org"], "installation_revision": 1},
+        "catalog_price_selection": {
+            "version_id": price.id, "content_digest": price.content_digest,
+            "currency": "BYN", "selected_on": today.isoformat(),
+        },
+    })
+    assert added.status_code == 201, added.text
+    additional = _catalog_body({**base, "pricing": [{"item_id": added.json()["id"]}], "additional": True}, price)
+    second, _ = await command(api, ids, additional, key="second-invoice")
+    created = await create(api, ids, second)
+    assert created.status_code == 201, created.text
     second_id = created.json()["document"]["id"]
     assert second_id != 1
     _, row = await submit(api, ids["org"])

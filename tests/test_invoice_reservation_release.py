@@ -22,6 +22,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from core.db.base import Base
 from core.domain.models import Counterparty
+from core.domain.reference import Currency
 from modules.accounting.models import Organization
 from modules.accounting.service import lock_organization
 from modules.sales.accounting_ownership import DealOwnership
@@ -72,7 +73,7 @@ class Proof(ProofBase):
 
 
 SCOPES = ("wms_issue", "wms_pick", "logistics_shipment", "accounting_issue", "legacy_fulfillment")
-TABLES = [m.__table__ for m in (Organization, Counterparty, CrmClient, CrmClientContact,
+TABLES = [m.__table__ for m in (Organization, Counterparty, Currency, CrmClient, CrmClientContact,
     Deal, DealDocument, Stage, DealLossRequest, DealLossResolution,
     InvoiceIssuanceReceipt, DealOwnership, Location, WarehouseDirectory, Receipt, ReceiptLine,
     StockMovement, Task, ReservationVersion, InvoiceReservation, ReservationEventState,
