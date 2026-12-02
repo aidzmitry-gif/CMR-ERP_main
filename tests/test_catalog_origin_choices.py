@@ -21,7 +21,7 @@ from modules.wms.models import (
 from modules.wms.primary_receipts import PrimaryReceiptBinding
 from tests.accounting.test_procurement_receipt_drafts import document as procurement_document
 from tests.test_crm_fin_catalog_contract import _availability_body, _native_seed
-from tests.test_wms_organization import grant_receiving_access
+from tests.test_wms_organization import grant_warehouse_access
 
 
 async def _strict_warehouse(session, organization_id, name="NATIVE", *, wms_enabled=False):
@@ -95,7 +95,7 @@ async def _accepted_qc_origin(
     warehouse = await _strict_warehouse(
         session, organization_id, warehouse_name, wms_enabled=wms_enabled,
     )
-    await grant_receiving_access(session, organization_id, warehouse_name, username=api.headers.get("X-User", "seller"))
+    await grant_warehouse_access(session, organization_id, warehouse_name, username=api.headers.get("X-User", "seller"), receive=True)
     sku = await session.get(Sku, sku_id)
     assert sku is not None and sku.is_active
     sku_code, sku_title, sku_unit = sku.code, sku.title, sku.unit

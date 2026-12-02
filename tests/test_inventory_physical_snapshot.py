@@ -19,6 +19,7 @@ from modules.wms.models import (
 from tests.accounting.test_procurement_receipt_drafts import document
 from tests.test_inventory_organization import CONFIRM, count, ready_line
 from tests.test_inventory_organization import books as _books_fixture
+from tests.test_wms_organization import grant_warehouse_access, owned_warehouse
 
 # Expose the shared fixture without importing a name shadowed by test parameters.
 books = _books_fixture
@@ -35,6 +36,7 @@ async def receive_one_from_primary(api, session, organization_id):
                                    created_by="inventory-owner")
     session.add(warehouse)
     await session.commit()
+    await grant_warehouse_access(session, organization_id, warehouse.name, username=api.headers["X-User"], receive=True)
     data = document()
     data.update(warehouse_id=warehouse.id, warehouse=warehouse.name, warehouse_title=warehouse.title)
     data["items"][0].update(sku="A", quantity="2.00")
@@ -45,6 +47,7 @@ async def receive_one_from_primary(api, session, organization_id):
     response = await api.post(f"/wms/organizations/{organization_id}/primary-receipts/{source_id}", json={
         "request_key": str(uuid4()), "expected_version": 1, "warehouse_id": warehouse.id, "warehouse": "Shared",
         "evidence": "Synthetic primary receipt and explicit warehouse correspondence",
+        "arrival_date": "2026-11-01",
         "lines": [{"position": 1, "sku_code": "A", "quantity": "1.00"}],
     })
     assert response.status_code == 201, response.text
@@ -135,6 +138,8 @@ async def test_stale_snapshot_cannot_adjust_changed_ledger(api, session, books, 
     if change == "receipt":
         await receive_one_from_primary(api, session, books[0])
     elif change == "shipment":
+        await owned_warehouse(session, books[0], "Shared")
+        await grant_warehouse_access(session, books[0], "Shared", username=api.headers["X-User"], ship=True)
         response = await api.post(f"/wms/{change}", json={"organization_id": books[0], "warehouse": "Shared", "sku_code": "A", "qty": 1})
         assert response.status_code == 201
     elif change == "net_zero_transfer":

@@ -9,6 +9,7 @@ from modules.office.shipping_associations import (  # noqa: F401
 )
 from tests.reservation_source import event_context, invoice
 from tests.test_logistics_invoice_binding import exact as logistics_invoice  # noqa: F401
+from tests.test_wms_organization import grant_warehouse_access, owned_warehouse
 
 INVENTORY_CONFIRM = {"expected_source": "wms_physical", "journal_complete": True,
                      "source_evidence": "Synthetic complete physical journal"}
@@ -267,6 +268,7 @@ async def test_wms_operational(api, session, erp_organization):
     session.add(WarehouseDirectory(organization_id=erp_organization, name="Минск", title="Synthetic operation warehouse",
                                    wms_enabled=True, created_by="erp-test-owner"))
     await session.commit()
+    await grant_warehouse_access(session, erp_organization, "Минск", username=api.headers["X-User"], ship=True)
     loc1 = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-01"})).json()
     loc2 = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-02"})).json()
     assert loc1["is_active"] is True
@@ -356,6 +358,8 @@ async def test_wms_receipt_qc(api, session, erp_organization):
 
     from modules.wms.events import on_goods_received
 
+    await owned_warehouse(session, erp_organization, "Минск")
+    await grant_warehouse_access(session, erp_organization, "Минск", username=api.headers["X-User"], receive=True)
     await on_goods_received(
         {"organization_id": erp_organization, "item": "AKB-60", "qty": 20, "warehouse": "Минск", "entity_ref": "purchase:7"},
         SimpleNamespace(session=session),
@@ -396,6 +400,7 @@ async def test_wms_receipt_accept(api, session, erp_organization):
     session.add(WarehouseDirectory(organization_id=erp_organization, name="Брест", title="Synthetic receipt warehouse",
                                    wms_enabled=True, created_by="erp-test-owner"))
     await session.commit()
+    await grant_warehouse_access(session, erp_organization, "Брест", username=api.headers["X-User"], receive=True)
 
     await on_goods_received(
         {"organization_id": erp_organization, "item": "AKB-100", "qty": 15, "warehouse": "Брест", "entity_ref": "purchase:9"},
@@ -436,6 +441,7 @@ async def test_wms_tasks(api, session, erp_organization):
     session.add(WarehouseDirectory(organization_id=erp_organization, name="Минск", title="Synthetic task warehouse",
                                    wms_enabled=True, created_by="erp-test-owner"))
     await session.commit()
+    await grant_warehouse_access(session, erp_organization, "Минск", username=api.headers["X-User"], receive=True)
 
     recv = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "RECV", "code": "RECV-01"})).json()
     perm = (await api.post("/wms/locations", json={"organization_id": erp_organization, "warehouse": "Минск", "zone": "A", "code": "A-10"})).json()
@@ -644,6 +650,7 @@ async def test_wms_accept_idempotent_exactly_one_mirror(api, session, erp_organi
     session.add(WarehouseDirectory(organization_id=erp_organization, name="Брест", title="Synthetic receipt warehouse",
                                    wms_enabled=True, created_by="erp-test-owner"))
     await session.commit()
+    await grant_warehouse_access(session, erp_organization, "Брест", username=api.headers["X-User"], receive=True)
 
     await on_goods_received(
         {"organization_id": erp_organization, "item": "AKB-132", "qty": 10, "warehouse": "Брест", "entity_ref": "purchase:51"},

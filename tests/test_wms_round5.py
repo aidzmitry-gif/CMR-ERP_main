@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.test_inventory_organization import CONFIRM
-from tests.test_wms_organization import book, owned_warehouse
+from tests.test_wms_organization import book, grant_warehouse_access, owned_warehouse
 
 # ===========================================================================
 # Кейс 1 — QC-гейт приёмки
@@ -57,6 +57,7 @@ async def test_qc_gate_accept_without_explicit_qc_uses_expected(api, session):
 
     organization_id = await book(api)
     await owned_warehouse(session, organization_id, "Минск")
+    await grant_warehouse_access(session, organization_id, "Минск", receive=True)
     await on_goods_received(
         {"organization_id": organization_id, "item": "AKB-R5-1A", "qty": 15, "warehouse": "Минск", "entity_ref": "purchase:100"},
         SimpleNamespace(session=session),
@@ -89,6 +90,7 @@ async def test_qc_gate_repeated_accept_still_exactly_one_movement(api, session):
 
     organization_id = await book(api)
     await owned_warehouse(session, organization_id, "Брест")
+    await grant_warehouse_access(session, organization_id, "Брест", receive=True)
     await on_goods_received(
         {"organization_id": organization_id, "item": "AKB-R5-2", "qty": 10, "warehouse": "Брест", "entity_ref": "purchase:101"},
         SimpleNamespace(session=session),

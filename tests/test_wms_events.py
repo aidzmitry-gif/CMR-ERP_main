@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from core.domain.models import OutboxEvent, Sku
 from modules.integrations.models import StockItem
-from tests.test_wms_organization import book
+from tests.test_wms_organization import book, grant_warehouse_access, owned_warehouse
 
 
 async def _events(session, etype: str) -> list[OutboxEvent]:
@@ -99,6 +99,8 @@ async def test_alerts_emit_clamps_negative_reorder(api, session):
 # --------------------------------------------------------------------------- #
 async def test_shipment_emits_completed_with_doc_ref(api, session):
     org = await book(api)
+    await owned_warehouse(session, org, "Минск")
+    await grant_warehouse_access(session, org, "Минск", ship=True)
     initial = await api.post("/wms/adjustment", json={"organization_id": org, "sku_code": "AKB-60", "qty": 5, "warehouse": "Минск"})
     assert initial.status_code == 201, initial.text
     r = await api.post(
@@ -120,6 +122,8 @@ async def test_shipment_emits_completed_with_doc_ref(api, session):
 
 async def test_shipment_silent_without_doc_ref(api, session):
     org = await book(api)
+    await owned_warehouse(session, org, "Минск")
+    await grant_warehouse_access(session, org, "Минск", ship=True)
     initial = await api.post("/wms/adjustment", json={"organization_id": org, "sku_code": "AKB-60", "qty": 5, "warehouse": "Минск"})
     assert initial.status_code == 201, initial.text
     r = await api.post("/wms/shipment", json={"organization_id": org, "sku_code": "AKB-60", "qty": 5, "warehouse": "Минск"})

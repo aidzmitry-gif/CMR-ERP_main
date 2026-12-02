@@ -18,7 +18,7 @@ from modules.wms.primary_receipts import (
     create_from_primary,
 )
 from tests.accounting.test_procurement_receipt_drafts import document
-from tests.test_wms_organization import book, grant_receiving_access
+from tests.test_wms_organization import book, grant_warehouse_access
 
 
 async def setup(api, session, services, *, source_warehouse=None):
@@ -39,7 +39,7 @@ async def setup(api, session, services, *, source_warehouse=None):
                                      title="Synthetic source warehouse", created_by="wms-owner-test")
         session.add(primary)
         await session.flush()
-    await grant_receiving_access(session, org, physical.name)
+    await grant_warehouse_access(session, org, physical.name, receive=True)
     sku_id = source_sku.id
     await session.commit()
     data.update(warehouse_id=primary.id, warehouse=primary.name, warehouse_title=primary.title)

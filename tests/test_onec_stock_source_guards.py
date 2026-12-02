@@ -158,6 +158,8 @@ async def test_incomplete_snapshot_does_not_overwrite_mirror(session, key):
 async def test_explicit_verified_zero_is_distinct_from_unknown(session):
     row = {"sku_code": "REAL-ZERO", "title": "Synthetic verified zero", "warehouse": "Explicit warehouse",
            "qty_available": 0, "qty_reserved": 0, "qty_forecast": 0, "price": 0}
+    session.add(Sku(code=row["sku_code"], title=row["title"], unit="шт"))
+    await session.flush()
     client = SimpleNamespace(stock_source_available=True,
                              fetch_counterparties=AsyncMock(return_value=[]),
                              fetch_stock=AsyncMock(return_value=[row]))

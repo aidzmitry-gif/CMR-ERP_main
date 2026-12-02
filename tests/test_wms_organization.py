@@ -31,8 +31,9 @@ async def owned_warehouse(session, org, name):
     await session.commit()
 
 
-async def grant_receiving_access(session, org, warehouse_names, *, username="wms-owner-test"):
-    """Keep receiving authority explicit in fixtures."""
+async def grant_warehouse_access(session, org, warehouse_names, *, username="wms-owner-test", receive=False, ship=False):
+    """Seed the exact warehouse capability required by a workflow fixture."""
+    assert receive or ship
     if isinstance(warehouse_names, str):
         warehouse_names = (warehouse_names,)
     warehouses = (await session.scalars(select(WarehouseDirectory).where(
@@ -58,11 +59,13 @@ async def grant_receiving_access(session, org, warehouse_names, *, username="wms
         ))
         if grant is None:
             session.add(WarehouseEmployeeAccess(
-                warehouse_id=warehouse.id, employee_id=user.employee_id, can_read=True, can_receive=True,
+                warehouse_id=warehouse.id, employee_id=user.employee_id,
+                can_read=True, can_receive=receive, can_ship=ship,
             ))
         else:
             grant.can_read = True
-            grant.can_receive = True
+            grant.can_receive = grant.can_receive or receive
+            grant.can_ship = grant.can_ship or ship
     await session.commit()
 
 
@@ -73,6 +76,7 @@ async def test_receipt_company_flows_to_receipt_and_putaway_movements(api, sessi
     await session.flush()
     await on_goods_received({"organization_id": org, "sku_code": "A", "qty": "1.25", "warehouse": "Test", "entity_ref": "purchase_order:1:1"}, SimpleNamespace(session=session))
     await session.commit()
+    await grant_warehouse_access(session, org, "Test", receive=True)
     receipt_id = await session.scalar(select(Receipt.id))
     denied = await api.post(f"/wms/receipts/{receipt_id}/accept", headers={"X-User": "other"})
     assert denied.status_code == 403
@@ -102,8 +106,11 @@ async def test_legacy_receipt_requires_explicit_chief_ownership(api, session):
     await session.flush()
     await on_goods_received({"item": "A", "qty": 1, "entity_ref": "purchase:old"}, SimpleNamespace(session=session))
     await session.commit()
+    await grant_warehouse_access(session, org, "Главный", receive=True)
     receipt_id = await session.scalar(select(Receipt.id))
-    assert (await api.post(f"/wms/receipts/{receipt_id}/accept")).status_code == 409
+    before_assignment = await api.post(f"/wms/receipts/{receipt_id}/accept")
+    assert before_assignment.status_code == 403, before_assignment.text
+    assert await session.scalar(select(StockMovement.id)) is None
     mapped = await api.post(f"/wms/receipts/{receipt_id}/organization", json={"organization_id": org, "evidence": "Synthetic owner verification"})
     assert mapped.status_code == 200, mapped.text
     assert mapped.json()["organization_id"] == org
@@ -268,6 +275,8 @@ async def test_qc_rejects_invalid_quantities_and_mixed_foreign_lines_atomically(
     from modules.wms.models import ReceiptLine
 
     org = await book(api)
+    await owned_warehouse(session, org, "Главный")
+    await grant_warehouse_access(session, org, "Главный", receive=True)
     receipt = Receipt(organization_id=org, status="pending_qc")
     other = Receipt(organization_id=org, status="pending_qc")
     session.add_all([receipt, other])
@@ -368,6 +377,7 @@ async def test_manual_movement_owner_and_list_visibility(api, session, operation
     assert (await api.post(f"/wms/{operation}", json=payload, headers={"X-User": "foreign-writer"})).status_code == 403
     assert await session.scalar(select(StockMovement.id)) is None
     if operation == "shipment":
+        await grant_warehouse_access(session, org, "Shared", ship=True)
         assert (await api.post("/wms/shipment", json=payload)).status_code == 409
         assert await session.scalar(select(StockMovement.id)) is None
         assert (await api.post("/wms/adjustment", json=payload)).status_code == 201
@@ -411,6 +421,8 @@ async def test_manual_movement_rejects_wrong_inactive_and_missing_locations(api,
     org = await book(api)
     await owned_warehouse(session, org, "Own")
     await owned_warehouse(session, org, "Other")
+    if operation == "shipment":
+        await grant_warehouse_access(session, org, "Own", ship=True)
     own = Location(organization_id=org, warehouse="Own", code="GOOD", is_active=True)
     other = Location(organization_id=org, warehouse="Other", code="WRONG", is_active=True)
     inactive = Location(organization_id=org, warehouse="Own", code="INACTIVE", is_active=False)
@@ -440,6 +452,7 @@ async def test_receipt_checks_qc_location_and_rechecks_all_before_accept(api, se
     org = await book(api)
     await owned_warehouse(session, org, "Own")
     await owned_warehouse(session, org, "Other")
+    await grant_warehouse_access(session, org, "Own", receive=True)
     good = Location(organization_id=org, warehouse="Own", code="GOOD", is_active=True)
     bad = Location(organization_id=org, warehouse="Other", code="BAD", is_active=True)
     session.add_all([good, bad])

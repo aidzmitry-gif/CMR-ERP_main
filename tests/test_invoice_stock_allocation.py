@@ -37,8 +37,9 @@ async def setup(api, session, *, physical="10", create_warehouse=True):
 async def test_addressed_allocation_preserves_lines_and_replays_without_stock_movement(api, session):
     org, facts, data, actor = await setup(api, session)
     gateway = WmsReservationService()
-    result = await gateway.reserve_invoice(session, org, facts, data.model_dump(), actor)
-    assert (await gateway.reserve_invoice(session, org, facts, data.model_dump(), actor)) == result
+    request = data.model_dump(exclude_unset=True)
+    result = await gateway.reserve_invoice(session, org, facts, request, actor)
+    assert (await gateway.reserve_invoice(session, org, facts, request, actor)) == result
     await session.commit()
     rows = (await session.scalars(select(ReservationVersion).order_by(ReservationVersion.id))).all()
     assert len(rows) == 2 and [row.qty for row in rows] == [Decimal("2"), Decimal("3")]
@@ -51,7 +52,7 @@ async def test_addressed_allocation_preserves_lines_and_replays_without_stock_mo
 
 async def test_invoice_reservation_facade_keeps_transaction_with_caller(api, session):
     org, facts, data, actor = await setup(api, session)
-    await WmsReservationService().reserve_invoice(session, org, facts, data.model_dump(), actor)
+    await WmsReservationService().reserve_invoice(session, org, facts, data.model_dump(exclude_unset=True), actor)
     assert await session.scalar(select(InvoiceReservation.document_id)) == 1
     await session.rollback()
     assert await session.scalar(select(InvoiceReservation.document_id)) is None
@@ -79,7 +80,7 @@ async def test_invoice_availability_uses_current_owned_reserves_and_distinguishe
     assert rows["ZERO"]["physical"] == rows["ZERO"]["free"] == "0.00"
     assert first["basis_by_warehouse"]["U"] == {"version": None, "cutoff": None}
     assert len(first["basis_by_warehouse"]["W"]["version"]) == 64
-    await gateway.reserve_invoice(session, org, facts, data.model_dump(), actor)
+    await gateway.reserve_invoice(session, org, facts, data.model_dump(exclude_unset=True), actor)
     current = await gateway.invoice_availability(session, org, ["A"])
     row = next(row for row in current["rows"] if row["warehouse"] == "W")
     assert row["physical"] == "10.00" and row["reserved"] == row["free"] == "5.00"
@@ -109,7 +110,7 @@ async def test_availability_rejects_corrupt_stored_reserve_instead_of_inflating_
 @pytest.mark.parametrize("change", ["line_quantity", "wrong_line", "duplicate", "no_confirmation", "foreign_org", "short_stock"])
 async def test_allocation_rejection_leaves_no_reservation(api, session, change):
     org, facts, data, actor = await setup(api, session, physical="4" if change == "short_stock" else "10")
-    values = data.model_dump()
+    values = data.model_dump(exclude_unset=True)
     if change == "line_quantity":
         values["allocations"][0]["qty"] = "3"
         values["allocations"][1]["qty"] = "2"  # Same SKU total cannot hide wrong original lines.
