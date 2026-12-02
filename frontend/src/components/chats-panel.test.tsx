@@ -100,6 +100,48 @@ describe("Панель чатов юрлица", () => {
     expect(reply).toHaveValue("Черновик ответа");
   });
 
+  it("keeps the first reply field mounted when a new discussion appears in the refreshed list", async () => {
+    let finishRefresh!: (response: Response) => void;
+    const refreshedList = new Promise<Response>(resolve => { finishRefresh = resolve; });
+    const lists = vi.fn().mockResolvedValueOnce(json({ rows: [], next_cursor: null })).mockReturnValue(refreshedList);
+    mock(api.fetchChats).mockResolvedValue([]);
+    vi.stubGlobal("fetch", vi.fn((path: string, options?: RequestInit) => {
+      const { pathname } = new URL(path, "http://localhost");
+      if (pathname.endsWith("instance-organization"))
+        return Promise.resolve(json({ configuration: "platform_settings", organization: org, revision: 1 }));
+      if (pathname.endsWith("preferences")) return Promise.resolve(json({ split_groups: true }));
+      if (pathname.endsWith("employees")) return Promise.resolve(json([{ id: 20, name: "Учебный директор" }]));
+      if (pathname.endsWith("staff-chats/23")) return Promise.resolve(json({
+        viewer_id: 10, name: "Учебный директор", deal_id: null, more_before: false, more_after: false, messages: [],
+      }));
+      if (pathname.endsWith("staff-chats"))
+        return options?.method === "POST"
+          ? Promise.resolve(json({ id: 23, name: "Учебный директор", deal_id: null }))
+          : lists();
+      return Promise.reject(new Error("Unexpected chat request"));
+    }));
+
+    render(<OrganizationChatsPanel titleId="new-staff-thread" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Раскрыть панель чатов" }));
+    await screen.findByText("Диалогов пока нет");
+    fireEvent.click(screen.getByRole("button", { name: "Написать сотруднику" }));
+    await screen.findByRole("option", { name: "Учебный директор" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Сотрудник" }), { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", { name: "Открыть", exact: true }));
+    const reply = await screen.findByRole("textbox", { name: /Ваш ответ/ });
+    fireEvent.change(reply, { target: { value: "Первое сообщение" } });
+    reply.focus();
+    await waitFor(() => expect(lists).toHaveBeenCalledTimes(2));
+
+    await act(async () => finishRefresh(json({ rows: [{
+      id: 23, name: "Учебный директор", deal_id: null, message_id: null, snippet: "", unread: 0,
+    }], next_cursor: null })));
+    expect(screen.getByRole("textbox", { name: /Ваш ответ/ })).toBe(reply);
+    expect(reply).toHaveFocus();
+    expect(reply).toHaveValue("Первое сообщение");
+    expect(screen.getByRole("button", { name: "Отправить сотруднику" })).toBeEnabled();
+  });
+
   it("discards a stale second page after switching A → B → A and keeps results when adding a space", async () => {
     let releasePage!: (response: Response) => void;
     let staleSignal: AbortSignal | undefined;

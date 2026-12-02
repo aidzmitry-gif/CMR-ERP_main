@@ -500,7 +500,11 @@ export function ConnectedChatsPanel({ compact, titleId, organization }: {
   }
 
   const customers = state.customers?.rows ?? [];
-  const staff = state.staff?.rows ?? [];
+  const recentStaff = state.staff?.rows ?? [];
+  // Keep the new discussion in the same list while its first refresh is in flight.
+  const staff = selected?.kind === "staff" && !clean && !recentStaff.some(row => row.id === selected.id)
+    ? [selected, ...recentStaff]
+    : recentStaff;
   const all = [...customers, ...staff].sort((a, b) =>
     (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || (b.messageId ?? 0) - (a.messageId ?? 0) || keyOf(a).localeCompare(keyOf(b)));
   const matching = selected && all.find(row => keyOf(row) === keyOf(selected));
