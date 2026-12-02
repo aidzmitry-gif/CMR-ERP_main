@@ -801,3 +801,207 @@ async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuan
     assert denied.status_code == 404, denied.text
     denied = await api.get(context["progress_path"], headers=context["other_seller_headers"])
     assert denied.status_code == 404, denied.text
+
+
+@pytest.mark.parametrize("accounting_pg_revision", ["0386"], indirect=True)
+async def test_nightly_cost_review_recovers_missed_shipment_after_serialization_abort(
+    issuance_pg, monkeypatch,  # noqa: F811
+):
+    import asyncio
+    from datetime import time
+
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    from core.domain.models import OutboxEvent
+    from core.services.eventbus import OutboxEventBus
+    from modules.accounting import cost_review_schedule
+    from modules.accounting.models import Audit
+
+    api, factory = issuance_pg
+    core = api._transport.app.state.core
+    core.services.db.session_factory = factory
+    scheduled = time(23, 59)
+    due_at = datetime(2026, 9, 30, 23, 59, tzinfo=cost_review_schedule.MINSK)
+    clock = due_at - timedelta(minutes=1)
+    monkeypatch.setattr(cost_review_schedule, "_now", lambda: clock)
+
+    arrival = date(2026, 9, 2)
+    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat())
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    invoice = await _issued_snapshot(factory, world)
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    contract_code = f"nightly-shipment-{uuid4().hex[:8]}"
+    async with factory.begin() as session:
+        session.add(ContractTemplate(
+            code=contract_code, name="Synthetic nightly shipment contract",
+            body="<p>{{number}}</p><p>{{total}}</p>",
+        ))
+        deal = await session.get(Deal, world["ids"]["deal"])
+        deal.counterparty_id = invoice["buyer"]["counterparty_id"]
+
+    contract = await api.post(f"/sales/deals/{world['ids']['deal']}/contract", json={
+        "template_code": contract_code,
+    })
+    assert contract.status_code == 201, contract.text
+    approved = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    package = await api.post(f"/sales/deals/{world['ids']['deal']}/send-package", json={
+        "invoice_id": world["document_id"], "contract_id": contract.json()["id"],
+    })
+    assert package.status_code == 200 and not package.json()["sent"], package.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(api, factory, org, auto_shipments=True, inventory_method="fifo")
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=arrival)
+    endpoint, issue = await _one_native_partial(api, world)
+    issued = await api.post(endpoint, json={**issue, "operation_date": "2026-09-30"})
+    assert issued.status_code == 201, issued.text
+    act = issued.json()
+    source = f"wms:physical-shipment:{org}:{act['source_key']}"
+
+    # A worker with no subscribers records delivery while the accounting handler is unavailable.
+    assert await OutboxEventBus().relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.EVENT_TYPE,),
+    ) == 1
+    async with factory() as session:
+        original_event, = (await session.execute(select(OutboxEvent.id, OutboxEvent.processed_at).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        ))).all()
+        assert original_event.processed_at is not None
+        assert await session.scalar(select(func.count(ShipmentAccountingReceipt.id)).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        )) == 0
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        )) == 0
+
+    async def tick():
+        async with factory.begin() as session:
+            await cost_review_schedule.tick(session, core.services, scheduled_time=scheduled)
+
+    await tick()
+    async with factory() as session:
+        assert not (await session.scalars(select(Audit.id).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action.in_((cost_review_schedule.ACTION, cost_review_schedule.FAILED_ACTION)),
+        ))).all()
+
+    review = cost_review_schedule._review
+    queued_before_abort = False
+
+    async def abort_after_queuing_recovery(session, services, org_id, day):
+        nonlocal queued_before_abort
+        result = await review(session, services, org_id, day)
+        [pending] = result["pending"]
+        assert (pending["act_id"], pending["state"]) == (act["act_id"], "queued_missed_posting")
+        await session.flush()
+        assert await session.scalar(select(func.count(OutboxEvent.id)).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        )) == 2
+        queued_before_abort = True
+        await session.execute(text(
+            "DO $$ BEGIN RAISE EXCEPTION 'Synthetic serialization failure' USING ERRCODE = '40001'; END $$"
+        ))
+
+    clock = due_at + timedelta(seconds=20)
+    with monkeypatch.context() as fault:
+        fault.setattr(cost_review_schedule, "_review", abort_after_queuing_recovery)
+        with pytest.raises(DBAPIError) as aborted:
+            await tick()
+        assert aborted.value.orig.sqlstate == "40001"
+    assert queued_before_abort
+
+    async with factory() as session:
+        events = (await session.execute(select(OutboxEvent.id, OutboxEvent.processed_at).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        ).order_by(OutboxEvent.id))).all()
+        assert events == [original_event]
+        assert not (await session.scalars(select(ShipmentAccountingReceipt.id).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        ))).all()
+        assert not (await session.scalars(select(Entry.id).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        ))).all()
+        failure, = (await session.scalars(select(Audit.detail).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.FAILED_ACTION,
+        ))).all()
+        assert failure["scheduled_at"] == due_at.isoformat()
+        assert failure["day"] == "2026-09-30" and failure["failed_at"] == clock.isoformat()
+        assert failure["retry_after"] == cost_review_schedule._retry_clock(clock + timedelta(minutes=1))
+
+    clock += timedelta(seconds=59)
+    await tick()
+    async with factory() as session:
+        assert await session.scalar(select(func.count(Audit.id)).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.ACTION,
+        )) == 0
+        assert (await session.scalars(select(Audit.detail).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.FAILED_ACTION,
+        ))).one() == failure
+
+    clock += timedelta(seconds=1)
+    await asyncio.gather(tick(), tick())
+    async with factory() as session:
+        complete, = (await session.scalars(select(Audit.detail).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.ACTION,
+        ))).all()
+        assert complete["day"] == "2026-09-30" and complete["scheduled_at"] == due_at.isoformat()
+        assert complete["completed_at"] == clock.isoformat()
+        pending, = complete["pending"]
+        assert (pending["act_id"], pending["source_key"], pending["document_id"], pending["operation_date"],
+                pending["state"]) == (
+            act["act_id"], act["source_key"], world["document_id"], "2026-09-30", "queued_missed_posting",
+        )
+        assert await session.scalar(select(func.count(Audit.id)).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.ACTION,
+        )) == 1
+        assert await session.scalar(select(func.count(Audit.id)).where(
+            Audit.organization_id == org, Audit.actor == cost_review_schedule.ACTOR,
+            Audit.action == cost_review_schedule.FAILED_ACTION,
+        )) == 1
+        events = (await session.execute(select(OutboxEvent.id, OutboxEvent.processed_at, OutboxEvent.payload).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        ).order_by(OutboxEvent.id))).all()
+        assert len(events) == 2 and events[0][:2] == original_event
+        assert events[1].processed_at is None
+        assert events[1].payload == {
+            "organization_id": org, "act_id": act["act_id"], "document_id": world["document_id"],
+            "source_key": act["source_key"], "digest": act["digest"],
+        }
+        assert await session.scalar(select(func.count(ShipmentAccountingReceipt.id)).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        )) == 0
+
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.EVENT_TYPE,),
+    ) == 1
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.EVENT_TYPE,),
+    ) == 0
+    async with factory() as session:
+        receipt, = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        ))).all()
+        assert receipt.actor == shipment_auto_post.ACTOR and receipt.act_digest == act["digest"]
+        assert receipt.command["recognition_basis"] == f"sales:package:{package.json()['package_id']}"
+        assert sum(Decimal(row["issue_cost_byn"]) for row in receipt.snapshot["costs"]) == Decimal("40.00")
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.source == receipt.source, Entry.operation == "inventory_sale",
+        )) == 1
+        assert await session.scalar(select(func.count(OutboxEvent.id)).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        )) == 2
