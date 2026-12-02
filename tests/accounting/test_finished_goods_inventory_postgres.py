@@ -30,6 +30,7 @@ from tests.accounting.test_production_output_transfer_postgres import (
     transfer_input,
 )
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+from tests.test_wms_organization import grant_warehouse_access
 
 pytestmark = pytest.mark.integration
 
@@ -497,7 +498,7 @@ async def test_output_cost_correction_marks_downstream_output_stale_without_rewr
             await assign_order(session, gateway, pg_book[0], user, OwnershipCommand(order_id=order.id,
                 expected_digest=order_snapshot(order)[1], evidence="Reviewed cost-chain owner"))
         await _upgrade_group_guard(session)
-        await session.commit()
+        await grant_warehouse_access(session, pg_book[0], "Main", username=user.username, receive=True)
         place_id = place.id
 
     async def accepted_output(order_id, sku, lot, qty):

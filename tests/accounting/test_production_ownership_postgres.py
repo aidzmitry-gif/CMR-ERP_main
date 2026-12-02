@@ -17,6 +17,7 @@ from modules.production.accounting_ownership import (
 from modules.production.models import ProductionOrder
 from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+from tests.test_wms_organization import grant_warehouse_access
 
 
 async def test_output_accounting_source_sql_binding(issuance_pg, pg_book):
@@ -491,7 +492,7 @@ async def test_production_receipt_unknown_sku_cannot_enter_stock(issuance_pg, pg
         await session.flush()
         receipt_id = receipt.id
         session.add(ReceiptLine(receipt_id=receipt_id, sku_code='UNKNOWN-SYNTHETIC', expected_qty=2, accepted_qty=2, rejected_qty=0))
-        await session.commit()
+        await grant_warehouse_access(session, pg_book[0], 'Main', username='tester', receive=True)
     response = await api.post(f'/wms/receipts/{receipt_id}/accept')
     assert response.status_code == 409 and 'catalog SKU' in response.text, response.text
     async with factory() as session:
@@ -516,7 +517,7 @@ async def test_production_receipt_explicit_qc_partial_acceptance(issuance_pg, pg
         receipt_id = receipt.id
         line = ReceiptLine(receipt_id=receipt_id, sku_code='SYN-OUTPUT', expected_qty=3)
         session.add(line)
-        await session.commit()
+        await grant_warehouse_access(session, pg_book[0], 'Main', username='tester', receive=True)
         line_id = line.id
     path = f'/wms/receipts/{receipt_id}'
     missing = await api.post(path + '/accept')
@@ -715,7 +716,7 @@ async def test_output_public_prepare_readback_and_principal_isolation(issuance_p
         digest = order_snapshot(order)[1]
         await assign_order(session, AccountingService(), pg_book[0], CurrentUser('tester', ['director']),
             OwnershipCommand(order_id=order.id, expected_digest=digest, evidence='Synthetic reviewed owner'))
-        await session.commit()
+        await grant_warehouse_access(session, pg_book[0], 'Main', username='tester', receive=True)
     command = dict(request_id=str(uuid4()), order_id=order.id, expected_order_digest=digest,
         operation_date='2026-09-12', sku_code='OUTPUT-API', quantity='2.000',
         warehouse='Main', location_id=place.id, lot='API-LOT', evidence='Synthetic reviewed output')
@@ -1003,7 +1004,7 @@ async def test_production_output_final_qc_and_completion(issuance_pg, pg_book, f
             warehouse_gateway=core.services.wms_reservations)
         await confirm_output(session, gateway, pg_book[0], user, document.id, document.digest,
             warehouse_gateway=core.services.wms_reservations)
-        await session.commit()
+        await grant_warehouse_access(session, pg_book[0], 'Main', username=user.username, receive=True)
     assert await core.event_bus.relay_pending(factory, core.services, event_types=('production.output.confirmed',)) == 1
     async with factory() as session:
         receipt = await session.scalar(select(Receipt))
