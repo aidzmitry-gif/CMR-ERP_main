@@ -1,0 +1,449 @@
+"""Accepted native invoice, physical issue, automatic posting, and quarter report path."""
+
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import pytest
+from sqlalchemy import func, select, text
+
+from core.domain.models import User
+from modules.accounting import shipment_auto_post
+from modules.accounting.models import (
+    AccessGrant,
+    Line,
+    Organization,
+    ShipmentAccountingReceipt,
+)
+from modules.hr.models import Employee
+from modules.sales.models import ContractTemplate, Deal, DealDocument
+from modules.wms.models import WarehouseDirectory, WarehouseEmployeeAccess
+from tests.accounting.test_postgres import pg_factory  # noqa: F401
+from tests.accounting.test_trade_settlement_report import bank
+from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+
+
+@pytest.mark.asyncio
+async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(issuance_pg):  # noqa: F811
+    from tests.integration._invoice_issue_quarter import (
+        _accepted_origin,
+        _actor,
+        _cargo_issue_payload,
+        _issued_snapshot,
+        _one_native_partial,
+        _post_receipt_lot_costs,
+        _preview,
+        _q3_policy,
+        _slice,
+        _world,
+        seed_shipment_accounts,
+    )
+    from tests.test_catalog_invoice_issuance import _catalog_body, _publish_catalog_price
+    from tests.test_invoice_issuance import command as invoice_command
+    from tests.test_invoice_issuance import create as issue_invoice
+    from tests.test_invoice_issuance import seed as seed_invoice
+
+    api, factory = issuance_pg
+    arrival = date(2026, 9, 2)
+    day = "2026-09-03"
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    valid_until = (today + timedelta(days=2)).isoformat()
+
+    async def seed_valid_invoice(*args, **kwargs):
+        seeded_ids, base = await seed_invoice(*args, **kwargs)
+        return seeded_ids, {**base, "valid_until": valid_until}
+
+    first = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat(),
+                         seed_sale=seed_valid_invoice)
+    ids = first["ids"]
+    org, deal, first_id = ids["org"], ids["deal"], first["document_id"]
+    first_original = await _issued_snapshot(factory, first)
+    old_endpoint, _, first_reserve = await _preview(api, first, "wms")
+    async with factory() as session:
+        origin = await _accepted_origin(
+            api, session, ids, "10.00", arrival_date=arrival.isoformat(), net_amount="200.00", wms_enabled=True,
+        )
+        price = await _publish_catalog_price(session, ids, gross_unit="132.00")
+        buyer = await session.get(Deal, deal)
+        buyer.counterparty_id = ids["buyer"]
+        session.add(ContractTemplate(code="second-invoice", name="Synthetic second invoice contract",
+            body="<p>{{number}}</p><p>{{items}}</p><p>{{total}}</p>"))
+        await session.commit()
+        added = await api.post(f"/sales/deals/{deal}/items", json={
+            "sku_id": ids["sku"], "qty": "4.00", "request_key": str(uuid4()),
+            "catalog_context": {"organization_id": org, "installation_revision": 1},
+            "catalog_price_selection": {"version_id": price.id, "content_digest": price.content_digest,
+                                        "currency": "BYN", "selected_on": "2026-09-01"},
+        })
+        assert added.status_code == 201, added.text
+        item_id = added.json()["id"]
+        base = _catalog_body({**first["base"], "pricing": [{"item_id": item_id}], "additional": True}, price)
+    issue, _ = await invoice_command(api, ids, base, key="second-shipment-invoice")
+    issue["allocations"] = [{
+        "line_no": 1, "warehouse": origin["warehouse_name"], "qty": "4.00",
+        "origin_slices": [_slice(origin, "4.00")],
+    }]
+    created = await issue_invoice(api, ids, issue)
+    assert created.status_code == 201, created.text
+    issued = created.json()
+    second_id = issued["document"]["id"]
+    identity = {"expected_version": issued["document_version"], "expected_content_sha256": issued["content_sha256"]}
+    second = {**first, "document_id": second_id, "identity": identity, "origin": origin}
+    contract_date = "2026-09-01"
+    prepared_contract = await api.post(f"/sales/deals/{deal}/contract", json={
+        "template_code": "second-invoice", "contract_date": contract_date,
+        "contract_invoice": {"document_id": second_id, "version": identity["expected_version"]},
+    })
+    assert prepared_contract.status_code == 201, prepared_contract.text
+    contract = prepared_contract.json()
+    contract_id = contract["id"]
+    approval = await api.post(f"/sales/documents/{contract_id}/decide", json={"approved": True})
+    assert approval.status_code == 200, approval.text
+    async with factory() as session:
+        saved_contract = await session.get(DealDocument, contract_id)
+        assert saved_contract.contract_date == contract_date
+        assert saved_contract.snapshot_json["invoice_basis"] == {
+            "document_id": second_id, "version": identity["expected_version"],
+        }
+        assert saved_contract.amount == Decimal("528.00")
+    package_url = f"/sales/deals/{deal}/send-package"
+    incorrect_pair = await api.post(package_url, json={"invoice_id": first_id, "contract_id": contract_id})
+    assert incorrect_pair.status_code == 409, incorrect_pair.text
+    # The existing Kanban action sends no choice of invoice or contract.
+    prepared = await api.post(package_url)
+    assert prepared.status_code == 200, prepared.text
+    package = prepared.json()
+    assert (package["invoice_id"], package["contract_id"], package["sent"]) == (second_id, contract_id, False)
+    assert package["invoice_number"] == issued["document"]["number"]
+    assert package["contract_number"] == contract["number"]
+    assert (await api.post(package_url)).json() == package
+    saved_package = await api.get(package["render_url"])
+    assert saved_package.status_code == 200, saved_package.text
+    assert package["invoice_number"] in saved_package.text and package["contract_number"] in saved_package.text
+    await seed_shipment_accounts(factory, org)
+    policy = await _q3_policy(api, factory, org, auto_shipments=True, buyer_receipts=True)
+    await _post_receipt_lot_costs(api, factory, org, policy, [first, second], on=arrival)
+
+    endpoint, shipment = await _one_native_partial(api, second)
+    assert shipment["lines"][0]["origin_slices"] == [_slice(origin, "4.00")]
+    shipment["operation_date"] = day
+    preview = await api.post(endpoint + "/cargo-preview", json=shipment)
+    assert preview.status_code == 200, preview.text
+    cargo = await api.post(endpoint + "/cargo-confirm", json={
+        "shipment": shipment, "request_key": str(uuid4()), "expected_revision": 0,
+        "expected_cargo_digest": preview.json()["cargo_digest"], "gross_mass_kg": "12.550", "places": 2,
+    })
+    assert cargo.status_code == 201, cargo.text
+    book = f"/accounting/organizations/{org}"
+    accounting_endpoint = endpoint.replace("/wms/", "/accounting/", 1).replace("/physical-shipments", "/document-shipments")
+    registration_url = accounting_endpoint + "/paper-waybill"
+    cargo_url = f"{endpoint}/cargo/{shipment['source_key']}"
+    print_url = f"{accounting_endpoint}/cargo/{shipment['source_key']}/paper-preview"
+    handoff_office = print_url.removesuffix("/paper-preview") + "/paper-print-handoff"
+    handoff_stock = cargo_url + "/paper-print-handoff"
+    async with factory.begin() as session:
+        blank_owner = (await session.get(Organization, org)).unp
+        warehouse_id = await session.scalar(select(WarehouseDirectory.id).where(
+            WarehouseDirectory.organization_id == org, WarehouseDirectory.name == origin["warehouse_name"],
+        ))
+        office = User(username="q395-office-" + uuid4().hex[:8], full_name="Учебный офис-менеджер",
+                      role="assistant", status="active")
+        session.add(office)
+        stock_headers = {}
+        printer_id = None
+        for role, name, can_ship in (
+            ("printer", "Учебный сотрудник печати", False),
+            ("shipper", "Учебный кладовщик", True),
+        ):
+            employee = Employee(full_name=name, status="active")
+            session.add(employee)
+            await session.flush()
+            account = User(username=f"q395-{role}-" + uuid4().hex[:8], full_name=name, role="warehouse",
+                           status="active", employee_id=employee.id)
+            session.add_all([
+                account, AccessGrant(organization_id=org, subject=account.username, role="reader"),
+                WarehouseEmployeeAccess(warehouse_id=warehouse_id, employee_id=employee.id, can_read=True,
+                                        can_ship=can_ship),
+            ])
+            await session.flush()
+            stock_headers[role] = {"X-User": account.username, "X-User-Roles": "warehouse"}
+            if not can_ship:
+                printer_id = account.id
+        office_id = office.id
+        office_headers = {"X-User": office.username, "X-User-Roles": "assistant"}
+    assert printer_id is not None
+    office_appointment = await api.put(f"{book}/paper-waybill-operators/{office_id}", json={
+        "expected_revision": 0, "appointed": True, "request_key": str(uuid4()),
+    })
+    assert office_appointment.status_code == 200 and office_appointment.json()["appointed"], office_appointment.text
+    blank = {"kind": "ttn", "series": "AB", "number": "000134", "document_date": day}
+    checked = await api.post(f"{book}/paper-waybill-blank-checks", json={
+        **blank,
+        "owner_unp": blank_owner, "result": "confirmed", "request_key": str(uuid4()),
+        "source_reference": "Synthetic blank check for the second invoice",
+    }, headers=office_headers)
+    assert checked.status_code == 201, checked.text
+    confirmation = {"confirmation_id": cargo.json()["confirmation_id"], "confirmation_digest": cargo.json()["digest"]}
+    transport = {"vehicle": "Учебный фургон", "driver": "Учебный водитель", "carrier": "Учебный перевозчик",
+                 "trip": "УЧ-134", "loading": "Учебный склад", "destination": "Склад покупателя"}
+    dispatch = await api.post(handoff_office, json={
+        **confirmation, "expected_revision": 0, "request_key": str(uuid4()),
+        "selection": {"assignee_id": printer_id, "layout": "appendix", "draft": {**transport, "blank": blank}},
+    }, headers=office_headers)
+    assert dispatch.status_code == 200 and dispatch.json()["state"] == "ready", dispatch.text
+    current = await api.get(handoff_stock, headers=stock_headers["printer"])
+    assert current.status_code == 200 and current.json() == {
+        "revision": dispatch.json()["revision"], "layout": "appendix", "kind": "ttn", "series": "AB", "number": "000134",
+    }, current.text
+    assert (await api.get(handoff_stock, headers=stock_headers["shipper"])).status_code == 404
+    handoff_copy = await api.get(f"{handoff_stock}/{current.json()['revision']}", headers=stock_headers["printer"])
+    assert handoff_copy.status_code == 200, handoff_copy.text
+    assert "AB 000134" in handoff_copy.text and "528,00" in handoff_copy.text and contract["number"] in handoff_copy.text
+
+    registered = await api.post(registration_url, json={
+        **identity, "source_key": shipment["source_key"], "request_key": str(uuid4()),
+        "cargo_confirmation_id": confirmation["confirmation_id"],
+        "expected_cargo_confirmation_digest": confirmation["confirmation_digest"], "kind": "ttn",
+        "series": blank["series"], "number": blank["number"], "registered_date": day, "transport": transport,
+        "signed_original_reference": "Synthetic original for the second invoice",
+    }, headers=office_headers)
+    assert registered.status_code == 201 and registered.json()["actor"] == office_headers["X-User"], registered.text
+    paper = registered.json()
+    basis = paper["snapshot"]["contract_basis"]
+    assert (basis["status"], basis["contract_id"], basis["contract_date"]) == ("verified", contract_id, contract_date)
+    assert paper["snapshot"]["goods_amounts"]["totals"] == {
+        "gross": "528.00", "net": "440.00", "tax": "88.00",
+    }
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt)) == 0
+        assert await session.scalar(text(
+            "SELECT count(*) FROM wms.physical_shipment_act WHERE document_id = :invoice"
+        ), {"invoice": second_id}) == 0
+    shipment["paper_waybill"] = {
+        "registration_id": paper["registration_id"], "digest": paper["digest"],
+    }
+    _actor(api, second, "wms")
+    wrong = await api.post(old_endpoint, json=shipment)
+    assert wrong.status_code == 409, wrong.text
+    issuing = await api.get(cargo_url, headers=stock_headers["shipper"])
+    assert issuing.status_code == 200 and issuing.json()["may_issue"], issuing.text
+    denied_issue = await api.get(cargo_url, headers=stock_headers["printer"])
+    assert denied_issue.status_code == 200 and not denied_issue.json()["may_issue"], denied_issue.text
+    issue_payload = _cargo_issue_payload(issuing.json())
+    issue_result = await api.post(cargo_url + "/issue", json=issue_payload, headers=stock_headers["shipper"])
+    assert issue_result.status_code == 201 and issue_result.json()["state"] == "issued", issue_result.text
+    repeated = await api.post(cargo_url + "/issue", json=issue_payload, headers=stock_headers["shipper"])
+    assert repeated.status_code == 200 and repeated.json() == issue_result.json()
+    act = await api.get(f"{endpoint}/by-key/{shipment['source_key']}", headers=stock_headers["shipper"])
+    assert act.status_code == 200 and act.json()["act_id"] == issue_result.json()["act_id"], act.text
+    assert act.json()["snapshot"]["document_id"] == second_id
+    assert act.json()["snapshot"]["actor"] == stock_headers["shipper"]["X-User"]
+    assert await _issued_snapshot(factory, first) == first_original
+    _, _, retained = await _preview(api, first, "wms")
+    assert retained["reservation_digest"] == first_reserve["reservation_digest"]
+    assert retained["remaining_digest"] == first_reserve["remaining_digest"]
+
+    async with factory() as session:
+        # Registration-backed issue must commit the act and posting together.
+        saved, = (await session.scalars(select(ShipmentAccountingReceipt))).all()
+        assert saved.actor == shipment_auto_post.ACTOR and saved.act_digest == act.json()["digest"]
+        assert saved.command["recognition_basis"] == f"sales:package:{package['package_id']}"
+        assert saved.snapshot["commercial"] == [
+            {"line_no": 1, "net_byn": "440.00", "vat_byn": "88.00", "gross_byn": "528.00"},
+        ]
+        lines = (await session.scalars(select(Line).where(Line.entry_id == saved.anchor_entry_id))).all()
+        receivable, = [line for line in lines if line.account_code == "62"]
+        assert receivable.dimensions["settlement_document"] == f"sales:document:{second_id}"
+        assert receivable.dimensions["contract"] == contract["number"]
+        assert receivable.dimensions["contract_id"] == str(contract_id)
+        settlement_dimensions = dict(receivable.dimensions)
+        assert sum(line.amount for line in lines if line.side == "debit") == sum(
+            line.amount for line in lines if line.side == "credit"
+        )
+        assert await session.scalar(text(
+            "SELECT count(*) FROM wms.physical_shipment_act WHERE document_id = :invoice"
+        ), {"invoice": first_id}) == 0
+        entry_id = saved.anchor_entry_id
+    core = api._transport.app.state.core
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+    async with factory() as session:
+        assert (await session.scalars(select(ShipmentAccountingReceipt.anchor_entry_id))).all() == [entry_id]
+    profit = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit",
+        params={"start": day, "end": day, "deal_id": deal})
+    assert profit.status_code == 200, profit.text
+    row, = profit.json()["rows"]
+    assert row["entry_id"] == entry_id and row["physical_act_id"] == act.json()["act_id"]
+    assert (row["revenue_net_byn"], row["cogs_byn"], row["gross_profit_byn"]) == ("440.00", "80.00", "360.00")
+
+    payment = await bank(api, (org, policy), f"sales:document:{second_id}", source="second-invoice-receipt",
+        day=day, amount="264.00", dimensions=settlement_dimensions)
+    sale = f"/sales/organizations/{org}/invoices"
+    allocated = await api.post(f"{sale}/{second_id}/settlements", json={
+        "bank_entry_id": payment, "source_key": "second-invoice-receipt",
+        "amount": "264.00", "evidence": "Synthetic payment for the second shipment",
+    })
+    assert allocated.status_code == 201, allocated.text
+    for document_id, net_received in ((first_id, "0.00"), (second_id, "264.00")):
+        summary = await api.get(f"{sale}/{document_id}/payment-summary")
+        assert summary.status_code == 200, summary.text
+        assert summary.json()["net_received"] == net_received
+
+    invoice_original_url = f"/sales/organizations/{org}/deals/{deal}/documents/{second_id}/original"
+    invoice_original = await api.get(invoice_original_url)
+    assert invoice_original.status_code == 200, invoice_original.text
+    assert invoice_original.headers["etag"] == f'"{identity["expected_content_sha256"]}"'
+    print_identity = {
+        "kind": "ttn", "confirmation_id": cargo.json()["confirmation_id"], "confirmation_digest": cargo.json()["digest"],
+        "registration_id": paper["registration_id"], "registration_digest": paper["digest"],
+    }
+    _actor(api, second, "document")
+    before_close_sheet = await api.get(print_url, params=print_identity)
+    assert before_close_sheet.status_code == 200, before_close_sheet.text
+    assert "AB 000134" in before_close_sheet.text and "528,00" in before_close_sheet.text
+    assert contract["number"] in before_close_sheet.text
+    _actor(api, second, "wms")
+
+    quarter = f"/accounting/organizations/{org}/quarters/2026-Q3/financial-closing"
+    query = {"automatic_evidence": True}
+    missing_vat = await api.get(quarter + "-readiness", params=query)
+    assert missing_vat.status_code == 200 and missing_vat.json()["status"] == "blocked", missing_vat.text
+    september = missing_vat.json()["months"][2]
+    assert [issue["code"] for issue in september["automatic_issues"]] == ["output_vat_register"]
+    assert september["source_document"] == {
+        "kind": "output_vat_register", "month": "2026-09",
+        "detail_path": f"/accounting/organizations/{org}/output-vat-lines?start=2026-09-01&end=2026-09-30&review=unregistered",
+    }
+    missing_lines = await api.get(september["source_document"]["detail_path"])
+    assert missing_lines.status_code == 200, missing_lines.text
+    vat_line, = missing_lines.json()["rows"]
+    assert (vat_line["entry_id"], vat_line["amount"], vat_line["register_id"]) == (entry_id, "88.00", None)
+    vat_endpoint = f"/accounting/organizations/{org}/output-vat-register"
+    vat_command = {
+        "request_key": str(uuid4()), "entry_id": vat_line["entry_id"], "line_id": vat_line["line_id"],
+        "expected_entry_digest": vat_line["entry_digest"], "tax_period": "2026-09",
+        "invoice_reference": issued["document"]["number"], "tax_treatment": "standard",
+        "eschf_status": "provided", "eschf_identifier": "SYNTHETIC-SALE-Q3",
+        "treatment_basis": "Synthetic rate evidence from the issued invoice",
+        "evidence": "Teaching record for the exact posted invoice, without external submission",
+    }
+    vat_pending = {**vat_command, "eschf_status": "pending", "eschf_identifier": None}
+    principal = {"X-Expected-Principal": api.headers["X-User"]}
+    vat_review = await api.post(vat_endpoint + "/preview", json=vat_pending)
+    assert vat_review.status_code == 200, vat_review.text
+    pending = await api.post(vat_endpoint + "/confirm",
+        json={**vat_pending, "digest": vat_review.json()["digest"]}, headers=principal)
+    assert pending.status_code == 201, pending.text
+    pending_readiness = await api.get(quarter + "-readiness", params=query)
+    assert pending_readiness.status_code == 200 and pending_readiness.json()["status"] == "blocked"
+    september = pending_readiness.json()["months"][2]
+    assert [issue["code"] for issue in september["automatic_issues"]] == ["output_vat_evidence"]
+    assert september["source_document"]["kind"] == "output_vat_evidence"
+    pending_lines = await api.get(september["source_document"]["detail_path"])
+    pending_line, = pending_lines.json()["rows"]
+    assert pending_line["register_id"] == pending.json()["id"] and pending_line["register_needs_evidence"]
+    assert (pending_line["register_invoice_reference"], pending_line["register_treatment_basis"],
+            pending_line["register_export_evidence"]) == (
+        vat_pending["invoice_reference"], vat_pending["treatment_basis"], None,
+    )
+
+    vat_command.update(request_key=str(uuid4()), finalizes_id=pending.json()["id"])
+    changed_treatment = await api.post(vat_endpoint + "/preview", json={**vat_command, "tax_treatment": "exempt"})
+    assert changed_treatment.status_code == 422
+    vat_review = await api.post(vat_endpoint + "/preview", json=vat_command)
+    assert vat_review.status_code == 200 and vat_review.json()["register_available"], vat_review.text
+    final_command = {**vat_command, "digest": vat_review.json()["digest"]}
+    vat_registered = await api.post(vat_endpoint + "/confirm",
+        json=final_command, headers=principal)
+    assert vat_registered.status_code == 201, vat_registered.text
+    assert vat_registered.json()["finalizes_id"] == pending.json()["id"] and not vat_registered.json()["posted"]
+    replayed_vat = await api.post(vat_endpoint + "/confirm", json=final_command, headers=principal)
+    assert replayed_vat.status_code == 201 and replayed_vat.json() == vat_registered.json()
+    original_vat = await api.get(f"{vat_endpoint}/{vat_pending['request_key']}")
+    assert original_vat.status_code == 200 and original_vat.json() == pending.json()
+    vat_register = await api.get(vat_endpoint, params={"start": "2026-09-01", "end": "2026-09-30"})
+    assert vat_register.status_code == 200, vat_register.text
+    current_vat, = vat_register.json()["rows"]
+    assert current_vat["id"] == vat_registered.json()["id"]
+    assert vat_register.json()["totals_by_treatment"] == {"standard": "88.00"}
+
+    readiness = await api.get(quarter + "-readiness", params=query)
+    assert readiness.status_code == 200 and readiness.json()["status"] == "ready", readiness.text
+    command = {
+        "request_key": str(uuid4()), "expected_basis_digest": readiness.json()["basis_digest"],
+        "automatic_evidence": True,
+    }
+    closed = await api.post(quarter + "-confirm", json=command)
+    assert closed.status_code == 201, closed.text
+    receipt = closed.json()
+    assert receipt["report"]["balance"]["difference"] == "0.00"
+    assert receipt["report"]["pnl"]["profit"] == "360.00"
+    assert receipt["report"]["cashflow"]["closing"] == "264.00"
+    replay = await api.post(quarter + "-confirm", json=command)
+    assert replay.status_code == 201 and replay.json() == receipt
+    archived = await api.get(f"{quarter}-history/{receipt['receipt_id']}/report")
+    assert archived.status_code == 200, archived.text
+    archived_report = archived.json()
+    assert archived_report["receipt_id"] == receipt["receipt_id"] and archived_report["digest"] == receipt["digest"]
+    assert set(archived_report["automatic_checks"]) == {"2026-07", "2026-08", "2026-09"}
+    recorded_vat, = archived_report["output_vat"]["rows"]
+    assert not recorded_vat["register_needs_evidence"]
+    assert (recorded_vat["line_id"], recorded_vat["register_id"], recorded_vat["amount"]) == (
+        vat_line["line_id"], vat_registered.json()["id"], "88.00",
+    )
+    for section in ("balance", "pnl", "cashflow"):
+        assert archived_report["report"][section] == receipt["report"][section]
+    report = archived_report["report"]
+    balance_line, = [line for line in report["balance_movements"]
+                     if line["entry_id"] == entry_id and line["account"] == "62"]
+    sales_lines = [line for line in report["pnl_movements"] if line["entry_id"] == entry_id]
+    operating_line, = [line for line in report["cash_movements"] if line["entry_id"] == payment]
+    assert (balance_line["side"], balance_line["amount"]) == ("debit", "528.00")
+    assert sorted((line["account"], line["category"], line["side"], line["amount"]) for line in sales_lines) == [
+        ("90.1", "income", "credit", "528.00"), ("90.2", "income", "debit", "88.00"),
+        ("90.4", "expense", "debit", "80.00"),
+    ]
+    assert (operating_line["side"], operating_line["amount"], operating_line["cash_activity"]) == (
+        "debit", "264.00", "operating",
+    )
+
+    journal_url = f"/accounting/organizations/{org}/entries"
+    for posting_id, report_lines in ((entry_id, [balance_line, *sales_lines]), (payment, [operating_line])):
+        journal_entry = await api.get(f"{journal_url}/{posting_id}")
+        assert journal_entry.status_code == 200, journal_entry.text
+        journal = journal_entry.json()
+        assert journal["id"] == posting_id
+        for report_line in report_lines:
+            stored_line, = [line for line in journal["lines"] if line["id"] == report_line["line_id"]]
+            assert report_line["source"] == journal["source"]
+            assert report_line["date"] == journal["posting_date"]
+            assert report_line["account"] == stored_line["account_code"]
+            for field in ("side", "amount", "dimensions"):
+                assert report_line[field] == stored_line[field]
+        settlement_line, = [line for line in journal["lines"] if line["account_code"] == "62"]
+        assert settlement_line["dimensions"]["settlement_document"] == f"sales:document:{second_id}"
+
+    shipment_package = await api.get(f"{journal_url}/{entry_id}/shipment-package")
+    assert shipment_package.status_code == 200, shipment_package.text
+    journal_package = shipment_package.json()
+    assert journal_package["anchor_entry_id"] == entry_id
+    assert journal_package["act_digest"] == act.json()["digest"]
+    assert journal_package["snapshot"]["act"]["act_id"] == act.json()["act_id"]
+    assert journal_package["snapshot"]["act"]["snapshot"]["document_id"] == second_id
+    assert await _issued_snapshot(factory, first) == first_original
+    _, _, after_close_reserve = await _preview(api, first, "wms")
+    assert after_close_reserve["reservation_digest"] == first_reserve["reservation_digest"]
+    assert after_close_reserve["remaining_digest"] == first_reserve["remaining_digest"]
+    reopened_invoice = await api.get(invoice_original_url)
+    assert reopened_invoice.status_code == 200, reopened_invoice.text
+    assert reopened_invoice.headers["etag"] == invoice_original.headers["etag"]
+    assert reopened_invoice.content == invoice_original.content
+    closed_profit = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit",
+        params={"start": day, "end": day, "deal_id": deal})
+    assert closed_profit.status_code == 200, closed_profit.text
+    assert closed_profit.json()["rows"] == [row]
+    _actor(api, second, "document")
+    reopened_sheet = await api.get(print_url, params=print_identity)
+    assert reopened_sheet.status_code == 200, reopened_sheet.text
+    assert reopened_sheet.content == before_close_sheet.content
+    assert (await api.get(handoff_stock, headers=stock_headers["printer"])).status_code == 409
