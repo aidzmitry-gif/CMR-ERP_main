@@ -641,7 +641,11 @@ describe("G03 document readiness", () => {
     const draft = { ...issuedInvoice, id: 7, kind: "contract", number: "Draft7", status: "draft", original_state: "draft", draft_edit_token: "a".repeat(64) };
     const approval = { ...draft, id: 8, number: "Approval8", status: "pending_approval", can_decide: true };
     let fail!: (error: Error) => void;
-    mock(api.fetchDocuments).mockResolvedValueOnce([draft, approval]).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; })).mockResolvedValue([]);
+    let finishRetry!: () => void;
+    mock(api.fetchDocuments).mockResolvedValueOnce([draft, approval])
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishRetry = () => resolve([]); }))
+      .mockResolvedValue([]);
     mock(api.decideDocument).mockResolvedValue(true);
     vi.mocked(fetch).mockResolvedValue(Response.json({ document_id: 7, items: [], next_before_id: null }));
     render(<DealDocuments dealId="1" />); await screen.findByText("Договор · Draft7");
@@ -655,7 +659,12 @@ describe("G03 document readiness", () => {
     fireEvent.click(screen.getByText("Повторить загрузку документов"));
     await waitFor(() => expect(api.fetchDocuments).toHaveBeenCalledTimes(3));
     expect(screen.getByRole("textbox", { name: "Условия оплаты" })).toHaveValue("  Мой черновик  ");
-    fireEvent.click(screen.getByRole("button", { name: "Сверить документ" }));
+    expect(screen.getByRole("button", { name: "Сверить документ" })).toBeDisabled();
+    await act(async () => { finishRetry(); });
+    expect(screen.getByRole("textbox", { name: "Условия оплаты" })).toHaveValue("  Мой черновик  ");
+    const reconcile = screen.getByRole("button", { name: "Сверить документ" });
+    expect(reconcile).toBeEnabled();
+    fireEvent.click(reconcile);
     await waitFor(() => expect(api.fetchDocuments).toHaveBeenCalledTimes(4));
     expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === "PATCH")).toEqual([]);
     expect(api.decideDocument).toHaveBeenCalledTimes(1);
