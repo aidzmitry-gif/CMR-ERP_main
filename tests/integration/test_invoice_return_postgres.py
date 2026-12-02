@@ -5,14 +5,27 @@ from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import func, select
 
+from core.domain.models import User
 from modules.accounting import shipment_auto_post
-from modules.accounting.models import AccessGrant, Entry, Line, ShipmentAccountingReceipt
+from modules.accounting.models import (
+    AccessGrant,
+    BankImportReceipt,
+    Entry,
+    Line,
+    ShipmentAccountingReceipt,
+)
 from modules.accounting.shipment_return_posting import ShipmentReturnAccountingReceipt
-from modules.sales.models import ContractTemplate
+from modules.finance.models import BankTransaction
+from modules.hr.models import Employee
+from modules.sales.models import ContractTemplate, Deal
 from modules.wms.models import StockMovement
+from tests.accounting.test_bank_import import command as bank_import_command
+from tests.accounting.test_bank_import import map_source
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
+from tests.accounting.test_trade_settlement_report import bank
 from tests.integration._invoice_issue_quarter import (
     _actor,
     _issued_snapshot,
@@ -174,3 +187,398 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before + 1
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == stock_before + 1
+
+
+async def _r998_prepare(api, factory):
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    arrival = date(2026, 9, 2)
+    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat())
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    invoice = await _issued_snapshot(factory, world)
+    core = api._transport.app.state.core
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+
+    seller_username = "r998-seller-" + uuid4().hex[:8]
+    other_username = "r998-other-" + uuid4().hex[:8]
+    contract_code = "r998-return-" + uuid4().hex[:8]
+    async with factory.begin() as session:
+        session.add(ContractTemplate(
+            code=contract_code, name="Synthetic R998 return contract",
+            body="<p>{{number}}</p><p>{{total}}</p>",
+        ))
+        deal = await session.get(Deal, world["ids"]["deal"])
+        deal.counterparty_id = invoice["buyer"]["counterparty_id"]
+        for username in (seller_username, other_username):
+            employee = Employee(full_name=username, status="active")
+            session.add(employee)
+            await session.flush()
+            session.add_all([
+                User(
+                    username=username, full_name=username, employee_id=employee.id, role="sales",
+                    deal_visibility="own", status="active",
+                ),
+                AccessGrant(organization_id=org, subject=username, role="reader"),
+            ])
+            if username == seller_username:
+                deal.owner_id = employee.id
+
+    contract = await api.post(f"/sales/deals/{world['ids']['deal']}/contract", json={
+        "template_code": contract_code,
+    })
+    assert contract.status_code == 201, contract.text
+    decision = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert decision.status_code == 200, decision.text
+    package = await api.post(f"/sales/deals/{world['ids']['deal']}/send-package", json={
+        "invoice_id": world["document_id"], "contract_id": contract.json()["id"],
+    })
+    assert package.status_code == 200 and not package.json()["sent"], package.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(
+        api, factory, org, auto_shipments=True, inventory_method="fifo", return_credit_account="62.2",
+    )
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=arrival)
+    acts = []
+    for _ in range(2):
+        endpoint, issue = await _one_native_partial(api, world)
+        issued = await api.post(endpoint, json={**issue, "operation_date": today.isoformat()})
+        assert issued.status_code == 201, issued.text
+        acts.append(issued.json())
+        await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE])
+
+    _actor(api, world, "accounting")
+    async with factory.begin() as session:
+        grant = await session.scalar(select(AccessGrant).where(
+            AccessGrant.organization_id == org, AccessGrant.subject == world["accountant_username"],
+        ))
+        grant.role = "chief"
+    shipment_path = f"/accounting/organizations/{org}/shipments/{acts[0]['source_key']}"
+    basis = await api.get(shipment_path + "/return-basis")
+    assert basis.status_code == 200 and basis.json()["act_digest"] == acts[0]["digest"], basis.text
+    coverage = [
+        {
+            "line_source": lot["line_source"], "lot": lot["lot"],
+            "receipt_line_id": lot["receipt_line_id"], "confirmed_return_quantity": "0",
+        }
+        for line in basis.json()["lines"] for lot in line["lots"]
+    ]
+    history = await api.get(shipment_path + "/return-reconciliation")
+    assert history.status_code == 200, history.text
+    attestation = await api.post(shipment_path + "/return-reconciliation", json={
+        "request_key": str(uuid4()),
+        "expected_previous_record_id": history.json()["latest_recorded_record_id"],
+        "act_digest": acts[0]["digest"], "cutoff_date": today.isoformat(),
+        "attestation_reason": "Synthetic zero returns before R998 acceptance",
+        "evidence_refs": ["test:r998-zero-return-baseline"], "lots": coverage,
+    })
+    assert attestation.status_code == 201, attestation.text
+    baseline = attestation.json()["record"]
+    assert all(row["confirmed_return_quantity"] == "0" for row in baseline["lots"])
+    async with factory.begin() as session:
+        grant = await session.scalar(select(AccessGrant).where(
+            AccessGrant.organization_id == org, AccessGrant.subject == world["accountant_username"],
+        ))
+        grant.role = "accountant"
+
+    _actor(api, world, "wms")
+    intake_basis = await api.get(f"/wms/organizations/{org}/shipments/{acts[0]['source_key']}/return-intake-basis")
+    assert intake_basis.status_code == 200 and intake_basis.json()["post_eligible"], intake_basis.text
+    return {
+        "api": api, "factory": factory, "world": world, "org": org, "today": today,
+        "policy_id": policy_id, "acts": acts, "baseline": baseline,
+        "selected_lot": intake_basis.json()["lots"][0], "shipment_path": shipment_path,
+        "seller_headers": {"X-User": seller_username, "X-User-Roles": "sales"},
+        "other_seller_headers": {"X-User": other_username, "X-User-Roles": "sales"},
+        "invoice_path": f"/sales/organizations/{org}/invoices/{world['document_id']}",
+        "progress_path": (
+            f"/sales/organizations/{org}/deals/{world['ids']['deal']}"
+            f"/document-register/{world['document_id']}/shipment-progress"
+        ),
+        "latest_intake_id": None,
+    }
+
+
+async def _r998_receive_return(context, quantity):
+    api, world = context["api"], context["world"]
+    _actor(api, world, "wms")
+    lot = context["selected_lot"]
+    intake_path = f"/wms/organizations/{context['org']}/shipments/{context['acts'][0]['source_key']}/return-intakes"
+    intake_key = str(uuid4())
+    intake = await api.post(intake_path, json={
+        "request_key": intake_key, "expected_previous_intake_id": context["latest_intake_id"],
+        "warehouse_id": lot["warehouse_id"], "act_digest": context["acts"][0]["digest"],
+        "custody_reference": f"Synthetic R998 return {intake_key}",
+        "evidence_refs": [f"test:return-tag:{intake_key}"],
+        "baseline_record_id": context["baseline"]["record_id"],
+        "baseline_record_digest": context["baseline"]["record_digest"],
+        "lots": [{key: lot[key] for key in ("line_source", "lot", "receipt_line_id")}
+                  | {"accepted_quantity": quantity}],
+    })
+    assert intake.status_code == 201, intake.text
+    context["latest_intake_id"] = intake.json()["receipt"]["receipt_id"]
+    quality_path = f"{intake_path}/{intake_key}/quality"
+    pending = await api.get(quality_path)
+    assert pending.status_code == 200, pending.text
+    line = pending.json()["lines"][0]
+    quality = await api.post(quality_path, json={
+        "request_key": str(uuid4()), "warehouse_id": lot["warehouse_id"],
+        "expected_intake_digest": intake.json()["receipt"]["record_digest"],
+        "expected_state": "pending", "decision_reason": "Synthetic R998 return quality check",
+        "evidence_refs": [f"test:return-quality:{intake_key}"],
+        "lines": [{
+            "intake_line_id": line["intake_line_id"], "line_source": line["line_source"],
+            "lot": line["lot"], "receipt_line_id": line["receipt_line_id"],
+            "source_movement_id": line["source_movement_id"], "expected_quantity": line["expected_quantity"],
+            "ready_for_available_stock_quantity": line["expected_quantity"],
+            "rework_quantity": "0", "return_to_supplier_quantity": "0", "writeoff_quantity": "0",
+        }],
+    })
+    assert quality.status_code == 201, quality.text
+    assert quality.json()["stock_effect"] is False and quality.json()["accounting_effect"] is False
+    _actor(api, world, "accounting")
+    return {
+        "path": context["shipment_path"] + f"/return-intakes/{intake_key}/accounting",
+        "body": {"request_key": str(uuid4()), "posting_date": context["today"].isoformat()},
+    }
+
+
+async def _r998_post_return(context, prepared):
+    api = context["api"]
+    preview = await api.post(prepared["path"] + "/preview", json=prepared["body"])
+    assert preview.status_code == 200, preview.text
+    plan = preview.json()
+    command = {**prepared["body"], "expected_basis_digest": plan["basis_digest"]}
+    posted = await api.post(prepared["path"] + "/confirm", json=command)
+    assert posted.status_code == 201 and posted.json()["replayed"] is False, posted.text
+    replay = await api.post(prepared["path"] + "/confirm", json=command)
+    assert replay.status_code == 201 and replay.json()["replayed"] is True, replay.text
+    assert replay.json()["receipt"] == {**posted.json()["receipt"], "replayed": True}
+    return plan, posted.json()["receipt"]
+
+
+async def _r998_pay_invoice(context, receivable):
+    api, org = context["api"], context["org"]
+    dimensions = {key: receivable[key] for key in ("counterparty", "contract", "settlement_document")}
+    remaining = Decimal("60.00")
+    received = Decimal(receivable["amount_byn"]) - remaining
+    assert received == Decimal("900.00")
+    payment_ids = []
+    for amount in (Decimal("10.00"), received - Decimal("10.00")):
+        entry_id = await bank(
+            api, (org, context["policy_id"]), receivable["settlement_document"],
+            source=f"synthetic-r998-invoice-receipt:{uuid4()}", day=context["today"].isoformat(),
+            amount=f"{amount:.2f}", account=receivable["account"], dimensions=dimensions,
+        )
+        allocated = await api.post(context["invoice_path"] + "/settlements", json={
+            "bank_entry_id": entry_id, "source_key": f"synthetic-r998-settlement:{entry_id}",
+            "amount": f"{amount:.2f}", "evidence": "Synthetic exact invoice receipt allocation",
+        }, headers={"X-User": "issuer", "X-User-Roles": "director"})
+        assert allocated.status_code == 201, allocated.text
+        payment_ids.append(entry_id)
+    summary = await api.get(context["invoice_path"] + "/payment-summary", headers=context["seller_headers"])
+    assert summary.status_code == 200 and summary.json()["status"] == "confirmed", summary.text
+    assert Decimal(summary.json()["net_received"]) == received
+    receivable_read = await api.get(context["invoice_path"] + "/posted-receivable", headers=context["seller_headers"])
+    assert receivable_read.status_code == 200 and receivable_read.json()["amount"] == "60.00", receivable_read.text
+    denied = await api.get(context["invoice_path"] + "/payment-summary", headers=context["other_seller_headers"])
+    assert denied.status_code == 404, denied.text
+    return payment_ids, summary.json()
+
+
+async def _r998_payout_request(context, returned, amount):
+    api, world = context["api"], context["world"]
+    _actor(api, world, "accounting")
+    path = (
+        f"/accounting/organizations/{context['org']}/customer-return-accounting/"
+        f"{returned['receipt_id']}/payout-requests"
+    )
+    request = await api.post(path, json={
+        "request_key": str(uuid4()), "amount": f"{amount:.2f}",
+        "reason": "Synthetic accepted return payout",
+    })
+    assert request.status_code == 201 and request.json()["state"] == "pending", request.text
+    assert request.json()["amount_byn"] == f"{amount:.2f}"
+    decision = {
+        "decision": "approved", "reason": "Director reviewed the verified return",
+        "expected_request_digest": request.json()["request_digest"],
+    }
+    self_approval = await api.post(f"{path}/{request.json()['id']}/decision", json=decision)
+    assert self_approval.status_code == 403, self_approval.text
+    return path, request.json(), decision
+
+
+async def _r998_approve_payout(api, request):
+    path, saved, decision = request
+    headers = {"X-User": "issuer", "X-User-Roles": "director"}
+    approved = await api.post(f"{path}/{saved['id']}/decision", json=decision, headers=headers)
+    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
+    replay = await api.post(f"{path}/{saved['id']}/decision", json=decision, headers=headers)
+    assert replay.status_code == 200 and replay.json() == approved.json(), replay.text
+
+
+async def _r998_bank_statement(context, returned, amount, *, map_account=False):
+    api, org = context["api"], context["org"]
+    credit = returned["return_credit"]
+    dimensions = {key: credit["dimensions"][key] for key in ("counterparty", "contract", "settlement_document")}
+    source = await api.post(f"/accounting/organizations/{org}/bank-statement/sources", json={
+        "evidence": "Synthetic R998 bank statement line",
+        "line": {
+            "provider": "synthetic-r998-bank", "account_code": "synthetic-r998-current",
+            "external_id": str(uuid4()), "direction": "payment",
+            "operation_date": context["today"].isoformat(), "amount": f"{amount:.2f}",
+            "currency": "BYN", "counterparty_name": dimensions["counterparty"],
+            "purpose": "Payment for a verified customer return", "source_kind": "file",
+            "source_reference": "synthetic-r998-statement.csv",
+        },
+    }, headers={"X-User": "issuer", "X-User-Roles": "director"})
+    assert source.status_code == 201, source.text
+    source = source.json()
+    if map_account:
+        async with context["factory"]() as session:
+            transaction = await session.get(BankTransaction, source["source_transaction_id"])
+            await map_source(session, org, transaction)
+    command = bank_import_command(
+        (org, context["policy_id"]), source["source_digest"],
+        source_transaction_id=source["source_transaction_id"], bank_account="51",
+        settlement_account=credit["account"], bank_dimensions={}, settlement_dimensions=dimensions,
+        posting_date=context["today"].isoformat(),
+    )
+    return command
+
+
+async def _r998_import_payout(context, command, returned, request_id, amount, expected_remaining):
+    api, org = context["api"], context["org"]
+    root = f"/accounting/organizations/{org}"
+    headers = {"X-User": context["world"]["accountant_username"], "X-User-Roles": "accountant"}
+    preview = await api.post(root + "/bank-import/preview", json=command, headers=headers)
+    assert preview.status_code == 200, preview.text
+    payout = preview.json()["return_payout"]
+    assert payout["return_receipt_id"] == returned["receipt_id"]
+    assert payout["approval"]["request_id"] == request_id
+    assert payout["amount_byn"] == f"{amount:.2f}"
+    assert payout["after_byn"] == f"{expected_remaining:.2f}"
+    confirmation = {**command, "basis_digest": preview.json()["basis_digest"], "digest": preview.json()["digest"]}
+    async with context["factory"]() as session:
+        receipts_before = await session.scalar(select(func.count()).select_from(BankImportReceipt))
+        entries_before = await session.scalar(select(func.count()).select_from(Entry))
+    posted = await api.post(root + "/bank-import/confirm", json=confirmation, headers=headers)
+    assert posted.status_code == 201, posted.text
+    assert posted.json()["snapshot"]["return_payout"] == payout
+    replay = await api.post(root + "/bank-import/confirm", json=confirmation, headers=headers)
+    assert replay.status_code == 201 and replay.json() == posted.json(), replay.text
+    async with context["factory"]() as session:
+        assert await session.scalar(select(func.count()).select_from(BankImportReceipt)) == receipts_before + 1
+        assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before + 1
+        receipt = await session.scalar(select(BankImportReceipt).where(BankImportReceipt.entry_id == posted.json()["entry_id"]))
+        assert receipt is not None
+    return posted.json()["entry_id"]
+
+
+@pytest.mark.asyncio
+async def test_return_credit_fully_offsets_debt_without_cash_payout(issuance_pg):  # noqa: F811
+    api, factory = issuance_pg
+    context = await _r998_prepare(api, factory)
+    before_summary = await api.get(context["invoice_path"] + "/payment-summary", headers=context["seller_headers"])
+    assert before_summary.status_code == 200, before_summary.text
+    cash_lines = select(Line.id).join(Entry, Line.entry_id == Entry.id).where(
+        Entry.organization_id == context["org"], Line.cash.is_(True),
+    ).order_by(Line.id)
+    async with factory() as session:
+        before_cash = (await session.scalars(cash_lines)).all()
+
+    prepared = await _r998_receive_return(context, "2.00")
+    plan, saved = await _r998_post_return(context, prepared)
+    assert Decimal(saved["totals"]["gross_byn"]) == Decimal("240.00")
+    assert "return_credit" not in saved
+    assert Decimal(saved["receivable"]["amount_byn"]) - Decimal(saved["receivable"]["after_posting_byn"]) == Decimal("240.00")
+    assert plan["refund_created"] is False
+
+    progress = await api.get(context["progress_path"], headers=context["seller_headers"])
+    assert progress.status_code == 200, progress.text
+    amounts = progress.json()["byn_amounts"]
+    assert amounts["returns"] == {"status": "confirmed", "due": "0.00", "paid": "0.00", "sources": []}
+    assert Decimal(saved["receivable"]["amount_byn"]) - Decimal(amounts["issued_debt"]) == Decimal("240.00")
+    after_summary = await api.get(context["invoice_path"] + "/payment-summary", headers=context["seller_headers"])
+    assert after_summary.status_code == 200 and after_summary.json() == before_summary.json(), after_summary.text
+    async with factory() as session:
+        assert (await session.scalars(cash_lines)).all() == before_cash
+    denied = await api.get(context["progress_path"], headers=context["other_seller_headers"])
+    assert denied.status_code == 404, denied.text
+
+
+@pytest.mark.asyncio
+async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuance_pg):  # noqa: F811
+    api, factory = issuance_pg
+    context = await _r998_prepare(api, factory)
+    first_intake = await _r998_receive_return(context, "2.00")
+    before_payment = await api.post(first_intake["path"] + "/preview", json=first_intake["body"])
+    assert before_payment.status_code == 200, before_payment.text
+    assert before_payment.json()["receivable"]["amount_byn"] == "960.00"
+    payment_ids, cash_before_returns = await _r998_pay_invoice(context, before_payment.json()["receivable"])
+    assert len(set(payment_ids)) == 2
+
+    first_plan, first_return = await _r998_post_return(context, first_intake)
+    assert first_plan["receivable"]["amount_byn"] == "60.00"
+    assert first_return["return_credit"]["amount_byn"] == "180.00"
+    assert first_return["return_credit"]["applied_to_debt_byn"] == "60.00"
+    assert Decimal(first_plan["totals"]["gross_byn"]) == Decimal("240.00")
+
+    first_request = await _r998_payout_request(context, first_return, Decimal("180.00"))
+    first_statement = await _r998_bank_statement(context, first_return, Decimal("100.00"), map_account=True)
+    accounting_headers = {
+        "X-User": context["world"]["accountant_username"], "X-User-Roles": "accountant",
+    }
+    blocked = await api.post(
+        f"/accounting/organizations/{context['org']}/bank-import/preview",
+        json=first_statement, headers=accounting_headers,
+    )
+    assert blocked.status_code == 422 and "одобрение директора" in blocked.text, blocked.text
+    await _r998_approve_payout(api, first_request)
+    payout_entries = [await _r998_import_payout(
+        context, first_statement, first_return, first_request[1]["id"], Decimal("100.00"), Decimal("80.00"),
+    )]
+
+    second_statement = await _r998_bank_statement(context, first_return, Decimal("80.00"))
+    payout_entries.append(await _r998_import_payout(
+        context, second_statement, first_return, first_request[1]["id"], Decimal("80.00"), Decimal("0.00"),
+    ))
+
+    second_intake = await _r998_receive_return(context, "1.00")
+    second_plan, second_return = await _r998_post_return(context, second_intake)
+    assert second_plan["return_credit"]["applied_to_debt_byn"] == "0.00"
+    assert second_return["return_credit"]["amount_byn"] == "120.00"
+    assert first_return["return_credit"]["dimensions"]["settlement_document"] != (
+        second_return["return_credit"]["dimensions"]["settlement_document"]
+    )
+    second_request = await _r998_payout_request(context, second_return, Decimal("120.00"))
+    third_statement = await _r998_bank_statement(context, second_return, Decimal("120.00"))
+    blocked = await api.post(
+        f"/accounting/organizations/{context['org']}/bank-import/preview",
+        json=third_statement, headers=accounting_headers,
+    )
+    assert blocked.status_code == 422 and "одобрение директора" in blocked.text, blocked.text
+    await _r998_approve_payout(api, second_request)
+    payout_entries.append(await _r998_import_payout(
+        context, third_statement, second_return, second_request[1]["id"], Decimal("120.00"), Decimal("0.00"),
+    ))
+    assert len(set(payout_entries)) == 3
+
+    summary = await api.get(context["invoice_path"] + "/payment-summary", headers=context["seller_headers"])
+    assert summary.status_code == 200 and summary.json() == cash_before_returns, summary.text
+    receivable = await api.get(context["invoice_path"] + "/posted-receivable", headers=context["seller_headers"])
+    assert receivable.status_code == 200 and receivable.json()["amount"] == "0.00", receivable.text
+    progress = await api.get(context["progress_path"], headers=context["seller_headers"])
+    assert progress.status_code == 200, progress.text
+    returns = progress.json()["byn_amounts"]["returns"]
+    assert (returns["status"], returns["paid"], returns["due"]) == ("confirmed", "300.00", "0.00")
+    assert returns["sources"] == [
+        {"entry_id": entry_id, "act_id": context["acts"][0]["act_id"]}
+        for entry_id in sorted(payout_entries)
+    ]
+    denied = await api.get(context["invoice_path"] + "/payment-summary", headers=context["other_seller_headers"])
+    assert denied.status_code == 404, denied.text
+    denied = await api.get(context["progress_path"], headers=context["other_seller_headers"])
+    assert denied.status_code == 404, denied.text
