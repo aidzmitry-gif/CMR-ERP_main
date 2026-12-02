@@ -23,6 +23,17 @@ def _card_key(row: dict) -> tuple[int, int]:
     return row["entityType"], row["cardId"]
 
 
+def _positive_source_id(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
 def _activity_deadline(activity: dict) -> datetime | None:
     value = activity["DEADLINE"]
     if not value or value.startswith("9999-"):
@@ -87,9 +98,45 @@ def prepare_bitrix_open_cutover(
             "Capture contains an invalid or closed card",
         )
         card_rows.update(((kind, card_id), row) for card_id, row in indexed.items())
+    owner_rows = cards["owners"]
+    _require(isinstance(owner_rows, list), "Source owner directory is invalid")
+    source_owner_ids = {
+        owner_id
+        for owner in owner_rows
+        if isinstance(owner, dict)
+        if (owner_id := _positive_source_id(owner.get("ID"))) is not None
+    }
     access_rows = _index(readiness["cards"], _card_key, "readiness card")
     next_rows = _index(crm_activities["nextDraftByCard"], _card_key, "next activity card")
     _require(card_rows.keys() == access_rows.keys() == next_rows.keys(), "Card scope differs")
+    missing_owner_ids = set()
+    cards_missing_source_owner = 0
+    cards_without_assignment = 0
+    cards_with_invalid_assignment = 0
+    cards_without_erp_owner_mapping = 0
+    for key, row in card_rows.items():
+        raw_assigned_id = row.get("assignedById")
+        if raw_assigned_id is None or raw_assigned_id == "" or raw_assigned_id == "0" or (
+            type(raw_assigned_id) is int and raw_assigned_id == 0
+        ):
+            cards_without_assignment += 1
+        else:
+            assigned_id = _positive_source_id(raw_assigned_id)
+            if assigned_id is None:
+                cards_with_invalid_assignment += 1
+            elif assigned_id not in source_owner_ids:
+                missing_owner_ids.add(assigned_id)
+                cards_missing_source_owner += 1
+        approval = access_rows[key]
+        if _positive_source_id(approval.get("erpUserId")) is None:
+            cards_without_erp_owner_mapping += 1
+    owner_diagnostics = {
+        "missingAssignedOwnerIds": sorted(missing_owner_ids),
+        "activeCardsWithMissingAssignedOwner": cards_missing_source_owner,
+        "activeCardsWithoutAssignment": cards_without_assignment,
+        "activeCardsWithInvalidAssignmentId": cards_with_invalid_assignment,
+        "activeCardsWithoutErpOwnerMapping": cards_without_erp_owner_mapping,
+    }
     _require(
         (len(cards["leads"]), len(cards["deals"]))
         == (cards["summary"]["sourceLeadCount"], cards["summary"]["sourceDealCount"]),
@@ -251,6 +298,7 @@ def prepare_bitrix_open_cutover(
         "format": 1,
         "capturedAt": captured_at,
         "cards": planned_cards,
+        "ownerDiagnostics": owner_diagnostics,
         "legacyLeads": cards["leadsLegacy"],
         "sourceOwners": cards["owners"],
         "stages": stages,

@@ -148,6 +148,54 @@ def test_preserves_typed_cards_multiple_contacts_and_shared_task(capture):
 
 
 @pytest.mark.parametrize(
+    ("owner_rows", "lead_assignment", "expected"),
+    [
+        ([{"ID": "22"}], 22, {
+            "missingAssignedOwnerIds": [],
+            "activeCardsWithMissingAssignedOwner": 0,
+            "activeCardsWithoutAssignment": 0,
+            "activeCardsWithInvalidAssignmentId": 0,
+            "activeCardsWithoutErpOwnerMapping": 2,
+        }),
+        ([], 22, {
+            "missingAssignedOwnerIds": [22],
+            "activeCardsWithMissingAssignedOwner": 2,
+            "activeCardsWithoutAssignment": 0,
+            "activeCardsWithInvalidAssignmentId": 0,
+            "activeCardsWithoutErpOwnerMapping": 2,
+        }),
+        ([], None, {
+            "missingAssignedOwnerIds": [22],
+            "activeCardsWithMissingAssignedOwner": 1,
+            "activeCardsWithoutAssignment": 1,
+            "activeCardsWithInvalidAssignmentId": 0,
+            "activeCardsWithoutErpOwnerMapping": 2,
+        }),
+        ([{"ID": "22"}, {"ID": 22}, {"NAME": "Owner row without ID"}], 22, {
+            "missingAssignedOwnerIds": [],
+            "activeCardsWithMissingAssignedOwner": 0,
+            "activeCardsWithoutAssignment": 0,
+            "activeCardsWithInvalidAssignmentId": 0,
+            "activeCardsWithoutErpOwnerMapping": 2,
+        }),
+    ],
+)
+def test_reports_owner_directory_coverage_without_blocking_rehearsal(
+    capture, owner_rows, lead_assignment, expected,
+):
+    capture["cards"]["owners"] = owner_rows
+    capture["cards"]["leads"][0]["assignedById"] = lead_assignment
+    capture["readiness"]["cards"][0]["sourceOwnerId"] = lead_assignment
+
+    batch = prepare_bitrix_open_cutover(**capture)
+
+    assert batch["ownerDiagnostics"] == expected
+    assert batch["sourceOwners"] == owner_rows
+    assert [(card["entityType"], card["source"]["id"]) for card in batch["cards"]] == [(1, 8), (2, 8)]
+    assert batch["cards"][0]["source"]["assignedById"] == lead_assignment
+
+
+@pytest.mark.parametrize(
     ("source", "field", "mutation", "error"),
     [
         ("directory", "contactLinks", lambda rows: rows + rows[:1], "Duplicate card-contact link"),
