@@ -2097,3 +2097,500 @@ async def test_plan_sources_invalid_month_422(api):
         "/sales/plan-items", params={"owner_id": 1, "period_key": "not-a-month"}, json=[]
     )
     assert bad_put.status_code == 422
+
+
+@pytest_asyncio.fixture
+async def _transition_actor(session, api):
+    from core.domain.models import User
+
+    session.add(User(username="transition-actor", full_name="Synthetic transition actor",
+                     role="director", status="active"))
+    await session.commit()
+    api.headers["X-User"] = "transition-actor"
+
+
+def _expected_transition(deal):
+    return {"version": 1, "funnel": deal["funnel"], "stage": deal["stage"],
+            "next_step": deal["next_step"], "next_step_at": deal["next_step_at"]}
+
+
+async def test_stage_history_own_field_audit_only_shows_stages_for_current_organization(api, session, monkeypatch):
+    from sqlalchemy import update
+
+    from core.domain.models import AuditLog
+    from modules.accounting.models import Organization
+    from modules.sales import routes
+    from modules.sales.accounting_ownership import DealOwnership
+    from modules.sales.models import Deal, Stage
+    from tests.test_crm_client_contacts import FOREIGN, OWN, setup_client
+
+    client_id = await setup_client(api, session)
+    created = await api.post("/sales/deals", headers=OWN, json={
+        "number": "H-OWN-ORG", "title": "Synthetic", "counterparty": "Synthetic", "crm_client_id": client_id,
+    })
+    assert created.status_code == 201, created.text
+    deal_id = created.json()["id"]
+    current = Organization(name="Synthetic current seller book", unp="900000011")
+    previous = Organization(name="Synthetic previous seller book", unp="900000012")
+    session.add_all([current, previous])
+    await session.flush()
+    session.add(DealOwnership(deal_id=deal_id, organization_id=current.id, snapshot={},
+                              evidence="Synthetic audit scope", actor="test"))
+    session.add(Stage(code="archived_test_step", title="Архивная стадия клиента", is_active=False))
+    stage_change = {"before": "rp_request", "after": "archived_test_step"}
+    for org_id, event_id, change in [
+        (current.id, 1, stage_change),
+        (previous.id, 2, {"before": "new", "after": "qual"}),
+        (None, 3, {"before": "tn_announced", "after": "tn_submitted"}),
+    ]:
+        session.add(AuditLog(actor=f"stage-{event_id}", action="sales.deal.fields_updated", entity_ref=f"deal:{deal_id}",
+                             detail={"deal_number": "H-OWN-ORG", "organization_id": org_id,
+                                     "board_stage_event_id": event_id,
+                                     "changes": {"stage": change, "next_step": {"before": None, "after": "Private"}}}))
+    await session.commit()
+
+    url = f"/sales/deals/{deal_id}/field-history"
+    history = await api.get(url, headers=OWN)
+    assert history.status_code == 200, history.text
+    (entry,) = history.json()["items"]
+    assert entry["organization_id"] == current.id and entry["actor"] == "stage-1"
+    assert entry["changes"] == {"stage": stage_change}
+    assert history.json()["stage_titles"] == {"rp_request": "Запрос повтор", "archived_test_step": "Архивная стадия клиента"}
+    assert "stage_changed_at" not in entry
+    assert (await api.get(url, headers=FOREIGN)).status_code == 404
+
+    visible = routes.visible_deal_or_404
+
+    async def reassign_after_check(request_session, checked_deal_id, access):
+        deal = await visible(request_session, checked_deal_id, access)
+        await request_session.execute(update(Deal).where(Deal.id == checked_deal_id).values(owner_id=652))
+        await request_session.commit()
+        return deal
+
+    monkeypatch.setattr(routes, "visible_deal_or_404", reassign_after_check)
+    raced = await api.get(url, headers=OWN)
+    assert raced.status_code == 200 and raced.json()["items"] == [] and raced.json()["stage_titles"] == {}
+
+
+async def test_stage_undo_records_a_reason_and_replays_without_reverting_a_newer_move(
+    api, _deals_v2_parties, _transition_actor,
+):
+    deal = await _new_deal(api, "H-UNDO-REPLAY", stage="new")
+    url = f"/sales/deals/{deal['id']}"
+    history = f"{url}/history"
+    preview_path = f"{url}/stage-undo-context"
+    initial = await api.get(preview_path)
+    assert initial.status_code == 200 and initial.json() == {"deal_id": deal["id"], "candidate": None}
+    moved = await api.patch(url, json={"stage": "qual", "expected_transition": _expected_transition(deal)})
+    assert moved.status_code == 200, moved.text
+    move = moved.json()
+    before = (await api.get(history)).json()
+    assert before[-1]["id"] == move["stage_event_id"]
+    assert before[-1]["from_stage"] == "new"
+    preview = await api.get(preview_path)
+    assert preview.status_code == 200 and preview.headers["Cache-Control"] == "private, no-store"
+    undo_context = preview.json()["candidate"]
+    assert undo_context["stage_event_id"] == move["stage_event_id"]
+    assert (undo_context["funnel"], undo_context["previous_stage"], undo_context["current_stage"]) == (
+        "new_clients", "new", "qual",
+    )
+    assert undo_context["expected_principal"] == "transition-actor"
+    assert undo_context["previous_stage_title"] and undo_context["current_stage_title"]
+    undo = f"{history}/{move['stage_event_id']}/undo"
+    headers = {"X-Expected-Principal": "transition-actor"}
+    assert (await api.post(undo, json={"reason": "  "}, headers=headers)).status_code == 422
+    assert (await api.post(undo, json={"reason": "Ошибка этапа"},
+                           headers={"X-Expected-Principal": "other"})).status_code == 409
+    assert (await api.get(history)).json() == before
+
+    saved = await api.post(undo, json={"reason": "  Ошибка этапа  "}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    receipt = saved.json()
+    assert receipt["current_stage"] == "new"
+    assert (await api.get(preview_path)).json()["candidate"] is None
+    expected_event = {
+        "from_stage": "qual", "to_stage": "new", "changed_by": "transition-actor",
+        "reverts_stage_event_id": move["stage_event_id"], "undo_reason": "Ошибка этапа",
+    }
+    assert {key: receipt["event"][key] for key in expected_event} == expected_event
+    assert (await api.get(history)).json() == [*before, receipt["event"]]
+    audit = (await api.get(f"{url}/field-history")).json()["items"]
+    assert audit[0]["event_type"] == "sales.deal.stage_undone"
+    assert audit[0]["changes"]["stage"] == {"before": "qual", "after": "new"}
+    assert datetime.fromisoformat(audit[0]["stage_changed_at"]) == datetime.fromisoformat(receipt["event"]["changed_at"]).replace(tzinfo=timezone.utc)
+    assert datetime.fromisoformat(audit[1]["stage_changed_at"]) == datetime.fromisoformat(before[-1]["changed_at"]).replace(tzinfo=timezone.utc)
+    assert (await api.post(undo, json={"reason": "Другая причина"}, headers=headers)).status_code == 409
+
+    new_state = (await api.get(url)).json()
+    assert (new_state["next_step"], new_state["next_step_at"]) == (deal["next_step"], deal["next_step_at"])
+    assert (await api.patch(url, json={"stage": "price_req"})).status_code == 200
+    after_later_move = (await api.get(history)).json()
+    replay = await api.post(undo, json={"reason": "Ошибка этапа"}, headers=headers)
+    assert replay.json() == {**receipt, "current_stage": "price_req"}
+    assert (await api.get(history)).json() == after_later_move
+
+
+async def test_stage_undo_uses_event_identity_when_a_deal_returns_to_the_same_stage(
+    api, _deals_v2_parties, _transition_actor,
+):
+    deal = await _new_deal(api, "H-UNDO-STALE", stage="new")
+    url = f"/sales/deals/{deal['id']}"
+    first = await api.patch(url, json={"stage": "qual", "expected_transition": _expected_transition(deal)})
+    assert first.status_code == 200, first.text
+    assert (await api.patch(url, json={"stage": "price_req"})).status_code == 200
+    assert (await api.patch(url, json={"stage": "qual"})).status_code == 200
+    history = (await api.get(f"{url}/history")).json()
+    preview = await api.get(f"{url}/stage-undo-context")
+    assert preview.status_code == 200 and preview.json()["candidate"] is None
+    headers = {"X-Expected-Principal": "transition-actor"}
+    for event_id in (first.json()["stage_event_id"], history[-1]["id"]):
+        response = await api.post(f"{url}/history/{event_id}/undo", json={"reason": "Отмена"}, headers=headers)
+        assert response.status_code == 409, response.text
+    assert (await api.get(f"{url}/history")).json() == history
+    assert (await api.get(url)).json()["stage"] == "qual"
+
+
+async def test_stage_undo_context_hides_closed_and_foreign_deals(api, session):
+    from modules.sales.models import Deal
+    from tests.test_crm_client_contacts import FOREIGN, OWN, setup_client
+
+    client_id = await setup_client(api, session)
+    response = await api.post("/sales/deals", headers=OWN, json={
+        "number": "H-UNDO-VISIBLE", "title": "Synthetic", "counterparty": "Synthetic", "crm_client_id": client_id,
+    })
+    assert response.status_code == 201, response.text
+    deal = response.json()
+    path = f"/sales/deals/{deal['id']}"
+    moved = await api.patch(path, headers=OWN, json={
+        "stage": "price_req", "expected_transition": _expected_transition(deal),
+        "next_step_if_empty": {"text": "Уточнить предложение", "at": "2099-11-22T09:00:00Z"},
+    })
+    assert moved.status_code == 200, moved.text
+    preview_path = path + "/stage-undo-context"
+    preview = await api.get(preview_path, headers=OWN)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["candidate"]["stage_event_id"] == moved.json()["stage_event_id"]
+    hidden = await api.get(preview_path, headers=FOREIGN)
+    assert hidden.status_code == 404 and hidden.headers["Cache-Control"] == "private, no-store"
+
+    stored = await session.get(Deal, deal["id"], populate_existing=True)
+    stored.closed_date = "2026-11-21"
+    await session.commit()
+    closed = await api.get(preview_path, headers=OWN)
+    assert closed.status_code == 200 and closed.json()["candidate"] is None
+
+
+async def test_stage_undo_context_hides_tender_without_submission_history(
+    api, session, _deals_v2_parties, _transition_actor,
+):
+    from modules.sales.models import Deal
+
+    order = await _new_deal(api, "H-UNDO-LEGACY-TENDER", stage="new")
+    legacy = await session.get(Deal, order["id"], populate_existing=True)
+    legacy.funnel, legacy.stage = "tenders", "tn_submitted"
+    await session.commit()
+    path = f"/sales/deals/{order['id']}"
+    current = (await api.get(path)).json()
+    moved = await api.patch(path, json={
+        "stage": "tn_bidding", "expected_transition": _expected_transition(current),
+    })
+    assert moved.status_code == 200, moved.text
+    preview = await api.get(path + "/stage-undo-context")
+    assert preview.status_code == 200 and preview.json()["candidate"] is None
+    rejected = await api.post(f"{path}/history/{moved.json()['stage_event_id']}/undo",
+                              headers={"X-Expected-Principal": "transition-actor"}, json={"reason": "Проверка"})
+    assert rejected.status_code == 422 and rejected.json()["detail"]["missing"] == ["tender_submission"]
+
+
+async def test_stage_only_patch_rejects_missing_current_funnel_columns_without_side_effects(
+    api, session, _deals_v2_parties,
+):
+    from modules.sales.models import Stage
+
+    session.add(Stage(code="rp_request", title="Synthetic repeat stage", funnel="repeat_clients"))
+    await session.commit()
+    deal = await _new_deal(api, "H-STAGE-PARTIAL", stage="new", next_step="Позвонить клиенту")
+    url = f"/sales/deals/{deal['id']}"
+    before = (await api.get(url)).json()
+    history_before = (await api.get(f"{url}/history")).json()
+    audit_before = (await api.get(f"{url}/field-history")).json()
+
+    rejected = await api.patch(url, json={"stage": "qual"})
+    assert rejected.status_code == 422, rejected.text
+    assert (await api.get(url)).json() == before
+    assert (await api.get(f"{url}/history")).json() == history_before
+    assert (await api.get(f"{url}/field-history")).json() == audit_before
+
+
+@pytest.mark.parametrize(("field", "stale_value"), [
+    pytest.param("funnel", "repeat_clients", id="funnel"),
+    pytest.param("stage", "qual", id="stage"),
+    pytest.param("next_step", "Устаревший текст", id="text"),
+    pytest.param("next_step_at", "2026-11-20T10:00:00Z", id="date"),
+])
+async def test_transition_cas_mismatch_returns_409_without_effects(
+    api, _deals_v2_parties, _transition_actor, field, stale_value,
+):
+    deal = await _new_deal(api, "H-CAS-STALE", stage="new")
+    url = f"/sales/deals/{deal['id']}"
+    before = (await api.get(url)).json()
+    history_before = (await api.get(f"{url}/history")).json()
+    audit_before = (await api.get(f"{url}/field-history")).json()
+    stale = _expected_transition(deal)
+    stale[field] = stale_value
+    response = await api.patch(url, json={"stage": "qual", "expected_transition": stale,
+                                   "next_step_if_empty": {"text": "Новый шаг", "at": "2026-11-20T10:00:00Z"}})
+    assert response.status_code == 409, response.text
+    assert (await api.get(url)).json() == before
+    assert (await api.get(f"{url}/history")).json() == history_before
+    assert (await api.get(f"{url}/field-history")).json() == audit_before
+
+
+async def test_transition_auto_step_rolls_back_stage_and_step_on_failure(
+    api, session, monkeypatch, _deals_v2_parties, _transition_actor,
+):
+    from modules.sales.repository import DealRepository
+
+    deal = await _new_deal(api, "H-CAS-ROLLBACK", stage="new")
+    url = f"/sales/deals/{deal['id']}"
+    before = (await api.get(url)).json()
+    history_before = (await api.get(f"{url}/history")).json()
+    audit_before = (await api.get(f"{url}/field-history")).json()
+    original_update = DealRepository.update
+
+    async def fail_after_flush(self, obj, data):
+        await original_update(self, obj, data)
+        raise RuntimeError("Synthetic failure after stage and step flush")
+
+    monkeypatch.setattr(DealRepository, "update", fail_after_flush)
+    with pytest.raises(RuntimeError, match="Synthetic failure"):
+        await api.patch(url, json={"stage": "qual", "expected_transition": _expected_transition(deal),
+                                   "next_step_if_empty": {"text": "Позвонить", "at": "2026-11-20T10:00:00Z"}})
+    assert (await api.get(url)).json() == before
+    assert (await api.get(f"{url}/history")).json() == history_before
+    assert (await api.get(f"{url}/field-history")).json() == audit_before
+
+
+async def test_transition_exact_retry_is_409_without_new_history(api, _deals_v2_parties, _transition_actor):
+    deal = await _new_deal(api, "H-CAS-RETRY", stage="new")
+    url = f"/sales/deals/{deal['id']}"
+    history_before = (await api.get(f"{url}/history")).json()
+    patch = {
+        "stage": "qual", "expected_transition": _expected_transition(deal),
+        "next_step_if_empty": {"text": "Авто", "at": "2026-11-20T10:30:00+03:00"},
+    }
+    first = await api.patch(url, json=patch)
+    assert first.status_code == 200, first.text
+    after = (await api.get(url)).json()
+    history_after = (await api.get(f"{url}/history")).json()
+    audit_after = (await api.get(f"{url}/field-history")).json()
+    assert len(history_after) == len(history_before) + 1
+    retry = await api.patch(url, json=patch)
+    assert retry.status_code == 409, retry.text
+    assert (await api.get(url)).json() == after
+    assert (await api.get(f"{url}/history")).json() == history_after
+    assert (await api.get(f"{url}/field-history")).json() == audit_after
+
+
+@pytest.mark.parametrize(("fields", "expected_step", "expected_at"), [
+    pytest.param({}, "Позвонить клиенту", "2026-11-19T09:00:00", id="omitted"),
+    pytest.param({"next_step": "Согласовать заказ", "next_step_at": "2026-11-20T10:30:00"},
+                 "Согласовать заказ", "2026-11-20T10:30:00", id="explicit"),
+    pytest.param({"next_step": None, "next_step_at": None}, None, None, id="clear"),
+])
+async def test_funnel_stage_patch_preserves_or_explicitly_updates_next_step(
+    api, session, _deals_v2_parties, fields, expected_step, expected_at,
+):
+    from sqlalchemy import select
+
+    from modules.sales.models import Stage
+
+    deal = await _new_deal(
+        api, f"H-FUNNEL-{expected_step or 'CLEAR'}", stage="new",
+        next_step="Позвонить клиенту", next_step_at="2026-11-19T09:00:00",
+    )
+    assert await session.scalar(select(Stage.id).limit(1)) is None
+    url = f"/sales/deals/{deal['id']}"
+    changed = await api.patch(url, json={"funnel": "repeat_clients", "stage": "rp_request", **fields})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["next_step"] == expected_step
+    assert changed.json()["next_step_at"] == expected_at
+
+    stored = await api.get(url)
+    assert stored.status_code == 200, stored.text
+    assert stored.json()["next_step"] == expected_step
+    assert stored.json()["next_step_at"] == expected_at
+
+    history = (await api.get(f"{url}/history")).json()
+    assert [(event["from_stage"], event["to_stage"]) for event in history[-2:]] == [
+        ("new", "new"), ("new", "rp_request"),
+    ]
+    board = (await api.get("/sales/board?funnel=repeat_clients")).json()
+    assert sum(stage["count"] for stage in board["stages"]) == 1
+    audit = (await api.get(f"{url}/field-history")).json()["items"][0]["changes"]
+    assert ("next_step" in audit) == ("next_step" in fields)
+    assert ("next_step_at" in audit) == ("next_step_at" in fields)
+
+
+async def test_cold_start_tender_board_shows_valid_funnel_stage_patch(api, session, _deals_v2_parties):
+    from sqlalchemy import select
+
+    from modules.sales.models import Stage
+
+    deal = await _new_deal(api, "H-COLD-TENDER", stage="new")
+    assert await session.scalar(select(Stage.id).limit(1)) is None
+    changed = await api.patch(f"/sales/deals/{deal['id']}",
+                              json={"funnel": "tenders", "stage": "tn_announced"})
+    assert changed.status_code == 200, changed.text
+    assert (changed.json()["funnel"], changed.json()["stage"]) == ("tenders", "tn_announced")
+    board = (await api.get("/sales/board?funnel=tenders")).json()
+    assert next(stage for stage in board["stages"] if stage["id"] == "tn_announced")["count"] == 1
+
+
+async def test_deal_task_read_rechecks_owner_during_reassignment(api, session, monkeypatch):
+    from sqlalchemy import update
+
+    from modules.sales import routes
+    from modules.sales.models import Deal, DealTask
+    from tests.test_crm_client_contacts import FOREIGN, OWN, setup_client
+
+    client_id = await setup_client(api, session)
+    created = await api.post("/sales/deals", headers=OWN, json={
+        "number": "TASK-TRANSFER-READ", "title": "Synthetic assignment",
+        "counterparty": "Synthetic", "crm_client_id": client_id,
+    })
+    assert created.status_code == 201, created.text
+    deal_id = created.json()["id"]
+    session.add(DealTask(deal_id=deal_id, title="Задача своей сделки"))
+    await session.commit()
+    path = f"/sales/deals/{deal_id}/tasks"
+    assert len((await api.get(path, headers=OWN)).json()) == 1
+    visible = routes.visible_deal_or_404
+
+    async def reassign_after_check(request_session, checked_deal_id, access):
+        deal = await visible(request_session, checked_deal_id, access)
+        await request_session.execute(update(Deal).where(Deal.id == checked_deal_id).values(owner_id=652))
+        await request_session.commit()
+        return deal
+
+    with monkeypatch.context() as during_read:
+        during_read.setattr(routes, "visible_deal_or_404", reassign_after_check)
+        stale_read = await api.get(path, headers=OWN)
+        assert stale_read.status_code == 200 and stale_read.json() == []
+    assert (await api.get(path, headers=OWN)).status_code == 404
+    assert [task["title"] for task in (await api.get(path, headers=FOREIGN)).json()] == ["Задача своей сделки"]
+
+
+async def test_pipeline_reads_use_the_configured_stage_kind(api, session):
+    from modules.sales.models import Deal, Stage
+
+    created = datetime(2025, 1, 1, 12)
+    definitions = [
+        ("won", "normal", 25, 100, 2),
+        ("custom_success_a", "won", 100, 1000, 3),
+        ("custom_success_b", "won", 100, 2000, 5),
+        ("inconsistent_success", "won", 100, 300, -2),
+        ("custom_pause", "cond_lost", 5, 50, 2),
+    ]
+    session.add_all([
+        Stage(code=code, title=code, funnel="new_clients", kind=kind,
+              sort_order=index, probability=probability)
+        for index, (code, kind, probability, _, _) in enumerate(definitions)
+    ])
+    await session.flush()
+    session.add_all([
+        Deal(number=f"PIPE-{code}", title=code, counterparty="Учебный клиент", stage=code,
+             amount=amount, created_at=created, stage_changed_at=created + timedelta(days=days))
+        for code, _, _, amount, days in definitions
+    ])
+    await session.commit()
+
+    analytics = await api.get("/sales/pipeline/analytics")
+    assert analytics.status_code == 200, analytics.text
+    assert analytics.json()["won_count"] == 3
+    assert analytics.json()["cycle_sample_count"] == 2
+    assert analytics.json()["avg_cycle_days"] == 4
+    assert analytics.json()["forecast_weighted"] == 25
+    margin = await api.get("/sales/pipeline/margin-forecast")
+    assert margin.status_code == 200, margin.text
+    assert margin.json()["deals_total"] == 1
+    funnels = await api.get("/sales/funnels")
+    assert funnels.status_code == 200, funnels.text
+    assert {row["code"]: row["active_deals"] for row in funnels.json()}["new_clients"] == 2
+    for query, expected in (("stuck_days=14", {"won"}), ("has_open_task=false", {"won", "custom_pause"})):
+        deals = await api.get(f"/sales/deals?{query}")
+        assert deals.status_code == 200, deals.text
+        assert {row["stage"] for row in deals.json()} == expected
+
+
+async def test_stage_metrics_ignore_same_stage_markers_without_removing_history(
+    api, session, _deals_v2_parties,
+):
+    from modules.sales.models import Deal, DealStageEvent
+
+    local = await _new_deal(api, "SM-LOCAL-MARKER", stage="new")
+    imported = await _new_deal(api, "SM-IMPORT-MARKER", stage="new")
+    for data in (local, imported):
+        deal = await session.get(Deal, data["id"])
+        deal.created_at = datetime(2026, 10, 10, 12)
+        deal.stage = "qual"
+    session.add_all([
+        DealStageEvent(deal_id=local["id"], from_stage="new", to_stage="new",
+                       changed_at=datetime(2026, 10, 13, 12)),
+        DealStageEvent(deal_id=local["id"], from_stage="new", to_stage="qual",
+                       changed_at=datetime(2026, 10, 17, 12)),
+        DealStageEvent(deal_id=imported["id"], source_ref="bitrix:deal-stage:101:1",
+                       from_stage=None, to_stage="new", changed_at=datetime(2026, 10, 11, 12)),
+        DealStageEvent(deal_id=imported["id"], source_ref="bitrix:deal-stage:101:2",
+                       from_stage="new", to_stage="new", changed_at=datetime(2026, 10, 12, 12)),
+        DealStageEvent(deal_id=imported["id"], source_ref="bitrix:deal-stage:101:3",
+                       from_stage="new", to_stage="qual", changed_at=datetime(2026, 10, 18, 12)),
+    ])
+    await session.commit()
+
+    for created, expected in (
+        (local, [("new", "new"), ("new", "qual")]),
+        (imported, [(None, "new"), ("new", "new"), ("new", "qual")]),
+    ):
+        history = await api.get(f"/sales/deals/{created['id']}/history")
+        assert history.status_code == 200, history.text
+        assert [(row["from_stage"], row["to_stage"]) for row in history.json()] == expected
+
+    response = await api.get(
+        "/sales/pipeline/stage-metrics?funnel=new_clients&date_from=2026-10-10&date_to=2026-10-20",
+    )
+    assert response.status_code == 200, response.text
+    by_id = {row["id"]: row for row in response.json()["stages"]}
+    assert by_id["new"]["entered_count"] == 2
+    assert by_id["new"]["completed_count"] == 2
+    assert by_id["new"]["avg_time_days"] == 7.0
+    assert by_id["new"]["conv_next_pct"] == 100
+    assert by_id["qual"]["entered_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_won_snapshot_relay_rollback_does_not_persist_handoff(
+    api, session, _deals_v2_parties,
+):
+    from sqlalchemy import select
+
+    from core.domain.models import OutboxEvent
+    from core.services.eventbus import EventContext
+    from modules.sales.events import on_deal_won_handoff
+
+    deal = await _new_deal(api, "HANDOFF-SNAPSHOT-ROLLBACK", counterparty="Synthetic buyer")
+    won = await api.post(f"/sales/deals/{deal['id']}/win")
+    assert won.status_code == 200, won.text
+    events = (await session.scalars(select(OutboxEvent).where(
+        OutboxEvent.event_type == "sales.deal.won"
+    ).execution_options(populate_existing=True))).all()
+    payload = next(event.payload for event in events if event.payload.get("deal_id") == deal["id"])
+
+    ctx = EventContext(session=session, services=api._transport.app.state.core.services)  # type: ignore[attr-defined]
+    await on_deal_won_handoff(payload, ctx)
+    await session.flush()
+    await session.rollback()
+
+    assert await session.scalar(select(OutboxEvent.id).where(
+        OutboxEvent.event_type == "sales.deal.handoff"
+    )) is None
