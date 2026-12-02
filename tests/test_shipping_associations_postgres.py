@@ -1,8 +1,12 @@
 """Frozen unallocated DDL on a fresh database; no runtime migration allocation."""
 # ruff: noqa: F811 -- pytest imports the shared isolated database fixture
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
@@ -10,37 +14,25 @@ pytestmark = pytest.mark.integration
 
 
 async def test_fresh_database_cleanup_after_schema_setup_failure(monkeypatch):
-    from tests.accounting import test_postgres as fixtures
+    from tests import conftest as fixtures
 
-    real_engine = fixtures.create_async_engine
     allocated = []
-    admin_url = []
 
-    def capture_engine(url, **kwargs):
-        from sqlalchemy.engine import make_url
-
-        parsed = make_url(url)
-        if parsed.database.startswith("acc_test_"):
-            allocated.append(parsed.database)
-        else:
-            admin_url.append(parsed)
-        return real_engine(url, **kwargs)
-
-    def broken_schema(*args, **kwargs):
+    def broken_schema(_command, *, env, **_kwargs):
+        allocated.append(make_url(env["AIOS_DATABASE_URL"]))
         raise RuntimeError("synthetic proposal setup failure")
 
-    monkeypatch.setattr(fixtures, "create_async_engine", capture_engine)
-    monkeypatch.setattr(fixtures.subprocess, "run", broken_schema)
-    generator = fixtures.pg_factory.__wrapped__("head")
+    monkeypatch.setattr(fixtures, "subprocess", SimpleNamespace(run=broken_schema))
     with pytest.raises(RuntimeError, match="synthetic proposal setup failure"):
-        await anext(generator)
-    await generator.aclose()
-    assert len(allocated) == len(admin_url) == 1
-    observer = real_engine(admin_url[0])
+        async with fixtures.accounting_pg_database("head"):
+            pytest.fail("The fixture yielded a database after its migration failed")
+    target, = allocated
+    assert target.database.startswith("acc_test_")
+    observer = create_async_engine(target.set(database="accounting_test"))
     try:
         async with observer.connect() as connection:
             assert await connection.scalar(text("SELECT count(*) FROM pg_database WHERE datname=:name"),
-                                           {"name": allocated[0]}) == 0
+                                           {"name": target.database}) == 0
     finally:
         await observer.dispose()
 
