@@ -23,6 +23,7 @@ from modules.accounting.models import (
 )
 from modules.hr.models import Employee
 from modules.sales.models import ContractTemplate, Deal, DealDocument
+from modules.wms.invoice_shipments import CargoConfirmation
 from modules.wms.models import WarehouseDirectory, WarehouseEmployeeAccess
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.accounting.test_trade_settlement_report import bank
@@ -285,7 +286,61 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
         "source_reference": "Synthetic blank check for the second invoice",
     }, headers=office_headers)
     assert checked.status_code == 201, checked.text
-    confirmation = {"confirmation_id": cargo.json()["confirmation_id"], "confirmation_digest": cargo.json()["digest"]}
+    original_cargo = cargo.json()
+    before_packaging = await _issued_snapshot(factory, second)
+    async with factory() as session:
+        before_stock = await shipment_counts(session)
+        before_entries = await session.scalar(select(func.count()).select_from(Entry))
+    preparation = await api.get(endpoint + "/cargo-preparation", headers=stock_headers["shipper"])
+    assert preparation.status_code == 200, preparation.text
+    assert preparation.json()["open_cargo"] == [{
+        "confirmation_id": original_cargo["confirmation_id"], "source_key": shipment["source_key"],
+        "revision": 1, "packaging": {"gross_mass_kg": "12.550", "places": 2},
+    }]
+    ready = await api.get(cargo_url, headers=stock_headers["shipper"])
+    assert ready.status_code == 200 and ready.json()["may_correct_packaging"], ready.text
+    printer_view = await api.get(cargo_url, headers=stock_headers["printer"])
+    assert printer_view.status_code == 200 and not printer_view.json()["may_correct_packaging"], printer_view.text
+    correction = {
+        "confirmation_id": original_cargo["confirmation_id"], "confirmation_digest": original_cargo["digest"],
+        "execution_context": ready.json()["execution_context"], "request_key": str(uuid4()),
+        "gross_mass_kg": "13.250", "places": 3, "correction_reason": "Повторное взвешивание",
+    }
+    correction_url = cargo_url + "/packaging"
+    denied = await api.post(correction_url, headers=stock_headers["printer"], json={
+        **correction, "request_key": str(uuid4()), "execution_context": printer_view.json()["execution_context"],
+    })
+    assert denied.status_code == 403, denied.text
+
+    written = await api.post(correction_url, json=correction, headers=stock_headers["shipper"])
+    assert written.status_code == 201, written.text
+    revised = written.json()
+    recovered = await api.get(cargo_url, headers=stock_headers["shipper"])
+    assert recovered.status_code == 200 and recovered.json()["request_key"] == correction["request_key"], recovered.text
+    assert recovered.json()["state"] == "needs_document" and not recovered.json()["may_issue"]
+    repeated = await api.post(correction_url, json=correction, headers=stock_headers["shipper"])
+    assert repeated.status_code == 201 and repeated.json() == revised, repeated.text
+    stale = await api.post(correction_url, json={**correction, "request_key": str(uuid4())}, headers=stock_headers["shipper"])
+    assert stale.status_code == 409 and stale.json()["detail"] == "cargo_confirmation_revision_changed", stale.text
+    assert revised["revision"] == 2 and revised["previous_digest"] == original_cargo["digest"]
+    assert revised["cargo"] == original_cargo["cargo"] and revised["digest"] != original_cargo["digest"]
+    assert revised["packaging"] == {"gross_mass_kg": "13.250", "places": 3}
+    reviewed = await api.get(accounting_endpoint + "/cargo", params={**identity, "source_key": shipment["source_key"]},
+                             headers={"X-User": second["accountant_username"], "X-User-Roles": "accountant"})
+    assert reviewed.status_code == 200, reviewed.text
+    reviewed_cargo, = reviewed.json()["items"]
+    for view in (recovered.json(), reviewed_cargo):
+        assert view["state"] == "needs_document"
+        assert all(view[field] == revised[field] for field in ("confirmation_id", "digest", "revision", "packaging"))
+    async with factory() as session:
+        assert await shipment_counts(session) == before_stock
+        assert await session.scalar(select(func.count()).select_from(Entry)) == before_entries
+        assert await session.scalar(select(func.count()).select_from(CargoConfirmation).where(
+            CargoConfirmation.organization_id == org, CargoConfirmation.document_id == second_id,
+            CargoConfirmation.source_key == shipment["source_key"],
+        )) == 2
+    assert await _issued_snapshot(factory, second) == before_packaging
+    confirmation = {"confirmation_id": revised["confirmation_id"], "confirmation_digest": revised["digest"]}
     transport = {"vehicle": "Учебный фургон", "driver": "Учебный водитель", "carrier": "Учебный перевозчик",
                  "trip": "УЧ-134", "loading": "Учебный склад", "destination": "Склад покупателя"}
     dispatch = await api.post(handoff_office, json={
@@ -395,7 +450,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert invoice_original.status_code == 200, invoice_original.text
     assert invoice_original.headers["etag"] == f'"{identity["expected_content_sha256"]}"'
     print_identity = {
-        "kind": "ttn", "confirmation_id": cargo.json()["confirmation_id"], "confirmation_digest": cargo.json()["digest"],
+        "kind": "ttn", **confirmation,
         "registration_id": paper["registration_id"], "registration_digest": paper["digest"],
     }
     _actor(api, second, "document")
