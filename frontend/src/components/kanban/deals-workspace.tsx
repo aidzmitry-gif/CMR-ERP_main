@@ -38,8 +38,10 @@ import {
   fetchDocuments,
   fetchLossReasons,
   fetchPlans,
+  fetchDealTransitionSnapshot,
   getKpis,
   logActivity,
+  parseDealTransitionSnapshot,
   updateDeal,
   updateDealStage,
   type DealBoardScope,
@@ -59,6 +61,7 @@ import {
   isStuck,
   LOSS_REASONS,
   marginForecastResult,
+  minskPresetAt,
   moveDealToStage,
   nextStepFields,
   patchStages,
@@ -70,6 +73,7 @@ import {
   stageWeightedSum,
   waitAgeMsFor,
   type ApprovalBadgeResult,
+  type DealTransitionSnapshot,
   type InvoiceBadgeResult,
   type InvoiceRiskEntry,
   type NextStepPatch,
@@ -157,7 +161,7 @@ const STAGE_FAILED_MSG = "Не удалось изменить стадию сд
 const TRANSITION_PENDING_MSG = "Изменение сделки ещё сохраняется. Повторите действие после завершения.";
 
 /** One in-flight transition per deal across the main board, sections and drawer. */
-async function runTransition(pending: RefObject<Set<string>>, id: string, action: () => Promise<boolean>) {
+async function runTransition<T>(pending: RefObject<Set<string>>, id: string, action: () => Promise<T>) {
   if (pending.current.has(id)) return null;
   pending.current.add(id);
   try { return await action(); }
@@ -171,6 +175,58 @@ async function winDeal(dealId: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+// Configured boards commit the stage and an optional new step in the same request.
+async function saveBoardStage(
+  dealId: string, source: { stageId: string; funnel: string } | undefined, target: string,
+  options: { configured: boolean; winning: boolean; allowAutomatic: boolean; isCurrent: () => boolean },
+): Promise<boolean | DealTransitionSnapshot> {
+  const { configured, winning, allowAutomatic, isCurrent } = options;
+  if (!configured) return winning ? winDeal(dealId) : updateDealStage(dealId, target);
+  if (!source) return false;
+  const read = await fetchDealTransitionSnapshot(dealId);
+  if (read.status !== "found" || !isCurrent()) return false;
+  const expected = read.snapshot;
+  if (expected.funnel !== source.funnel || expected.stage !== source.stageId) {
+    throw new Error("Стадия сделки изменилась. Обновите доску и проверьте переход.");
+  }
+  if (target === expected.stage) return expected;
+  const preset = nextStepPreset(target);
+  const nextStep = allowAutomatic && !expected.next_step && expected.next_step_at === null
+    ? { text: preset.label, at: minskPresetAt(preset.offsetDays, Date.now()) } : undefined;
+  const body = winning
+    ? { expected_funnel: expected.funnel, expected_stage: expected.stage, target_stage: target }
+    : { stage: target, expected_transition: expected, ...(nextStep && { next_step_if_empty: nextStep }) };
+  const response = await fetch(`/api/sales/deals/${dealId}${winning ? "/win-stage" : ""}`, {
+    method: winning ? "POST" : "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (response.status === 409) {
+    throw new Error("Сделка изменилась во время перехода. Обновите доску и проверьте стадию и следующий шаг.");
+  }
+  if (response.status === 422) {
+    const detail = (await response.json().catch(() => null))?.detail;
+    if (detail?.code === "crm_stage_fields_required" && Array.isArray(detail.missing)
+      && detail.missing.some((field: unknown) => field === "next_step" || field === "next_step_at")) {
+      throw new Error("Укажите следующий шаг и его срок, затем повторите переход.");
+    }
+  }
+  if (!response.ok) return false;
+  const confirmed = parseDealTransitionSnapshot(await response.json().catch(() => null), dealId);
+  if (confirmed?.funnel === expected.funnel && confirmed.stage === target) return confirmed;
+  throw new Error("Сервер не подтвердил новую стадию. Обновите доску, чтобы проверить результат.");
+}
+
+function fieldsFromConfirmedStage(snapshot: DealTransitionSnapshot): Partial<Deal> {
+  return {
+    nextStep: snapshot.next_step ?? undefined,
+    nextStepAt: snapshot.next_step_at ?? undefined,
+    todo: undefined,
+    actionDate: undefined,
+    actionTime: undefined,
+  };
 }
 
 /** Цикл 17: локальный тип чата для батча inboundSignals — только поля, нужные доске
@@ -588,6 +644,8 @@ function Column({
  *  логика канбана не дублируется. */
 function FunnelSection({
   title,
+  funnel,
+  organizationColumns,
   color,
   initialStages,
   fmt,
@@ -606,6 +664,8 @@ function FunnelSection({
   onRequestLoss: (dealId: string) => void;
   beginStageChange: (dealId: string) => () => boolean;
   title: string;
+  funnel: string;
+  organizationColumns: boolean;
   color: string;
   initialStages: Stage[];
   fmt: (value: number) => string;
@@ -646,15 +706,20 @@ function FunnelSection({
     if (!targetStage) return;
     if (transitions.current.has(dealId)) { onError?.(TRANSITION_PENDING_MSG); return; }
     const isCurrent = beginStageChange(dealId);
-    const found = stages.flatMap((s) => s.deals).find((d) => d.id === dealId);
+    const source = stages.find((stage) => stage.deals.some((deal) => deal.id === dealId));
+    const found = source?.deals.find((deal) => deal.id === dealId);
     const nextStepEdit = nextStepEdits.current.get(dealId);
     const winning = targetStage.endsWith("won");
+    const shouldAutoFill = Boolean(found && shouldAutoAssignNextStep(found, targetStage));
     let needsLoss = false;
     try {
       const ok = await runTransition(transitions, dealId, async () => {
         needsLoss = await lossGate(dealId, targetStage);
         if (!isCurrent() || needsLoss) return false;
-        return winning ? winDeal(dealId) : updateDealStage(dealId, targetStage);
+        return saveBoardStage(dealId, source && { stageId: source.id, funnel }, targetStage, {
+          configured: organizationColumns || funnel === "tenders", winning, allowAutomatic: shouldAutoFill,
+          isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+        });
       });
       if (!isCurrent()) return;
       if (needsLoss) { onRequestLoss(dealId); return; }
@@ -662,8 +727,13 @@ function FunnelSection({
         onError?.(ok === null ? TRANSITION_PENDING_MSG : winning ? WIN_FAILED_MSG : STAGE_FAILED_MSG);
         return;
       }
-      setStages((prev) => moveDealToStage(prev, dealId, targetStage));
-      if (nextStepEdits.current.get(dealId) === nextStepEdit && found && shouldAutoAssignNextStep(found, targetStage)) {
+      const savedFields = typeof ok === "object" && nextStepEdits.current.get(dealId) === nextStepEdit
+        ? fieldsFromConfirmedStage(ok) : null;
+      setStages((prev) => {
+        const updated = moveDealToStage(prev, dealId, targetStage);
+        return savedFields ? patchStages(updated, dealId, savedFields) : updated;
+      });
+      if (ok === true && nextStepEdits.current.get(dealId) === nextStepEdit && shouldAutoFill) {
         patchSectionNextStep(dealId, autoNextStepPatch(targetStage));
       }
     } catch (error) {
@@ -1324,10 +1394,10 @@ export function DealsWorkspace({
     setActiveDeal(stages.flatMap((s) => s.deals).find((d) => d.id === id) ?? null);
   }
 
-  function findDeal(id: string): { deal: Deal; stageId: string; combined?: boolean } | null {
+  function findDeal(id: string): { deal: Deal; stageId: string; funnel: string; combined?: boolean } | null {
     for (const s of stages) {
       const deal = s.deals.find((d) => d.id === id);
-      if (deal) return { deal, stageId: s.id };
+      if (deal) return { deal, stageId: s.id, funnel: combinedStages?.[0]?.code ?? funnel };
     }
     // «Все вместе» + группировка «По датам»/«Список» (см. рендер ниже) сплющивают все секции
     // в один список — сделка может жить только в combinedStages, не в основном `stages`.
@@ -1335,7 +1405,7 @@ export function DealsWorkspace({
       for (const sec of combinedStages) {
         for (const s of sec.stages) {
           const deal = s.deals.find((d) => d.id === id);
-          if (deal) return { deal, stageId: s.id, combined: true };
+          if (deal) return { deal, stageId: s.id, funnel: sec.code, combined: true };
         }
       }
     }
@@ -1360,12 +1430,16 @@ export function DealsWorkspace({
     const found = findDeal(dealId);
     const nextStepEdit = nextStepEdits.current.get(dealId);
     const winning = targetStage.endsWith("won");
+    const shouldAutoFill = Boolean(found?.deal && shouldAutoAssignNextStep(found.deal, targetStage));
     let needsLoss = false;
     try {
       const ok = await runTransition(transitions, dealId, async () => {
         needsLoss = await lossGate(dealId, targetStage);
         if (!isCurrent() || needsLoss) return false;
-        return winning ? winDeal(dealId) : updateDealStage(dealId, targetStage);
+        return saveBoardStage(dealId, found ?? undefined, targetStage, {
+          configured: organizationColumns || (found?.funnel ?? funnel) === "tenders", winning,
+          allowAutomatic: shouldAutoFill, isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+        });
       });
       if (!isCurrent()) return;
       if (needsLoss) { openLose(dealId); return; }
@@ -1373,8 +1447,13 @@ export function DealsWorkspace({
         setBoardMsg(ok === null ? TRANSITION_PENDING_MSG : winning ? WIN_FAILED_MSG : STAGE_FAILED_MSG);
         return;
       }
-      setStages((prev) => moveDealToStage(prev, dealId, targetStage));
-      if (nextStepEdits.current.get(dealId) === nextStepEdit && found?.deal && shouldAutoAssignNextStep(found.deal, targetStage)) {
+      const savedFields = typeof ok === "object" && nextStepEdits.current.get(dealId) === nextStepEdit
+        ? fieldsFromConfirmedStage(ok) : null;
+      setStages((prev) => {
+        const updated = moveDealToStage(prev, dealId, targetStage);
+        return savedFields ? patchStages(updated, dealId, savedFields) : updated;
+      });
+      if (ok === true && nextStepEdits.current.get(dealId) === nextStepEdit && shouldAutoFill) {
         handleNextStep(dealId, autoNextStepPatch(targetStage));
       }
     } catch (error) {
@@ -2272,6 +2351,8 @@ export function DealsWorkspace({
               <FunnelSection
                 key={section.code}
                 title={section.title}
+                funnel={section.code}
+                organizationColumns={organizationColumns}
                 color={FUNNEL_SECTION_COLOR[section.code] ?? "var(--accent)"}
                 initialStages={section.stages}
                 fmt={fmt}
@@ -2421,12 +2502,16 @@ export function DealsWorkspace({
           const found = findDeal(dealId);
           const nextStepEdit = nextStepEdits.current.get(dealId);
           const winning = stageId.endsWith("won");
+          const shouldAutoFill = Boolean(found?.deal && shouldAutoAssignNextStep(found.deal, stageId));
           try {
           let needsLoss = false;
           const ok = await runTransition(transitions, dealId, async () => {
             needsLoss = await lossGate(dealId, stageId);
             if (!isCurrent() || needsLoss) return false;
-            return winning ? winDeal(dealId) : updateDealStage(dealId, stageId);
+            return saveBoardStage(dealId, found ?? undefined, stageId, {
+              configured: organizationColumns || (found?.funnel ?? funnel) === "tenders", winning,
+              allowAutomatic: shouldAutoFill, isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+            });
           });
           if (!isCurrent()) return;
           if (needsLoss) { openLose(dealId); return; }
@@ -2434,9 +2519,15 @@ export function DealsWorkspace({
             setBoardMsg(ok === null ? TRANSITION_PENDING_MSG : winning ? WIN_FAILED_MSG : STAGE_FAILED_MSG);
             return;
           }
-          if (!combinedStages) setStages((prev) => moveDealToStage(prev, dealId, stageId));
+          const savedFields = typeof ok === "object" && nextStepEdits.current.get(dealId) === nextStepEdit
+            ? fieldsFromConfirmedStage(ok) : null;
+          if (!combinedStages) setStages((prev) => {
+            const updated = moveDealToStage(prev, dealId, stageId);
+            return savedFields ? patchStages(updated, dealId, savedFields) : updated;
+          });
           if (combinedStages) router.refresh();
-          if (nextStepEdits.current.get(dealId) === nextStepEdit && found?.deal && shouldAutoAssignNextStep(found.deal, stageId)) {
+          if (savedFields) setPreviewDeal((p) => p?.id === dealId ? { ...p, ...savedFields } : p);
+          if (ok === true && nextStepEdits.current.get(dealId) === nextStepEdit && shouldAutoFill) {
             const patch = autoNextStepPatch(stageId);
             handleNextStep(dealId, patch);
             setPreviewDeal((p) => p && p.id === dealId
