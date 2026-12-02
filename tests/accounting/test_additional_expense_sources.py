@@ -59,7 +59,7 @@ async def test_expense_source_requires_exact_posted_receipt_in_book(issuance_pg,
     receipt_id = int(path.rsplit("/", 1)[1])
     document = AdditionalExpenseContent.model_validate(expense(receipt_id))
     async with factory() as session:
-        with pytest.raises(ValueError, match="Every receipt must be posted"):
+        with pytest.raises(ValueError, match="Выберите проведённое поступление своего юрлица"):
             await resolve_receipt_lines(session, pg_book[0], document)
     preview = await api.post(path + "/preview", json=options)
     assert preview.status_code == 200, preview.text
@@ -72,11 +72,13 @@ async def test_expense_source_requires_exact_posted_receipt_in_book(issuance_pg,
         assert resolved[0]["item"]["quantity"] == "2.000001"
         assert resolved[0]["item"]["unit"] == "kg"
         assert resolved[0]["posting_digest"] == preview.json()["digest"]
-        with pytest.raises(ValueError, match="Every receipt must be posted"):
+        with pytest.raises(ValueError, match="Выберите проведённое поступление своего юрлица"):
             await resolve_receipt_lines(session, pg_book[0] + 99999, document)
-        for change, message in [({"version": 2}, "exact posted version"),
-                                ({"line_number": 2}, "line does not exist"),
-                                ({"receipt_id": receipt_id + 99999}, "Every receipt must be posted")]:
+        for change, message in [
+            ({"version": 2}, "Укажите проведённую версию 1"),
+            ({"line_number": 2}, "В проведённом поступлении нет этой строки"),
+            ({"receipt_id": receipt_id + 99999}, "Выберите проведённое поступление своего юрлица"),
+        ]:
             invalid = AdditionalExpenseContent.model_validate(expense(receipt_id, receipt_lines=[
                 {"receipt_id": receipt_id, "version": 1, "line_number": 1, **change}]))
             with pytest.raises(ValueError, match=message):
