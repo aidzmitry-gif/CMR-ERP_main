@@ -575,7 +575,7 @@ async def test_create_invoice_uses_erp_issuance_contract(session, api):
     from core.services.eventbus import OutboxEventBus
     from tests.test_invoice_issuance import command, create, seed
 
-    ids, base = await seed(api, session, suffix="-DB")
+    ids, base = await seed(api, session, suffix="-DB", reserve_access=True)
     request, _ = await command(api, ids, base, key="db-issue")
     r = await create(api, ids, request)
     assert r.status_code == 201
@@ -754,7 +754,7 @@ async def test_invoice_reserves_stock(session, api):
     from modules.wms.models import ReservationVersion
     from tests.test_invoice_issuance import command, create, seed
 
-    ids, base = await seed(api, session, suffix="-RSV")
+    ids, base = await seed(api, session, suffix="-RSV", reserve_access=True)
     request, preview = await command(api, ids, base, key="reserve-issue")
     r = await create(api, ids, request)
     assert r.status_code == 201, r.text
@@ -786,7 +786,7 @@ async def test_tick_reminds_before_invoice_expiry(session, api, services, monkey
     from modules.sales.reserve import tick_invoice_reserve
     from tests.test_invoice_issuance import command, create, seed
 
-    ids, base = await seed(api, session, suffix="-EXP")
+    ids, base = await seed(api, session, suffix="-EXP", reserve_access=True)
     request, _ = await command(api, ids, base, key="expiry-issue")
     issued = await create(api, ids, request)
     assert issued.status_code == 201, issued.text
@@ -821,7 +821,7 @@ async def test_tick_cancels_expired_invoice_and_releases_stock(session, api, ser
     from modules.sales.reserve import tick_invoice_reserve
     from tests.test_invoice_issuance import command, create, seed
 
-    ids, base = await seed(api, session, suffix="-CANCEL")
+    ids, base = await seed(api, session, suffix="-CANCEL", reserve_access=True)
     request, _ = await command(api, ids, base, key="expiry-cancel-review")
     issued = await create(api, ids, request)
     assert issued.status_code == 201, issued.text
@@ -852,7 +852,7 @@ async def test_payment_preserves_invoice_reserve(session, api):
     from modules.sales.models import DealDocument
     from tests.test_invoice_issuance import command, create, seed
 
-    ids, base = await seed(api, session, suffix="-PAID")
+    ids, base = await seed(api, session, suffix="-PAID", reserve_access=True)
     request, _ = await command(api, ids, base, key="paid-issue")
     issued = await create(api, ids, request)
     assert issued.status_code == 201, issued.text

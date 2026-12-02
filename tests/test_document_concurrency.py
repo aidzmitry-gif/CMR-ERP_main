@@ -35,7 +35,7 @@ async def concurrent_app(tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test',
                            headers={'X-User-Roles': 'director'}) as api:
         async with factory() as session:
-            ids, base = await seed(api, session)
+            ids, base = await seed(api, session, reserve_access=True)
         yield api, factory, ids, base
     await engine.dispose()
 

@@ -122,6 +122,29 @@ async def test_preview_import_inbox_closing_and_reopening(client, db, book, post
     assert (await client.get(prefix + "/reports?start=2026-09-30&end=2026-09-01")).status_code == 422
 
 
+async def test_report_pnl_uses_posted_income_and_net_expenses_for_the_period(client, db, book, posting):
+    org_id = book[0]
+    for source, debit, credit, amount in (
+        ("sale", "62", "90.1", "1000.00"),
+        ("cost", "90.4", "41", "600.00"),
+        ("freight", "90.4", "60", "50.00"),
+        ("freight-adjustment", "60", "90.4", "10.00"),
+    ):
+        await service.post(db, org_id, posting(source, debit, credit, amount), "tester")
+    await service.post(db, org_id, posting("next-month-sale", "62", "90.1", "900.00",
+                                           posting_date="2026-10-01"), "tester")
+    await db.commit()
+
+    url = f"/accounting/organizations/{org_id}/reports"
+    report = await client.get(url, params={"start": "2026-09-01", "end": "2026-09-30"})
+    assert report.status_code == 200, report.text
+    assert report.json()["pnl"] == {"income": "1000.00", "expenses": "640.00", "profit": "360.00"}
+
+    empty = await client.get(url, params={"start": "2026-08-01", "end": "2026-08-31"})
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["pnl"] == {"income": "0.00", "expenses": "0.00", "profit": "0.00"}
+
+
 async def test_closed_report_stays_preliminary_when_vat_evidence_is_unresolved(client, db, book, posting):
     prefix = f"/accounting/organizations/{book[0]}"
     db.add(Account(organization_id=book[0], code="18", title="Входной НДС", category="asset",

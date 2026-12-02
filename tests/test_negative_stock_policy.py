@@ -4,39 +4,46 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import func, select
 
-from modules.wms.invoice_shipments import create, preview
 from modules.wms.models import StockMovement
 from modules.wms.stock_policy import check, shortage
-from tests.test_warehouse_execution_mode import prepared
+from tests.test_invoice_physical_shipments import endpoint, shipment_request
+from tests.test_warehouse_execution_mode import document_path, prepared, shipment_identity
 
 
 @pytest.mark.parametrize("wms", [False, True])
 @pytest.mark.parametrize("prohibit", [True, False])
 async def test_zero_stock_policy_both_modes_and_replay(api,session,wms,prohibit):
-    org,facts,actor,warehouse,basis,command=await prepared(api,session,wms)
-    warehouse.prohibit_negative_stock=prohibit
-    session.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty="10",reason="shipment"))
-    await session.flush()
-    basis=await preview(session,org,facts)
-    command=command.model_copy(update={"expected_physical_digest":basis["physical_digest"]})
-    before=await session.scalar(select(func.count()).select_from(StockMovement))
+    org, facts, warehouse = await prepared(api, session, wms)
+    path = endpoint(org, facts["document_id"]) if wms else document_path(org, facts)
+    warehouse.prohibit_negative_stock = prohibit
+    session.add(StockMovement(
+        organization_id=org, sku_code="A", warehouse="W", kind="out", qty="10", reason="shipment",
+    ))
+    await session.commit()
+    response = await api.post(path + "/preview", json=shipment_identity(facts))
+    assert response.status_code == 200, response.text
+    basis = response.json()
+    command = shipment_request(facts, basis)
+    before = await session.scalar(select(func.count()).select_from(StockMovement))
+    result = await api.post(path, json=command)
     if prohibit:
-        assert basis["lines"][0]["blocking_reason"]=="stock_shortage"
-        with pytest.raises(HTTPException) as caught:
-            await create(session,org,facts,command,actor,execution_mode="wms" if wms else "document")
-        detail=caught.value.detail
+        assert basis["lines"][0]["blocking_reason"] == "stock_shortage"
+        assert result.status_code == 409, result.text
+        detail = result.json()["detail"]
         assert detail["code"]=="stock_shortage" and detail["sku_code"]=="A" and detail["warehouse"]=="W"
         assert detail["physical"]=="0.00" and detail["requested"]=="1.00" and detail["shortage"]=="1.00"
         assert await session.scalar(select(func.count()).select_from(StockMovement))==before
     else:
         assert basis["lines"][0]["blocking_reason"] is None
-        result=await create(session,org,facts,command,actor,execution_mode="wms" if wms else "document")
-        warehouse.prohibit_negative_stock=True
-        await session.flush()
-        assert await create(session,org,facts,command,actor,execution_mode="wms" if wms else "document")==result
-        assert await session.scalar(select(func.count()).select_from(StockMovement))==before+1
-        stock=await preview(session,org,facts)
-        assert stock["lines"][0]["physical"]=="-1.00"
+        assert result.status_code == 201, result.text
+        warehouse.prohibit_negative_stock = True
+        await session.commit()
+        replay = await api.post(path, json=command)
+        assert replay.status_code == 201 and replay.json() == result.json(), replay.text
+        assert await session.scalar(select(func.count()).select_from(StockMovement)) == before + 1
+        stock = await api.post(path + "/preview", json=shipment_identity(facts))
+        assert stock.status_code == 200, stock.text
+        assert stock.json()["lines"][0]["physical"] == "-1.00"
 
 @pytest.mark.parametrize("physical,other,expected", [("0","0","insufficient_stock"),("10","10","reserved_by_other_documents"),(None,"0","unknown_stock")])
 def test_shortage_reason_and_unknown_are_explicit(physical,other,expected):
@@ -48,7 +55,7 @@ def test_shortage_reason_and_unknown_are_explicit(physical,other,expected):
             check("SKU","Warehouse",1,None,0,False)
 
 async def test_policy_toggle_is_scoped_audited_and_stale_rejected(api,session):
-    org,_,_,warehouse,_,_=await prepared(api,session,False)
+    org, _, warehouse = await prepared(api, session, False)
     wid=warehouse.id
     await session.commit()
     result=await api.patch(f"/wms/organizations/{org}/warehouses/{wid}/stock-policy",json={"expected_prohibit_negative_stock":True,"prohibit_negative_stock":False})
@@ -63,7 +70,7 @@ async def test_policy_toggle_is_scoped_audited_and_stale_rejected(api,session):
     assert len(rows)==1 and rows[0].payload["prohibit_negative_stock"] is False
 
 async def test_policy_toggle_denied_to_ordinary_accountant(api,session):
-    org,_,_,warehouse,_,_=await prepared(api,session,False)
+    org, _, warehouse = await prepared(api, session, False)
     wid=warehouse.id
     await session.commit()
     result=await api.patch(f"/wms/organizations/{org}/warehouses/{wid}/stock-policy",headers={"X-User-Roles":"accountant"},json={"expected_prohibit_negative_stock":True,"prohibit_negative_stock":False})
@@ -108,17 +115,19 @@ def test_negative_exception_does_not_spend_other_document_reserve():
     assert caught.value.detail["reason"]=="reserved_by_other_documents"
 
 async def test_preview_aggregates_same_sku_lines(api,session):
-    org,facts,actor,warehouse,basis,command=await prepared(api,session,False)
+    org, facts, _ = await prepared(api, session, False)
     session.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty="6",reason="shipment"))
-    await session.flush()
-    basis=await preview(session,org,facts)
+    await session.commit()
+    response = await api.post(document_path(org, facts) + "/preview", json=shipment_identity(facts))
+    assert response.status_code == 200, response.text
+    basis = response.json()
     assert len(basis["lines"])==2
     assert all(x["blocking_reason"]=="stock_shortage" for x in basis["lines"])
     assert all(x["stock_issue"]["requested"]=="5.00" for x in basis["lines"])
 
 async def test_negative_ledger_can_be_reconciled_by_inventory(api,session):
     from tests.test_inventory_organization import CONFIRM
-    org,_,_,_,_,_=await prepared(api,session,False)
+    org, _, _ = await prepared(api, session, False)
     session.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty="11",reason="shipment"))
     await session.commit()
     response=await api.post("/wms/inventory",json={**CONFIRM,"organization_id":org,"warehouse":"W"})
@@ -147,13 +156,17 @@ async def test_negative_exception_is_limited_to_selected_warehouse(api,session):
     assert caught.value.detail["warehouse"]=="Other" and caught.value.detail["physical"]=="0.00"
 
 async def test_completed_line_does_not_carry_other_line_shortage(api,session):
-    from modules.wms.invoice_shipments import ShipmentInput
-    org,facts,actor,_,_,command=await prepared(api,session,False)
-    body=ShipmentInput.model_validate({**command.model_dump(),"lines":[{"line_no":1,"warehouse":"W","qty":"2.00"}]})
-    await create(session,org,facts,body,actor,execution_mode="document")
+    org, facts, _ = await prepared(api, session, False)
+    path = document_path(org, facts)
+    initial = await api.post(path + "/preview", json=shipment_identity(facts))
+    assert initial.status_code == 200, initial.text
+    body = shipment_request(facts, initial.json(), [{"line_no": 1, "warehouse": "W", "qty": "2.00"}])
+    issued = await api.post(path, json=body)
+    assert issued.status_code == 201, issued.text
     session.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty="8",reason="shipment"))
-    await session.flush()
-    basis=await preview(session,org,facts)
-    first,second=basis["lines"]
+    await session.commit()
+    after = await api.post(path + "/preview", json=shipment_identity(facts))
+    assert after.status_code == 200, after.text
+    first, second = after.json()["lines"]
     assert first["blocking_reason"]=="fully_shipped" and first["stock_issue"] is None
     assert second["blocking_reason"]=="stock_shortage" and second["stock_issue"]["requested"]=="3.00"

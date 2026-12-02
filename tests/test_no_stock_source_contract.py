@@ -54,7 +54,7 @@ async def test_cancellation_source_exact_initial_on_order(api, session, case):
     from tests.test_invoice_issuance import command, create, seed
 
     if case == "stock_invoice_mislabelled_unreserved":
-        ids, base = await seed(api, session)
+        ids, base = await seed(api, session, reserve_access=True)
         body, _ = await command(api, ids, base)
         result = await create(api, ids, body)
         assert result.status_code == 201, result.text
@@ -162,7 +162,7 @@ async def test_cancellation_source_preserves_reserved_history(api, session, kind
     from tests.test_invoice_issuance import command, create, seed
 
     if kind == "later_reserved_on_order":
-        ids, base = await seed(api, session)
+        ids, base = await seed(api, session, reserve_access=True)
         base.update(reserve_mode="on_order", valid_until=(date.today() + timedelta(days=5)).isoformat())
         preview = await api.post(f"/sales/deals/{ids['deal']}/invoice-preview", json=base)
         assert preview.status_code == 200, preview.text
@@ -182,7 +182,7 @@ async def test_cancellation_source_preserves_reserved_history(api, session, kind
         assert (doc.original_html, doc.snapshot_json, doc.content_sha256) == original
         assert doc.reserve_mode == "on_order" and doc.reserve_status == "reserved"
     else:
-        ids, base = await seed(api, session)
+        ids, base = await seed(api, session, reserve_access=True)
         body, _ = await command(api, ids, base)
         result = await create(api, ids, body)
         assert result.status_code == 201, result.text

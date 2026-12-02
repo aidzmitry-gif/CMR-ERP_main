@@ -25,7 +25,7 @@ LABEL = "Под заказ — товар не зарезервирован"
 async def test_printed_deadline_matches_frozen_calendar_date(api, session, monkeypatch, mode):
     from modules.sales import documents
 
-    ids, base = await owned_sale(api, session)
+    ids, base = await owned_sale(api, session, reserve_access=mode == "stock")
     base.update(document_date="2026-09-10", valid_until="2026-09-15")
     if mode == "stock":
         command, _ = await owned_command(api, ids, base)
@@ -139,7 +139,7 @@ async def test_on_order_without_stock_is_visible_frozen_and_idempotent(api, sess
 @pytest.mark.parametrize("mode", [None, "stock"])
 @pytest.mark.parametrize("available", [None, 1])
 async def test_stock_mode_never_falls_back_to_on_order(api, session, mode, available):
-    ids, base = await owned_sale(api, session, physical=str(available or 1))
+    ids, base = await owned_sale(api, session, physical=str(available or 1), reserve_access=True)
     if available is None:
         await session.execute(delete(StockMovement))
         await session.commit()
@@ -201,7 +201,7 @@ async def test_legacy_issued_mode_is_stock_even_if_mutable_terms_say_on_order(ap
 
 
 async def test_default_stock_replay_preserves_legacy_request_hash(api, session):
-    ids, base = await owned_sale(api, session)
+    ids, base = await owned_sale(api, session, reserve_access=True)
     payload, _ = await owned_command(api, ids, base, key="legacy-request")
     # Frozen pre-mode ERP shape: no reserve_mode/unreserved_confirmed fields.
     historical = {**payload, "deal_id": ids["deal"], "document_id": None,
@@ -239,8 +239,10 @@ async def _replacement_command(api, ids, base, *, doc_id=None, key):
             "expected_basis_digest": basis["basis_digest"], "allocations": [], "unreserved_confirmed": True}
 
 
-async def _replacement_original(api, session, mode, physical="10"):
-    ids, base = await owned_sale(api, session, physical=physical)
+async def _replacement_original(api, session, mode, physical="10", *, reserve_access=False):
+    ids, base = await owned_sale(
+        api, session, physical=physical, reserve_access=reserve_access or mode == "stock",
+    )
     base["reserve_mode"] = mode
     command = await _replacement_command(api, ids, base, key="replacement-original")
     response = await create_owned_invoice(api, ids, command)
@@ -286,7 +288,7 @@ async def test_revision_inherits_frozen_on_order_mode_and_conflicts_on_changed_r
 
 
 async def test_revision_on_order_to_stock_is_atomic_and_retryable(api, session):
-    ids, base, old = await _replacement_original(api, session, "on_order", physical="1")
+    ids, base, old = await _replacement_original(api, session, "on_order", physical="1", reserve_access=True)
     old_id = old["id"]
     original = (await api.get(f"/sales/documents/{old_id}/render")).content
     revision = await api.post(f"/sales/documents/{old_id}/revision", json={

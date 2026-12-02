@@ -1,12 +1,14 @@
-"""Тесты Finance Р5 — P&L: hr.payroll.*, sales.deal.handoff, /finance/pnl."""
+"""Finance events and the boundary of the retired P&L endpoint."""
 from __future__ import annotations
 
 from decimal import Decimal
 from types import SimpleNamespace
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import func, select
 
 from core.services.eventbus import EventContext, OutboxEventBus
+from modules.accounting.models import Entry
 from modules.finance.models import Payment
 
 
@@ -81,147 +83,43 @@ async def test_payroll_paid_missing_entity_ref_is_noop(session):
     assert len(rows) == 0
 
 
-# ───────────────────────── Sales: deal.handoff (accrual) ─────────────────────────
-
-
-async def test_deal_handoff_creates_revenue_recognized(session):
-    """sales.deal.handoff → Payment(kind=revenue_recognized, status=pending, entity_ref=deal:<id>)."""
+async def test_deal_handoff_and_replay_leave_revenue_to_the_accounting_ledger(session):
     from modules.finance.events import on_deal_handoff
 
-    await on_deal_handoff(
-        {"deal_id": 10, "amount": 50000.0, "number": "СД-10"},
-        _ctx(session),
-    )
+    old_payment = Payment(ref="legacy", amount=Decimal("500.00"), status="pending",
+                          kind="revenue_recognized", entity_ref="deal:20")
+    session.add(old_payment)
     await session.commit()
-    p = (
-        await session.execute(select(Payment).where(Payment.kind == "revenue_recognized"))
-    ).scalars().one()
-    assert p.amount == Decimal("50000.00")
-    assert p.entity_ref == "deal:10"
-    assert p.deal_id == 10
-
-
-async def test_deal_handoff_idempotent_no_duplicate(session):
-    """Повторный sales.deal.handoff с тем же deal_id не создаёт дубль."""
-    from modules.finance.events import on_deal_handoff
-
     ctx = _ctx(session)
     payload = {"deal_id": 20, "amount": "12000.50", "number": "СД-20"}
     await on_deal_handoff(payload, ctx)
     await session.commit()
-    await on_deal_handoff(payload, ctx)  # второй раз
+    await on_deal_handoff(payload, ctx)
     await session.commit()
 
-    rows = (
-        await session.execute(
-            select(Payment).where(
-                Payment.entity_ref == "deal:20", Payment.kind == "revenue_recognized"
-            )
-        )
-    ).scalars().all()
-    assert len(rows) == 1  # ровно одна запись
+    assert (await session.scalars(select(Payment))).one().id == old_payment.id
+    await session.refresh(old_payment)
+    assert old_payment.amount == Decimal("500.00") and old_payment.status == "pending"
+    assert await session.scalar(select(func.count()).select_from(Entry)) == 0
 
 
-async def test_deal_handoff_zero_amount_ignored(session):
-    """Нулевая сумма handoff — игнор (honest-empty)."""
-    from modules.finance.events import on_deal_handoff
-
-    await on_deal_handoff({"deal_id": 30, "amount": 0}, _ctx(session))
-    await session.commit()
-    rows = (await session.execute(select(Payment))).scalars().all()
-    assert len(rows) == 0
-
-
-# ───────────────────────── /finance/pnl агрегат ─────────────────────────
-
-
-async def test_pnl_aggregates_correctly(session, api):
-    """GET /finance/pnl суммирует статьи верно и возвращает строки."""
-    # Выручка (accrual, kind=revenue_recognized)
-    session.add(
-        Payment(ref="h1", amount=Decimal("100000"), status="pending", kind="revenue_recognized")
-    )
-    # Себестоимость (landed)
-    session.add(Payment(ref="l1", amount=Decimal("60000"), status="pending", kind="landed"))
-    # Фрахт
-    session.add(Payment(ref="f1", amount=Decimal("5000"), status="pending", kind="freight"))
-    # Возврат фрахта (отрицательный)
-    session.add(Payment(ref="fr1", amount=Decimal("-1000"), status="pending", kind="freight_refund"))
-    # ФОТ
-    session.add(
-        Payment(
-            ref="p1",
-            amount=Decimal("10000"),
-            status="pending",
-            kind="payroll",
-            entity_ref="payroll:1",
-        )
-    )
-    # Opex
-    session.add(Payment(ref="o1", amount=Decimal("2000"), status="pending", kind="opex"))
-    # Налог
-    session.add(Payment(ref="t1", amount=Decimal("1500"), status="pending", kind="tax"))
-    # Банк
-    session.add(Payment(ref="b1", amount=Decimal("300"), status="pending", kind="bank_fee"))
+@pytest.mark.parametrize("extra_params", [{}, {"format": "csv"}], ids=["json", "csv"])
+async def test_legacy_pnl_requires_an_organization_ledger(session, api, extra_params):
+    session.add(Payment(ref="legacy-revenue", amount=Decimal("100000.00"),
+                        status="pending", kind="revenue_recognized"))
     await session.commit()
 
-    r = await api.get("/finance/pnl?period_from=2000-01-01&period_to=2099-12-31")
-    assert r.status_code == 200
-    body = r.json()
-
-    # revenue = 100000; cogs = 60000; freight = 5000 + (-1000) = 4000
-    # payroll = 10000; opex = 2000; tax = 1500; bank_fee = 300
-    # op_profit = 100000 - 60000 - 4000 - 10000 - 2000 - 1500 - 300 = 22200
-    assert body["revenue"] == "100000.00"
-    assert body["cogs"] == "60000.00"
-    assert body["freight"] == "4000.00"
-    assert body["payroll"] == "10000.00"
-    assert body["opex"] == "2000.00"
-    assert body["tax"] == "1500.00"
-    assert body["bank_fee"] == "300.00"
-    assert body["operating_profit"] == "22200.00"
-
-
-async def test_pnl_values_are_strings_not_floats(session, api):
-    """Деньги в /finance/pnl — строки (не float)."""
-    session.add(
-        Payment(ref="h2", amount=Decimal("1000"), status="pending", kind="revenue_recognized")
-    )
-    await session.commit()
-
-    r = await api.get("/finance/pnl?period_from=2000-01-01&period_to=2099-12-31")
-    assert r.status_code == 200
-    body = r.json()
-    for field in (
-        "revenue",
-        "cogs",
-        "freight",
-        "payroll",
-        "opex",
-        "tax",
-        "bank_fee",
-        "operating_profit",
-    ):
-        assert isinstance(body[field], str), f"{field} не строка: {type(body[field])}"
-
-
-async def test_pnl_empty_period_returns_zeros(session, api):
-    """Нет данных за период → все нули (honest-empty)."""
-    r = await api.get("/finance/pnl?period_from=2000-01-01&period_to=2000-01-31")
-    assert r.status_code == 200
-    body = r.json()
-    assert body["revenue"] == "0.00"
-    assert body["operating_profit"] == "0.00"
+    response = await api.get("/finance/pnl", params={
+        "period_from": "2000-01-01", "period_to": "2099-12-31", **extra_params,
+    })
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "legacy_pnl_requires_organization_ledger"
+    assert detail["api"] == "/accounting/organizations/{org_id}/reports?start={start}&end={end}"
+    assert response.headers["Cache-Control"] == "private, no-store"
 
 
 async def test_pnl_bad_date_returns_400(session, api):
     """Некорректная дата → 400."""
     r = await api.get("/finance/pnl?period_from=bad&period_to=2026-12-31")
     assert r.status_code == 400
-
-
-async def test_pnl_csv_format(session, api):
-    """?format=csv возвращает Content-Type text/csv."""
-    r = await api.get("/finance/pnl?period_from=2000-01-01&period_to=2099-12-31&format=csv")
-    assert r.status_code == 200
-    assert "text/csv" in r.headers.get("content-type", "")

@@ -799,7 +799,11 @@ async def test_invoice_without_price_quote_requires_pricing(api, session):
     inv = await api.post(f"/sales/deals/{ids['deal']}/invoice-preview", json=base)
     assert inv.status_code == 422, inv.text
 
-    assert all(error["loc"][:2] == ["body", "pricing"] for error in inv.json()["detail"])
+    assert base["pricing"] == []
+    errors = inv.json()["detail"]
+    assert len(errors) == 1
+    assert errors[0]["loc"] == ["body"]
+    assert "Укажите цены товарных позиций" in errors[0]["msg"]
 
 
 async def test_render_order_kind_still_400(api, session):
