@@ -667,3 +667,185 @@ async def test_electronic_waybill_rejection_then_acceptance_allows_exact_issue(i
             "SELECT electronic_waybill_receipt_id, paper_waybill_id FROM wms.physical_shipment_act"
         ))).all()
     assert links == [(accepted["receipt_id"], None)]
+
+
+@pytest.mark.asyncio
+async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance_pg):  # noqa: F811
+    from tests.integration._invoice_issue_quarter import (
+        _actor,
+        _cargo_issue_payload,
+        _issued_snapshot,
+        _one_native_partial,
+        _world,
+    )
+
+    api, factory = issuance_pg
+    day = "2026-09-03"
+    world = await _world(
+        api, factory, mode="wms", accountant=True, arrival_date="2026-09-02", unit_price_net="100.02",
+    )
+    org = world["ids"]["org"]
+    invoice = await _issued_snapshot(factory, world)
+    core = api._transport.app.state.core
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    contract_code = "q3-partial-tn-" + uuid4().hex[:8]
+    async with factory.begin() as session:
+        deal = await session.get(Deal, world["ids"]["deal"])
+        deal.counterparty_id = invoice["buyer"]["counterparty_id"]
+        session.add(ContractTemplate(
+            code=contract_code, name="Synthetic partial TN contract",
+            body="<p>{{number}}</p><p>{{seller.unp}} — {{buyer.unp}}</p><p>{{total}}</p>",
+        ))
+        owner_unp = (await session.get(Organization, org)).unp
+    contract = await api.post(f"/sales/deals/{world['ids']['deal']}/contract", json={
+        "template_code": contract_code, "contract_date": "2026-09-01",
+    })
+    assert contract.status_code == 201, contract.text
+    decided = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert decided.status_code == 200, decided.text
+    package = await api.post(f"/sales/deals/{world['ids']['deal']}/send-package", json={
+        "invoice_id": world["document_id"], "contract_id": contract.json()["id"],
+    })
+    assert package.status_code == 200 and package.json()["contract_id"] == contract.json()["id"], package.text
+
+    async with factory.begin() as session:
+        office = User(
+            username="q3-paper-office-" + uuid4().hex[:8], full_name="Synthetic paper TN office manager",
+            role="assistant", status="active",
+        )
+        session.add(office)
+    office_headers = {"X-User": office.username, "X-User-Roles": "assistant"}
+    book = f"/accounting/organizations/{org}"
+    appointment = await api.put(f"{book}/paper-waybill-operators/{office.id}", json={
+        "expected_revision": 0, "appointed": True, "request_key": str(uuid4()),
+    })
+    assert appointment.status_code == 200 and appointment.json()["appointed"], appointment.text
+
+    async def prepare(number):
+        _actor(api, world, "wms")
+        endpoint, shipment = await _one_native_partial(api, world)
+        assert shipment["lines"][0]["qty"] == "4.00"
+        shipment["operation_date"] = day
+        preview = await api.post(endpoint + "/cargo-preview", json=shipment)
+        assert preview.status_code == 200, preview.text
+        confirmation = await api.post(endpoint + "/cargo-confirm", json={
+            "shipment": shipment, "request_key": str(uuid4()), "expected_revision": 0,
+            "expected_cargo_digest": preview.json()["cargo_digest"],
+            "gross_mass_kg": "12.550", "places": 2,
+        })
+        assert confirmation.status_code == 201, confirmation.text
+        cargo = confirmation.json()
+        root = endpoint.replace("/wms/", "/accounting/", 1).replace(
+            "/physical-shipments", "/document-shipments",
+        )
+        blank = {"kind": "tn", "series": "AB", "number": number}
+        _actor(api, world, "accounting")
+        checked = await api.post(f"{book}/paper-waybill-blank-checks", json={
+            **blank, "owner_unp": owner_unp, "document_date": day, "result": "confirmed",
+            "source_reference": f"Synthetic R263 TN {number}", "request_key": str(uuid4()),
+        }, headers=office_headers)
+        assert checked.status_code == 201, checked.text
+        registration = await api.post(root + "/paper-waybill", json={
+            **world["identity"], **blank, "source_key": shipment["source_key"], "request_key": str(uuid4()),
+            "cargo_confirmation_id": cargo["confirmation_id"],
+            "expected_cargo_confirmation_digest": cargo["digest"], "registered_date": day,
+            "signed_original_reference": f"Synthetic original TN {number}",
+        }, headers=office_headers)
+        assert registration.status_code == 201, registration.text
+        return endpoint, shipment, root, cargo, registration.json()
+
+    first = await prepare("000263")
+    second = await prepare("000264")
+    second_url = f"{second[2]}/cargo/{second[1]['source_key']}/paper-preview"
+    second_params = {
+        "kind": "tn", "confirmation_id": second[3]["confirmation_id"],
+        "confirmation_digest": second[3]["digest"],
+        "registration_id": second[4]["registration_id"], "registration_digest": second[4]["digest"],
+    }
+    second_print_before_issue = await api.get(second_url, params=second_params)
+    assert second_print_before_issue.status_code == 200, second_print_before_issue.text
+    assert "с НДС 480,10 BYN" in second_print_before_issue.text
+    assert second[4]["snapshot"]["goods_amounts"]["totals"] == {
+        "gross": "480.10", "net": "400.08", "tax": "80.02",
+    }
+
+    _actor(api, world, "wms")
+    first_cargo = await api.get(f"{first[0]}/cargo/{first[1]['source_key']}")
+    assert first_cargo.status_code == 200 and first_cargo.json()["may_issue"], first_cargo.text
+    first_issue = await api.post(
+        f"{first[0]}/cargo/{first[1]['source_key']}/issue",
+        json=_cargo_issue_payload(first_cargo.json()),
+    )
+    assert first_issue.status_code == 201 and first_issue.json()["state"] == "issued", first_issue.text
+
+    _actor(api, world, "accounting")
+    second_print_after_issue = await api.get(second_url, params=second_params)
+    assert second_print_after_issue.status_code == 200, second_print_after_issue.text
+    assert second_print_after_issue.content == second_print_before_issue.content
+    accounting_rows = await api.get(second[2] + "/cargo", params={
+        **world["identity"], "source_key": second[1]["source_key"],
+    })
+    assert accounting_rows.status_code == 200, accounting_rows.text
+    accounting_row, = accounting_rows.json()["items"]
+    assert accounting_row["state"] == "blocked" and accounting_row["release"] is None
+    assert "остаток" in accounting_row["cargo_block_reason"].lower()
+
+    _actor(api, world, "wms")
+    second_cargo = await api.get(f"{second[0]}/cargo/{second[1]['source_key']}")
+    assert second_cargo.status_code == 200, second_cargo.text
+    assert not second_cargo.json()["may_issue"] and not second_cargo.json()["may_correct_packaging"]
+    stale_issue = await api.post(
+        f"{second[0]}/cargo/{second[1]['source_key']}/issue",
+        json=_cargo_issue_payload(second_cargo.json()),
+    )
+    assert stale_issue.status_code == 409, stale_issue.text
+    async with factory() as session:
+        existing_acts = (await session.scalars(text(
+            "SELECT id FROM wms.physical_shipment_act WHERE document_id = :invoice ORDER BY id",
+        ), {"invoice": world["document_id"]})).all()
+    assert existing_acts == [first_issue.json()["act_id"]]
+
+    _actor(api, world, "accounting")
+    cancelled = await api.post(f"{second[2]}/paper-waybill/{second[4]['registration_id']}/cancel", json={
+        **world["identity"], "request_key": str(uuid4()), "expected_registration_digest": second[4]["digest"],
+        "reason": "Остаток счёта уменьшился после первой выдачи",
+    })
+    assert cancelled.status_code == 201, cancelled.text
+    cancelled_rows = await api.get(second[2] + "/cargo", params={
+        **world["identity"], "source_key": second[1]["source_key"],
+    })
+    assert cancelled_rows.status_code == 200, cancelled_rows.text
+    obsolete, = cancelled_rows.json()["items"]
+    assert obsolete["state"] == "blocked" and obsolete["paper"]["state"] == "cancelled"
+    cancelled_print = await api.get(second_url, params=second_params)
+    assert cancelled_print.status_code == 409, cancelled_print.text
+
+    replacement = await prepare("000265")
+    replacement_url = f"{replacement[2]}/cargo/{replacement[1]['source_key']}/paper-preview"
+    replacement_params = {
+        "kind": "tn", "confirmation_id": replacement[3]["confirmation_id"],
+        "confirmation_digest": replacement[3]["digest"],
+        "registration_id": replacement[4]["registration_id"],
+        "registration_digest": replacement[4]["digest"],
+    }
+    replacement_print = await api.get(replacement_url, params=replacement_params)
+    assert replacement_print.status_code == 200, replacement_print.text
+    assert "с НДС 480,09 BYN" in replacement_print.text
+    assert replacement[4]["snapshot"]["goods_amounts"]["totals"] == {
+        "gross": "480.09", "net": "400.08", "tax": "80.01",
+    }
+    _actor(api, world, "wms")
+    ready = await api.get(f"{replacement[0]}/cargo/{replacement[1]['source_key']}")
+    assert ready.status_code == 200 and ready.json()["may_issue"], ready.text
+    second_issue = await api.post(
+        f"{replacement[0]}/cargo/{replacement[1]['source_key']}/issue",
+        json=_cargo_issue_payload(ready.json()),
+    )
+    assert second_issue.status_code == 201 and second_issue.json()["state"] == "issued", second_issue.text
+    async with factory() as session:
+        all_acts = (await session.scalars(text(
+            "SELECT id FROM wms.physical_shipment_act WHERE document_id = :invoice ORDER BY id",
+        ), {"invoice": world["document_id"]})).all()
+    assert all_acts == [first_issue.json()["act_id"], second_issue.json()["act_id"]]
