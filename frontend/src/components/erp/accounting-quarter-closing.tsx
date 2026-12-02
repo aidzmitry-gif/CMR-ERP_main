@@ -48,7 +48,7 @@ type SavedSettlements = {
     document_date?: string; balance_kind: string; closing_byn: string;
   }[];
 };
-type HistoricalActivity = { inflow_cents: number; outflow_cents: number };
+type HistoricalActivity = { lines: number; inflow_cents: number; outflow_cents: number };
 type HistoricalReport = Omit<ExportReport, "organization_id" | "trial_balance"> & {
   balance: { equity: string; difference: string };
   historical_pnl: { totals: { net_profit: number; net_sales: number; gross_profit: number; operating_profit: number } };
@@ -371,6 +371,86 @@ function ReportAmounts({ rows }: { rows: readonly (readonly [string, number])[] 
     </div>)}</dl>;
 }
 
+type HistoricalSourceRow = {
+  entry_id: number; line_id: number; date: string; direction: "Dr" | "Cr"; cents: number; posting_source: string;
+};
+type PostingLine = { id: number; account_code: string; account_title: string; side: string; amount: string };
+const sourcePageSize = 25;
+
+function HistoricalPosting({ org, row }: { org: number; row: HistoricalSourceRow }) {
+  const [line, setLine] = useState<PostingLine>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ id: number; source: string; lines: PostingLine[] }>(
+      `/api/accounting/organizations/${org}/entries/${row.entry_id}`, { signal: controller.signal },
+    ).then(posting => {
+      const selected = posting.lines.find(item => item.id === row.line_id);
+      if (posting.id !== row.entry_id || posting.source !== row.posting_source || !selected) {
+        throw new Error("Проводка не совпадает со строкой сохранённого отчёта.");
+      }
+      if (!controller.signal.aborted) setLine(selected);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Проводка недоступна.");
+    });
+    return () => controller.abort();
+  }, [org, row]);
+  if (error) return <p role="alert" className="text-sm">{error}</p>;
+  if (!line) return <p role="status" className="text-sm text-muted">Открываем проводку…</p>;
+  return <p className="mt-1 break-words text-sm">Строка № {line.id} · {line.side === "debit" ? "Дт" : "Кт"} {line.account_code}
+    {line.account_title && ` · ${line.account_title}`} · {money(line.amount)} BYN</p>;
+}
+
+function HistoricalSourcePage({ org, path, page, onPage }: {
+  org: number; path: string; page: number; onPage: (page: number) => void;
+}) {
+  const [data, setData] = useState<{ rows: HistoricalSourceRow[]; total: number }>();
+  const [error, setError] = useState("");
+  const [selected, setSelected] = useState<number>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<NonNullable<typeof data>>(`${path}&page=${page}&limit=${sourcePageSize}`, { signal: controller.signal })
+      .then(result => { if (!controller.signal.aborted) setData(result); })
+      .catch(cause => {
+        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Строки отчёта недоступны.");
+      });
+    return () => controller.abort();
+  }, [path, page]);
+  if (error) return <p role="alert" className="text-sm">{error}</p>;
+  if (!data) return <p role="status" className="text-sm text-muted">Загружаем строки…</p>;
+  if (!data.total) return <p className="text-sm text-muted">По этой сумме нет строк.</p>;
+  return <>
+    <ul className="my-2 divide-y divide-line">{data.rows.map(row => <li key={row.line_id} className="py-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
+        <button type="button" className="min-h-8 text-accent underline" aria-expanded={selected === row.line_id}
+          aria-label={`Проводка № ${row.entry_id}, строка № ${row.line_id}`}
+          onClick={() => setSelected(selected === row.line_id ? undefined : row.line_id)}>Проводка № {row.entry_id}</button>
+        <span className="tabular-nums">{reportDate(row.date)} · {row.direction === "Dr" ? "Дт" : "Кт"} · {money(fromCents(row.cents))} BYN</span>
+      </div>
+      {selected === row.line_id && <HistoricalPosting org={org} row={row} />}
+    </li>)}</ul>
+    {data.total > sourcePageSize && <nav className="flex flex-wrap items-center gap-2" aria-label="Страницы расшифровки">
+      <Button variant="secondary" disabled={page === 1} onClick={() => onPage(page - 1)}>Назад</Button>
+      <span className="text-sm">{page} из {Math.ceil(data.total / sourcePageSize)}</span>
+      <Button variant="secondary" disabled={page * sourcePageSize >= data.total} onClick={() => onPage(page + 1)}>Дальше</Button>
+    </nav>}
+  </>;
+}
+
+function HistoricalSources({ saved, kind, group, title }: {
+  saved: Saved; kind: "cashflow" | "vat"; group: string; title: string;
+}) {
+  const [page, setPage] = useState(1);
+  const [open, setOpen] = useState(false);
+  const org = saved.organization_id;
+  const url = `/api/accounting/organizations/${org}/quarters/${saved.quarter}/historical-onec-report/${saved.receipt_id}/sources`;
+  const params = new URLSearchParams({ kind, digest: saved.digest, group });
+  return <details onToggle={event => setOpen(event.currentTarget.open)} className="mb-2">
+    <summary className="cursor-pointer py-1 text-sm text-accent" aria-label={`Проводки. ${title}`}>Проводки</summary>
+    {open && <HistoricalSourcePage key={page} org={org} path={`${url}?${params}`} page={page} onPage={setPage} />}
+  </details>;
+}
+
 function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: boolean; onClose: () => void }) {
   const { pnl, balance } = saved.report;
   const historical = saved.historical;
@@ -512,6 +592,7 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
             return movement && <section key={key} className="border-t border-line pt-2">
               <h4 className="text-sm font-semibold">{title}</h4>
               <ReportAmounts rows={[["Поступления", movement.inflow_cents], ["Выбытия", movement.outflow_cents]]} />
+              {movement.lines > 0 && <HistoricalSources saved={saved} kind="cashflow" group={key} title={title} />}
             </section>;
           })}
         </div>}
@@ -534,13 +615,16 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
       </div>}
       {reportKind === "vat" && historical && <div className={card}>
         <h3 className="font-semibold">Регистр НДС</h3>
-        <ReportAmounts rows={([
+        {([
           ["input_accrual", "Входящий НДС"], ["input_distribution", "Распределённый входящий НДС"],
           ["output_accrual", "Начисленный НДС"], ["output_return", "НДС по возвратам"],
-        ] as const).flatMap(([key, label]) => {
+        ] as const).map(([key, label]) => {
           const amount = historical.historical_vat.signed_cents[key];
-          return amount === undefined ? [] : [[label, amount] as const];
-        })} />
+          return amount === undefined ? null : <div key={key}>
+            <ReportAmounts rows={[[label, amount]]} />
+            <HistoricalSources saved={saved} kind="vat" group={key} title={label} />
+          </div>;
+        })}
         <p className="text-sm">Записей в книге покупок: {historical.historical_vat.purchase_events}</p>
       </div>}
     </div>

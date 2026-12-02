@@ -2630,6 +2630,30 @@ async def historical_onec_saved_report(org_id: int, quarter: str, receipt_id: in
     return report
 
 
+@router.get("/organizations/{org_id}/quarters/{quarter}/historical-onec-report/{receipt_id}/sources")
+async def historical_onec_saved_report_sources(
+    org_id: int, quarter: str, receipt_id: int, response: Response,
+    kind: Literal["cashflow", "vat"], digest: Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")],
+    group: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
+    page: Annotated[int, Query(ge=1, le=10000)] = 1,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    ctx=Depends(member),
+):
+    from modules.accounting.onec_ledger_close import saved_report_sources
+
+    chief(ctx)
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        rows = await saved_report_sources(ctx[0], org_id, quarter, receipt_id, digest, kind, group)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    if rows is None:
+        raise HTTPException(404, "Строки сохранённого отчёта не найдены.", headers=headers)
+    response.headers.update(headers)
+    start = (page - 1) * limit
+    return {"rows": rows[start:start + limit], "total": len(rows)}
+
+
 @router.get("/organizations/{org_id}/onec-sale-cost/{document}/source/{month}/{version}")
 async def onec_sale_cost_source(org_id: int, document: UUID, month: str, version: int, response: Response,
                                ctx=Depends(member)):

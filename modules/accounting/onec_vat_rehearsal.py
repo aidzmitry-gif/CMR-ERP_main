@@ -42,6 +42,13 @@ def _result(row):
             "signed_cents": dict(cents), "purchase_events": len(snap["purchase_events"])}
 
 
+async def saved_groups(session, org_id, quarter, receipt_id, digest):
+    saved = await _saved(session, org_id, quarter)
+    if saved is None or saved.id != receipt_id or saved.detail["digest"] != digest:
+        raise service.AccountingError("Сохранённый регистр НДС не совпадает с отчётом закрытия.")
+    return saved.detail["snapshot"]["groups"]
+
+
 async def register(session, org_id, quarter, source_receipt_id, source_digest, vat, *, cutover_plan=None):
     await service.lock_organization(session, org_id)
     if cutover_plan is None:

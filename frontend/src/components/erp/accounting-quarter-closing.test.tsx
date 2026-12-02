@@ -262,7 +262,8 @@ it("opens all five reports from the verified cutover without sending a close com
       ...reportPeriod, status: "closed_periods", pending_documents: 0, trial_balance: [],
       balance: { equity: "120.00", difference: "0.00" },
       historical_pnl: { totals: { net_profit: 12055, net_sales: 35010, gross_profit: 25011, operating_profit: 14020 } },
-      historical_cashflow: { opening_cents: 500, closing_cents: 9000, activities: {} },
+      historical_cashflow: { opening_cents: 500, closing_cents: 9000,
+        activities: { operating: { lines: 1, inflow_cents: 8500, outflow_cents: 0 } } },
       historical_vat: { signed_cents: { output_accrual: 9806, output_return: -37 }, purchase_events: 2 },
       historical_account_reconciliation: [{
         month: "2026-07", accounts: [{ account: "41", opening_cents: 900, debit_cents: 1200, credit_cents: 800, closing_cents: 1300 }],
@@ -270,11 +271,30 @@ it("opens all five reports from the verified cutover without sending a close com
     },
   };
   let report = { ...archive, digest: "b".repeat(64) };
+  const reportPath = "/api/accounting/organizations/9/quarters/2026-Q3/historical-onec-report/5";
+  const postingSource = "1c:ledger:fixture:source:2026-07-14";
+  let voucherMatches = true;
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     expect(init?.method).toBeUndefined();
     if (url.endsWith("-history")) return response({ ...basis, receipts: [] });
     if (url.includes("-readiness?")) return response({ ...basis, historical_cutover: cutover });
-    expect(url).toBe("/api/accounting/organizations/9/quarters/2026-Q3/historical-onec-report/5?view=summary");
+    if (url.startsWith(reportPath + "/sources?")) {
+      const params = new URLSearchParams(url.split("?")[1]);
+      expect(params.get("digest")).toBe(digest);
+      expect(params.get("page")).toBe("1");
+      expect(params.get("limit")).toBe("25");
+      const cash = params.get("kind") === "cashflow";
+      expect(params.get("group")).toBe(cash ? "operating" : "output_return");
+      return response({ total: 1, rows: [{ entry_id: 35, line_id: cash ? 45 : 46,
+        date: "2026-07-14", direction: cash ? "Dr" : "Cr", cents: cash ? 8500 : -37, posting_source: postingSource }] });
+    }
+    if (url === "/api/accounting/organizations/9/entries/35") {
+      return response({ id: 35, source: voucherMatches ? postingSource : "other", lines: [
+        { id: 45, account_code: "51", account_title: "Расчётный счёт", side: "debit", amount: "85.00" },
+        { id: 46, account_code: "68", account_title: "НДС", side: "credit", amount: "0.37" },
+      ] });
+    }
+    expect(url).toBe(reportPath + "?view=summary");
     return response(report);
   });
   vi.stubGlobal("fetch", fetcher);
@@ -295,10 +315,28 @@ it("opens all five reports from the verified cutover without sending a close com
   expect(view.getByText("Капитал 120,00 BYN")).toBeVisible();
   fireEvent.click(view.getByRole("button", { name: "ДДС" }));
   expect(view.getByText(/90,00 BYN/)).toBeVisible();
+  function showPostings(title: string) {
+    const details = view.getByLabelText(`Проводки. ${title}`).closest("details")!;
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+  }
+  expect(fetcher.mock.calls.some(([url]) => url.includes("/sources?"))).toBe(false);
+  showPostings("Текущая деятельность");
+  fireEvent.click(await view.findByRole("button", { name: "Проводка № 35, строка № 45" }));
+  expect(await view.findByText(/Строка № 45/)).toHaveTextContent("Дт 51 · Расчётный счёт · 85,00 BYN");
   fireEvent.click(view.getByRole("button", { name: "ОСВ" }));
   expect(view.getByRole("button", { name: "Скачать ОСВ с аналитикой" })).toBeVisible();
   fireEvent.click(view.getByRole("button", { name: "НДС" }));
   expect(view.getByText("-0,37 BYN")).toBeVisible();
+  showPostings("НДС по возвратам");
+  const vatPosting = await view.findByRole("button", { name: "Проводка № 35, строка № 46" });
+  voucherMatches = false;
+  fireEvent.click(vatPosting);
+  expect(await view.findByRole("alert")).toHaveTextContent("Проводка не совпадает со строкой");
+  voucherMatches = true;
+  fireEvent.click(vatPosting);
+  fireEvent.click(vatPosting);
+  expect(await view.findByText(/Строка № 46/)).toHaveTextContent("Кт 68 · НДС · 0,37 BYN");
 });
 
 it("refreshes readiness after a conflict without retrying the write", async () => {

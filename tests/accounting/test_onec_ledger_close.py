@@ -241,6 +241,23 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             "lines": 1, "net_cents": 100, "inflow_cents": 100, "outflow_cents": 0,
         }
         assert len(cashflow["details"]) == 1 and cashflow["details"][0]["line_id"] > 0
+    if case in {"historical-evidence", "bank-cashflow"}:
+        kind, group = ("vat", "output_accrual") if case == "historical-evidence" else ("cashflow", "operating")
+        path = closed["report_path"] + "/sources"
+        params = {"kind": kind, "group": group, "digest": closed["digest"], "limit": 1}
+        sources = await api.get(path, params=params)
+        assert sources.status_code == 200 and sources.headers["Cache-Control"] == "private, no-store"
+        assert sources.json()["total"] == 1
+        row, = sources.json()["rows"]
+        assert row["group"] == group and row["cents"] == 100
+        posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
+        assert posting.status_code == 200 and row["posting_source"] == posting.json()["source"]
+        assert row["line_id"] in {line["id"] for line in posting.json()["lines"]}
+        assert (await api.get(path, params={**params, "page": 2})).json() == {"total": 1, "rows": []}
+        assert (await api.get(path, params={**params, "group": "other"})).json() == {"total": 0, "rows": []}
+        assert (await api.get(path, params={**params, "digest": "0" * 64})).status_code == 409
+        assert (await api.get(path.replace("2026-Q3", "2026-Q4"), params=params)).status_code == 404
+        assert (await api.get(path, params=params, headers={"X-User": "unrelated-user"})).status_code in {401, 403}
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     async with factory.begin() as session:

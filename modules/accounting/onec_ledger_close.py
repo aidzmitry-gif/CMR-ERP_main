@@ -144,6 +144,34 @@ async def saved_report(session, org_id, quarter, receipt_id):
     return None
 
 
+async def saved_report_sources(session, org_id, quarter, receipt_id, digest, kind, group):
+    from modules.accounting.onec_vat_rehearsal import saved_groups
+
+    report = await saved_report(session, org_id, quarter, receipt_id)
+    if report is None:
+        return None
+    if report["digest"] != digest:
+        raise service.AccountingError("Изменилась контрольная сумма сохранённого отчёта.")
+    snapshot = report["report"]
+    if kind == "cashflow":
+        cashflow = snapshot.get("historical_cashflow")
+        if cashflow is None:
+            return None
+        claims = ((row["activity"], row["recorder_type"], row["recorder"], row) for row in cashflow["details"])
+    else:
+        vat = snapshot.get("historical_vat")
+        if vat is None:
+            return None
+        groups = await saved_groups(session, org_id, quarter, vat["receipt_id"], vat["digest"])
+        claims = ((item["kind"], item["recorder_type"], item["recorder"], row)
+                  for item in groups for row in item["ledger_lines"])
+    fields = ("entry_id", "line_id", "date", "direction", "cents")
+    return [{**{field: row[field] for field in fields}, "group": category,
+             "recorder_type": recorder_type, "recorder": recorder,
+             "posting_source": onec_ledger_replay.entry_source(recorder_type, UUID(recorder), row["date"])}
+            for category, recorder_type, recorder, row in claims if group is None or group == category]
+
+
 async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_cash=None, historical_trial=None,
                    cutover_plan=None):
     from modules.accounting.onec_cash_rehearsal import verified_report
