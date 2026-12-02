@@ -999,12 +999,14 @@ export async function setPrimaryContact(contactId: number, clientId?: number): P
 
 export interface ChatItem {
   deal_id: number;
+  message_id?: number;
   number: string;
   company: string;
   last_text: string;
   channel: string;
   direction: string;
   unread?: number;
+  created_at?: string | null;
 }
 
 /** Диалоги для панели «Чаты и дела» (сделки с последним сообщением). */
@@ -1020,6 +1022,9 @@ export async function fetchChats(): Promise<ChatItem[] | null> {
         && typeof chat.number === "string" && typeof chat.company === "string"
         && typeof chat.last_text === "string" && typeof chat.channel === "string"
         && typeof chat.direction === "string"
+        && (chat.message_id === undefined || (
+          Number.isInteger(chat.message_id) && chat.message_id > 0 && chat.message_id <= 2_147_483_647
+        ))
         && (chat.unread === undefined || (Number.isSafeInteger(chat.unread) && chat.unread >= 0));
     })) return null;
     return data as ChatItem[];
@@ -1631,24 +1636,39 @@ export interface DealMsg {
 }
 
 /** Омниканальная история переписки по сделке (клиент, через /api). */
-export async function fetchMessages(dealId: string): Promise<DealMsg[]> {
-  const res = await fetch(`/api/sales/deals/${dealId}/messages`, { cache: "no-store" });
+export async function fetchMessages(dealId: string, readBook?: (book: string) => void): Promise<DealMsg[]> {
+  const suffix = readBook ? "?with_context=true" : "";
+  const res = await fetch(`/api/sales/deals/${dealId}/messages${suffix}`, { cache: "no-store" });
   if (!res.ok) throw new Error(String(res.status));
-  const rows: unknown = await res.json();
+  const data: unknown = await res.json();
+  let rows = data;
+  let book: string | undefined;
+  if (readBook) {
+    if (!data || typeof data !== "object" || !("messages" in data) || !("book" in data)
+      || typeof data.book !== "string" || !/^(?:0:0|[1-9]\d*:[1-9]\d*)$/.test(data.book)) {
+      throw new Error("malformed_response");
+    }
+    rows = data.messages;
+    book = data.book;
+  }
   if (!Array.isArray(rows) || !rows.every((row) => row && Number.isSafeInteger(row.id) && row.id > 0
     && [row.channel, row.direction, row.author, row.text, row.created_at].every((value) => typeof value === "string"))) {
     throw new Error("malformed_response");
   }
+  if (book) readBook?.(book);
   return rows as DealMsg[];
 }
 
 /** Отправить сообщение по сделке (канал + текст). */
-export async function sendMessage(dealId: string, channel: string, text: string, requestKey?: string): Promise<boolean> {
+export async function sendMessage(
+  dealId: string, channel: string, text: string, requestKey?: string, expectedBook?: string,
+): Promise<boolean> {
   try {
     const res = await fetch(`/api/sales/deals/${dealId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel, text, author: "Менеджер", direction: "out", request_key: requestKey }),
+      body: JSON.stringify({ channel, text, author: "Менеджер", direction: "out",
+        request_key: requestKey, expected_book: expectedBook }),
     });
     return res.ok;
   } catch {

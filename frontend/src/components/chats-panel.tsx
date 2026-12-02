@@ -2,14 +2,19 @@
 
 import { MessageSquareText, Plus, X } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { type MouseEvent, useEffect, useId, useRef, useState } from "react";
+import { ConnectedChatsPanel } from "@/components/connected-chats-panel";
 import { type ChatItem, fetchChats } from "@/lib/api";
+import { captureAuthGeneration } from "@/lib/auth-generation";
+import { hasDealBoardReturn } from "@/lib/deal-board-return";
+import { INSTALLATION_CHANGED, INSTALLATION_STORAGE_KEY, readInstallationMarker } from "@/lib/installation-events";
+import { fetchInstanceOrganization, type InstanceOrganization } from "@/lib/instance-organization";
+import { workReturnPath } from "@/lib/sales-work-return";
 
-/**
- * Диалог с необязательным счётчиком непрочитанных. Поле `unread` приходит из
- * бэкенда опционально — общий тип `ChatItem` намеренно НЕ расширяем здесь.
- */
-type ChatWithUnread = ChatItem & { unread?: number };
+function feedScope() {
+  return JSON.stringify([captureAuthGeneration(), readInstallationMarker()]);
+}
 
 function initials(name: string): string {
   return name
@@ -21,23 +26,108 @@ function initials(name: string): string {
     .toUpperCase();
 }
 
-export function ChatsPanel({ compact = false }: { compact?: boolean }) {
+type Props = { compact?: boolean; titleId: string };
+
+export function ChatsPanel({ compact = false, titleId }: { compact?: boolean; titleId?: string }) {
+  const generatedTitleId = useId();
+  const labelId = titleId ?? generatedTitleId;
+  const [organization, setOrganization] = useState<InstanceOrganization | Error | null>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const auth = captureAuthGeneration();
+    void fetchInstanceOrganization(controller.signal).then(value => {
+      if (!controller.signal.aborted && captureAuthGeneration() === auth) setOrganization(value.revision ? value : null);
+    }).catch((error: unknown) => {
+      if (!controller.signal.aborted && captureAuthGeneration() === auth) {
+        setOrganization(error instanceof Error ? error : new Error("Не удалось загрузить панель чатов."));
+      }
+    });
+    return () => controller.abort();
+  }, [attempt]);
+  if (organization === undefined) {
+    const loading = <span role="status" aria-label="Загрузка панели чатов" className="flex h-9 w-9 items-center justify-center text-muted">
+      <MessageSquareText size={19} />
+    </span>;
+    return compact ? loading : <aside className="hidden w-[68px] shrink-0 md:block">{loading}</aside>;
+  }
+  if (organization instanceof Error) {
+    return <div className={`max-w-52 space-y-1 p-2 text-sm ${compact ? "md:hidden" : "hidden md:block"}`}>
+      <p role="alert">{organization.message}</p>
+      <button type="button" className="rounded-lg border border-line px-2 py-1" onClick={() => {
+        setOrganization(undefined);
+        setAttempt(current => current + 1);
+      }}>Повторить загрузку чатов</button>
+    </div>;
+  }
+  if (organization) return <ConnectedChatsPanel compact={compact} titleId={labelId} organization={organization} />;
+  return <LegacyChatsPanel compact={compact} titleId={labelId} />;
+}
+
+export function LegacyChatsPanel({ compact = false, titleId }: Props) {
+  const router = useRouter();
   const dialog = useRef<HTMLDialogElement>(null);
-  const titleId = useId();
   const [open, setOpen] = useState(false);
-  const [chats, setChats] = useState<ChatWithUnread[] | null>(null);
+  const [followingConversation, setFollowingConversation] = useState(false);
+  const [chats, setChats] = useState<ChatItem[] | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (compact && !open) return;
     let active = true;
-    void fetchChats().then((items) => {
-      if (active) { setChats(items); setLoadError(items === null); }
-    }, () => {
-      if (active) { setChats(null); setLoadError(true); }
-    });
-    return () => { active = false; };
+    let version = 0;
+    let pending = false;
+    let recheck = false;
+    let scope = feedScope();
+
+    function refresh(clear = false) {
+      const nextScope = feedScope();
+      if (clear || nextScope !== scope) {
+        setChats(null);
+        setLoadError(false);
+      } else if (pending) {
+        recheck = true;
+        return;
+      }
+      scope = nextScope;
+      pending = true;
+      recheck = false;
+      const request = ++version;
+      void fetchChats().then(complete, () => complete(null));
+
+      function complete(items: ChatItem[] | null) {
+        if (!active || version !== request) return;
+        pending = false;
+        if (feedScope() !== nextScope) {
+          refresh(true);
+          return;
+        }
+        if (!recheck || items === null) {
+          setChats(items);
+          setLoadError(items === null);
+        }
+        if (recheck) refresh();
+      }
+    }
+
+    const onReturn = () => { if (!document.hidden) refresh(); };
+    const onInstallationChange = () => refresh(true);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === INSTALLATION_STORAGE_KEY || event.key === null) onInstallationChange();
+    };
+    refresh();
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener(INSTALLATION_CHANGED, onInstallationChange);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener(INSTALLATION_CHANGED, onInstallationChange);
+      window.removeEventListener("storage", onStorage);
+    };
   }, [compact, open, attempt]);
 
   function retry() {
@@ -50,8 +140,43 @@ export function ChatsPanel({ compact = false }: { compact?: boolean }) {
     if (compact && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) dialog.current?.close();
   }
 
+  function openConversation(event: MouseEvent<HTMLAnchorElement>) {
+    closeOnNavigation(event);
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const destination = new URL(event.currentTarget.href);
+    const { hash, pathname } = destination;
+    if (!compact && event.detail > 0) setFollowingConversation(true);
+    if (pathname !== window.location.pathname) {
+      const current = new URL(window.location.href);
+      const currentDeal = /^\/crm\/deals\/([1-9][0-9]*)$/.exec(current.pathname)?.[1];
+      if (!currentDeal) return;
+      const sourceDeal = current.searchParams.get("returnDeal") ?? currentDeal;
+      const workToken = current.searchParams.get("workReturn");
+      const boardToken = current.searchParams.get("boardReturn");
+      if (workToken && workReturnPath(sourceDeal, workToken)) {
+        destination.searchParams.set("workReturn", workToken);
+      } else if (boardToken && hasDealBoardReturn(sourceDeal, boardToken)) {
+        destination.searchParams.set("boardReturn", boardToken);
+      } else {
+        return;
+      }
+      destination.searchParams.set("returnDeal", sourceDeal);
+      event.preventDefault();
+      router.push(destination.pathname + destination.search + hash);
+      return;
+    }
+    event.preventDefault();
+    if (!hash) return;
+    if (hash !== window.location.hash) {
+      window.location.hash = hash;
+      return;
+    }
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  }
+
   const panel = (
-      <div className={compact ? "flex max-h-[80dvh] flex-col bg-surface" : "chat-rail absolute inset-y-0 right-0 z-30 flex flex-col overflow-hidden border-l border-line bg-surface shadow-sm transition-[width] duration-300 ease-out"}>
+      <div data-following={followingConversation ? "" : undefined} onPointerLeave={() => setFollowingConversation(false)}
+        className={compact ? "flex max-h-[80dvh] flex-col bg-surface" : "chat-rail absolute inset-y-0 right-0 z-30 flex flex-col overflow-hidden border-l border-line bg-surface shadow-sm transition-[width] duration-300 ease-out"}>
         <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3.5">
           <h3 id={titleId} className={`truncate font-semibold text-ink ${compact ? "" : "chat-rail-detail transition-opacity duration-200"}`}>
             Лента
@@ -89,11 +214,12 @@ export function ChatsPanel({ compact = false }: { compact?: boolean }) {
           )}
           {chats?.map((c) => {
             const unread = c.unread ?? 0;
+            const messageFragment = c.message_id ? `#crm-message-${c.message_id}` : "";
             return (
               <Link
-            onClick={closeOnNavigation}
+                onClick={openConversation}
                 key={c.deal_id}
-                href={`/crm/deals/${c.deal_id}`}
+                href={`/crm/deals/${c.deal_id}${messageFragment}`}
                 className="flex items-center gap-3 px-4 py-2.5 hover:bg-sunken"
               >
                 <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-blue-500 to-indigo-500 text-xs font-semibold text-white">

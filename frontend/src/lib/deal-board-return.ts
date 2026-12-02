@@ -106,6 +106,11 @@ function currentSelection() {
   return visit;
 }
 
+export function hasDealBoardReturn(dealId: string, token: string | null): boolean {
+  const visit = currentSelection();
+  return Boolean(visit && visit.token === token && (visit.destinationDealId ?? visit.selection.dealId) === dealId);
+}
+
 export function hasEarlyBoardReturn(dealId: string, token: string | undefined): boolean {
   if (!token || window.location.pathname !== BOARD_PATH) return false;
   const visit = currentSelection();
