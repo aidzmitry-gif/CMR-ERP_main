@@ -1,7 +1,8 @@
 """БД-тесты «Сделки 2.0»: отказ+причины (SALES-40), история стадий (SALES-43),
 прогноз (SALES-44), счётчик непрочитанных (SALES-49). SQLite в памяти."""
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -87,6 +88,7 @@ async def _erp_invoice_command(api, session):
     from modules.sales.client_document_register import DealClientBinding, preview_snapshot
     from modules.sales.models import Deal, DealItem
     from modules.wms.models import StockMovement, WarehouseDirectory
+    from tests.test_catalog_invoice_issuance import _grant_invoice_access
 
     api.headers["X-User"] = "issuer"
     org = Organization(name="Synthetic invoice seller", unp="950000001")
@@ -141,6 +143,8 @@ async def _erp_invoice_command(api, session):
             "pricing_evidence": "Explicit synthetic confirmed goods-line prices",
         }
         if preview:
+            if reserve_mode == "stock":
+                await _grant_invoice_access(api, {"org": org_id})
             response = await api.post(f"/sales/deals/{deal_id}/invoice-preview", json=base)
             assert response.status_code == 200, response.text
             current = response.json()
@@ -1270,12 +1274,25 @@ async def test_board_funnel_filter(api, _deals_v2_parties):
 # ── Слайс 3: воронка «Тендеры» ──────────────────────────────────────────────────
 async def test_board_funnel_tenders(api, _deals_v2_parties):
     await api.get("/sales/stages")  # материализовать канон всех воронок
-    await _new_deal(api, "T-1", stage="tn_bidding", funnel="tenders")
+    deal = await _new_deal(api, "T-1", stage="tn_announced", funnel="tenders")
+    path = f"/sales/deals/{deal['id']}"
+    assert (await api.patch(path, json={"stage": "tn_bidding"})).status_code == 422
+    deadline = await api.post(path + "/tender-commands", json={
+        "action": "deadline", "request_key": str(uuid4()), "expected_deadline_version": None,
+        "deadline_at": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+    })
+    assert deadline.status_code == 200, deadline.text
+    submitted = await api.post(path + "/tender-commands", json={
+        "action": "submit", "request_key": str(uuid4()),
+        "expected_deadline_version": deadline.json()["deadline_version"],
+    })
+    assert submitted.status_code == 200, submitted.text
+    bidding = await api.patch(path, json={"stage": "tn_bidding"})
+    assert bidding.status_code == 200, bidding.text
     b_tn = (await api.get("/sales/board?funnel=tenders")).json()
     cols_tn = [st["id"] for st in b_tn["stages"]]
     assert cols_tn == ["tn_announced", "tn_submitted", "tn_bidding", "tn_won", "tn_lost"]
-    n_tn = sum(st["count"] for st in b_tn["stages"])
-    assert n_tn == 1
+    assert {stage["id"]: stage["count"] for stage in b_tn["stages"] if stage["count"]} == {"tn_bidding": 1}
 
     funnels = (await api.get("/sales/funnels")).json()
     codes = {f["code"] for f in funnels}

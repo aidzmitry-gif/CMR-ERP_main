@@ -1,4 +1,5 @@
 """Standalone own deal closure must use canonical audited transitions."""
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -48,9 +49,14 @@ LOSS_HEADERS = {**OWN, "X-Expected-Principal": OWN["X-User"]}
 
 async def test_own_close_reopen_requires_canonical_route_and_preserves_deadlines(api, session):
     client_id=await setup_client(api,session)
+    contact = await api.post(f'/sales/clients/{client_id}/contacts', headers=OWN, json={
+        'full_name': 'Synthetic outcome contact', 'request_key': 'outcome-contact',
+    })
+    assert contact.status_code == 201, contact.text
+    next_step_at = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
     created=await api.post('/sales/deals',headers=OWN,json={
         'number':'OUTCOME-OWN','title':'Synthetic','counterparty':'ignored',
-        'crm_client_id':client_id,'next_step':'Follow up','next_step_at':'2026-09-15T07:00:00',
+        'crm_client_id':client_id,'next_step':'Follow up','next_step_at':next_step_at,
         'ship_deadline':'2026-09-20','expected_close_date':'2026-09-18'})
     assert created.status_code==201,created.text
     deal=created.json()
@@ -72,7 +78,8 @@ async def test_own_close_reopen_requires_canonical_route_and_preserves_deadlines
     assert (await api.post(path+'/win',headers=OWN)).status_code==409
     assert (await api.patch(path,headers=OWN,json={'stage':'qual','closed_date':'01.01.2000'})).status_code==422
     reopened=await api.patch(path,headers=OWN,json={'stage':'qual'})
-    assert reopened.status_code==200 and reopened.json()['closed_date'] is None
+    assert reopened.status_code == 200, reopened.text
+    assert reopened.json()['closed_date'] is None
     loss_body = await owned_loss_payload(api, session, deal['id'], comment='Synthetic reason')
     lost = await api.post(path+'/lose', headers=LOSS_HEADERS, json=loss_body)
     assert lost.status_code == 200, lost.text
@@ -97,6 +104,7 @@ async def test_own_close_reopen_requires_canonical_route_and_preserves_deadlines
 
 
 async def test_numeric_director_and_unlinked_own_cannot_bypass_closure(api,session,synthetic_sales_party):
+    counterparty_id = synthetic_sales_party.id
     client_id=await setup_client(api,session)
     base={'number':'DIRECTOR-NUMERIC','title':'Synthetic','counterparty':'ignored',
           'crm_client_id':client_id,'owner_id':651,'stage':'won'}
@@ -104,9 +112,11 @@ async def test_numeric_director_and_unlinked_own_cannot_bypass_closure(api,sessi
     response=await api.post('/sales/deals',json={**base,'stage':'new'})
     assert response.status_code==201,response.text
     assert (await api.patch(f"/sales/deals/{response.json()['id']}",json={'stage':'lost'})).status_code==409
-    unlinked={'number':'OWN-UNLINKED','title':'Synthetic','counterparty':'Legacy','counterparty_id':synthetic_sales_party.id,'stage':'won'}
+    unlinked={'number':'OWN-UNLINKED','title':'Synthetic','counterparty':'Legacy','counterparty_id':counterparty_id,'stage':'won'}
     assert (await api.post('/sales/deals',headers=OWN,json=unlinked)).status_code==422
-    assert (await api.post('/sales/deals',headers=OWN,json={**unlinked,'stage':'cond_lost'})).status_code==201
+    deferred = await api.post('/sales/deals', headers=OWN, json={**unlinked, 'stage': 'cond_lost'})
+    assert deferred.status_code == 422 and deferred.json()['detail']['code'] == 'crm_conditional_refusal_requires_deferral'
+    assert (await api.post('/sales/deals',headers=OWN,json={**unlinked,'stage':'new'})).status_code==201
 
 
 async def test_disabled_terminal_stage_cannot_be_invented_by_closure(api,session):

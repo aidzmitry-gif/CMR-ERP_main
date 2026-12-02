@@ -13,7 +13,7 @@ from tests.test_invoice_issuance import command, create, seed
 
 @pytest.mark.parametrize("corruption", [None, "missing_receipt", "changed_receipt", "changed_original", "no_book_access", "cancelled"])
 async def test_erp_invoice_email_requires_receipt_original_and_current_book(api, session, monkeypatch, corruption):
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     cmd, _ = await command(api, ids, base)
     reply = await create(api, ids, cmd)
     assert reply.status_code == 201, reply.text
@@ -51,7 +51,7 @@ async def test_erp_invoice_email_requires_receipt_original_and_current_book(api,
 @pytest.mark.parametrize('operation', ['options', 'attachment'])
 async def test_invoice_status_rechecked_after_book_lock(api, session, monkeypatch, operation):
     """Simulate a cancellation committed while the caller waited for book authority."""
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     cmd, _ = await command(api, ids, base)
     reply = await create(api, ids, cmd)
     assert reply.status_code == 201, reply.text
