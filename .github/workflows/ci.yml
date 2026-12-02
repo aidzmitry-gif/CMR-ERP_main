@@ -184,7 +184,7 @@ jobs:
           overwrite: true
 
   backend:
-    needs: backend-shards
+    needs: [backend-shards, e2e]
     if: always()
     name: Backend (unit + api + integration)
     runs-on: ubuntu-24.04
@@ -209,8 +209,16 @@ jobs:
         with:
           pattern: backend-shard-*
           path: ${{ runner.temp }}/backend-shards
+      - name: Download browser backend coverage
+        if: always() && needs.e2e.result == 'success'
+        uses: actions/download-artifact@v5
+        with:
+          name: browser-backend-coverage
+          path: ${{ runner.temp }}/browser-backend-coverage
       - name: Verify the full test collection and combine coverage
         if: always()
+        env:
+          E2E_RESULT: ${{ needs.e2e.result }}
         shell: bash
         run: |
           evidence="$RUNNER_TEMP/backend-shards"
@@ -221,6 +229,8 @@ jobs:
           done
           coverage combine "${coverage_files[@]}"
           coverage xml -o coverage.xml
+          test "$E2E_RESULT" = success
+          python -m scripts.backend_ci_e2e_coverage "$RUNNER_TEMP/browser-backend-coverage" coverage.xml
           coverage report --fail-under=90
       - name: Coverage summary
         if: always()
@@ -263,11 +273,14 @@ jobs:
           path: ${{ runner.temp }}/producer-pg-evidence/
           if-no-files-found: warn
           overwrite: true
-      - name: Require all backend test shards to pass
+      - name: Require all test evidence jobs to pass
         if: always()
         env:
           SHARDS_RESULT: ${{ needs.backend-shards.result }}
-        run: test "$SHARDS_RESULT" = success
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          test "$SHARDS_RESULT" = success
+          test "$E2E_RESULT" = success
 
   frontend:
     name: Frontend (unit + component, Vitest + RTL)
@@ -304,6 +317,8 @@ jobs:
     name: E2E (Playwright, критический путь)
     # Playwright 1.60 cannot install Chromium on Ubuntu 26.04.
     runs-on: ubuntu-24.04
+    env:
+      E2E_BACKEND_CMD: exec python frontend/e2e/backend.py
     services:
       invoice-db:
         image: pgvector/pgvector:pg16
@@ -340,7 +355,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
       - name: Run browser scenarios on synthetic SQLite
         working-directory: frontend
-        run: npm run e2e -- --grep-invert @postgres-invoice
+        env:
+          E2E_BACKEND_COVERAGE: ${{ runner.temp }}/browser-backend-coverage/coverage-data.sqlite
+        run: |
+          mkdir -p "$(dirname "$E2E_BACKEND_COVERAGE")"
+          npm run e2e -- --grep-invert @postgres-invoice
+          test -s "$E2E_BACKEND_COVERAGE"
       - name: Migrate the disposable invoice browser database
         env:
           AIOS_ENVIRONMENT: dev
@@ -350,8 +370,19 @@ jobs:
         working-directory: frontend
         env:
           E2E_INVOICE_POSTGRES_URL: postgresql+psycopg://erp_browser_e2e:local-e2e@127.0.0.1:15446/erp_browser_e2e
+          E2E_BACKEND_COVERAGE: ${{ runner.temp }}/browser-backend-coverage/coverage-data.postgres
           PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report-invoices
-        run: npm run e2e -- --grep @postgres-invoice
+        run: |
+          npm run e2e -- --grep @postgres-invoice
+          test -s "$E2E_BACKEND_COVERAGE"
+      - name: Upload browser backend coverage
+        uses: actions/upload-artifact@v5
+        with:
+          name: browser-backend-coverage
+          path: |
+            ${{ runner.temp }}/browser-backend-coverage/coverage-data.sqlite
+            ${{ runner.temp }}/browser-backend-coverage/coverage-data.postgres
+          if-no-files-found: error
       - name: Upload Playwright report
         if: always()
         uses: actions/upload-artifact@v5
