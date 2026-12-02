@@ -2639,20 +2639,42 @@ async def historical_onec_saved_report_sources(
     group: Annotated[str | None, Query(min_length=1, max_length=32)] = None,
     page: Annotated[int, Query(ge=1, le=10000)] = 1,
     limit: Annotated[int, Query(ge=1, le=100)] = 25,
-    ctx=Depends(member),
+    ctx=Depends(member), user=Depends(get_current_user), core=Depends(get_core),
 ):
+    from config.access import is_super
+    from core.services.auth import has_permission
     from modules.accounting.onec_ledger_close import saved_report_sources
     from modules.accounting.onec_report_documents import archived_line_ids
+    from modules.sales.access import get_deal_access_for_user
+    from modules.sales.document_registry import (
+        ACCOUNTING_OPERATIONS,
+        SALES_ENTITIES,
+        source_binding,
+    )
 
     chief(ctx)
     headers = {"Cache-Control": "private, no-store"}
     try:
         rows = await saved_report_sources(ctx[0], org_id, quarter, receipt_id, digest, kind, group)
-        archived = await archived_line_ids(ctx[0], org_id, quarter, receipt_id, digest, kind) if rows else set()
+        archived = set()
+        if rows and has_permission(core, user, "sales.deal.read"):
+            try:
+                access = await get_deal_access_for_user(ctx[0], user)
+                await source_binding(ctx[0], org_id, access)
+            except HTTPException as exc:
+                if exc.status_code not in {403, 409}:
+                    raise
+            else:
+                archived = await archived_line_ids(ctx[0], org_id, quarter, receipt_id, digest, kind)
+                privileged = is_super(user.roles)
+                archived = {row["line_id"] for row in rows if row["line_id"] in archived
+                            and row["recorder_type"] not in ACCOUNTING_OPERATIONS
+                            and (privileged or row["recorder_type"] in SALES_ENTITIES)}
     except service.AccountingError as exc:
         raise HTTPException(409, str(exc), headers=headers) from exc
     if rows is None:
         raise HTTPException(404, "Строки сохранённого отчёта не найдены.", headers=headers)
+
     response.headers.update(headers)
     start = (page - 1) * limit
     return {"rows": [{**row, "has_archived_document": row["line_id"] in archived} for row in rows[start:start + limit]],

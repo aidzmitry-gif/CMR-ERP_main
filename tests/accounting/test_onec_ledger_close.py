@@ -483,6 +483,20 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert (await api.get(f"{path}/{kind}/0/document", params=query)).status_code == 404
         assert (await api.get(document_url, params=query, headers={"X-User": "unrelated-user"})).status_code in {401, 403}
         assert (await api.get(document_url, params=query, headers={"X-User": "historical-observer"})).status_code == 403
+        if case == "bank-cashflow":
+            async with factory.begin() as session:
+                session.add(User(username="historical-accountant", full_name="Synthetic accountant",
+                                 role="accountant", status="active"))
+                session.add(AccessGrant(organization_id=org_id, subject="historical-accountant", role="chief"))
+            accountant_headers = {"X-User": "historical-accountant", "X-User-Roles": "accountant"}
+            accountant_report = await api.get(closed["report_path"], headers=accountant_headers)
+            assert accountant_report.status_code == 200
+            assert accountant_report.json()["report"]["status"] == "closed_periods"
+            accountant_sources = await api.get(path, params=params, headers=accountant_headers)
+            assert accountant_sources.status_code == 200 and accountant_sources.json()["total"] == 1
+            assert accountant_sources.json()["rows"][0]["has_archived_document"] is False
+            denied_document = await api.get(document_url, params=query, headers=accountant_headers)
+            assert denied_document.status_code == 403
     if case == "historical-customer-refund":
         path = closed["report_path"] + "/sources"
         params = {"kind": "cashflow", "group": "operating", "digest": closed["digest"], "limit": 10}
