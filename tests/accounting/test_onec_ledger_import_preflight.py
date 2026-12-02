@@ -3,7 +3,7 @@ from copy import deepcopy
 from datetime import date
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from modules.accounting import (
@@ -163,8 +163,25 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
                 required_dimensions=[], normative_ref="Training",
             ))
     async with pg_factory.begin() as session:
+        session.info["accounting_read_only_snapshot"] = True
+        with pytest.raises(service.AccountingError, match="requires repeatable read"):
+            await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+    async with pg_factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        session.info["accounting_read_only_snapshot"] = True
+        preview = await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+        assert preview["status"] == "compatible" and preview["read_only"]
+        assert (preview["source_entries"], preview["source_lines"], preview["opening_rows"]) == (2, 4, 2)
+        assert await session.scalar(select(func.count(Entry.id))) == 0
+    async with pg_factory.begin() as session:
         posted = await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {})
         assert (posted["entries"], posted["lines"], posted["opening_lines"]) == (2, 4, 2)
+    async with pg_factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        session.info["accounting_read_only_snapshot"] = True
+        blocked = await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+        assert blocked["status"] == "blocked" and blocked["blockers"] == ["existing_postings"]
+        assert blocked["posted_since_cutover"] == blocked["historical_posted_since_cutover"] == 2
     async with pg_factory.begin() as session:
         assert await onec_ledger_replay.book_source(session, org_id, first["receipt_id"], digest, {}) == posted
         end = date.fromisoformat(first["through"])

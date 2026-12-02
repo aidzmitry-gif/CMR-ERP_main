@@ -29,17 +29,15 @@ def _receipt(row):
     }
 
 
-async def admit(session, org_id, payload, expected_digest):
-    await require_fixture(session)
+def verified_payload(payload, expected_digest, organization_unp):
     serialized = canonical(payload)
     if hashlib.sha256(serialized.encode()).hexdigest() != expected_digest:
         raise service.AccountingError("Не совпадает контрольная сумма пакета книги 1С.")
     payload = json.loads(serialized)
-    org = await service.lock_organization(session, org_id)
     try:
         book, certificate, opening = (payload[key] for key in ("book", "closing", "opening"))
         scope, source = book["scope"], book["source"]
-        if scope["authorizedUNP"] != org.unp or opening["organizationUNP"] != org.unp:
+        if scope["authorizedUNP"] != organization_unp or opening["organizationUNP"] != organization_unp:
             raise service.AccountingError("Книга 1С и начальные остатки должны относиться к выбранному юрлицу.")
         cutover, through = date.fromisoformat(opening["cutover"]), date.fromisoformat(scope["through"])
         if cutover.day != 1 or cutover > through or any(
@@ -51,6 +49,13 @@ async def admit(session, org_id, payload, expected_digest):
         raise
     except (KeyError, TypeError, ValueError) as error:
         raise service.AccountingError("Пакет книги 1С не прошёл контроль перед переносом.") from error
+    return payload, cutover, through, summary
+
+
+async def admit(session, org_id, payload, expected_digest):
+    await require_fixture(session)
+    org = await service.lock_organization(session, org_id)
+    payload, cutover, through, summary = verified_payload(payload, expected_digest, org.unp)
     query = select(Audit).where(
         Audit.organization_id == org_id, Audit.actor == ACTOR, Audit.action == ACTION,
         Audit.detail["cutover"].as_string() == cutover.isoformat(),

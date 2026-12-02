@@ -58,6 +58,30 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
         await engine.dispose()
 
 
+async def preview_target(organization, package, currencies):
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from modules.accounting.closing_commands import checksum
+    from modules.accounting.onec_ledger_replay import preview_destination
+
+    target = make_url(os.environ["ONEC_PREFLIGHT_DB_URL"])
+    if target.drivername != "postgresql+psycopg" or not target.host or not target.database or target.query:
+        raise ValueError("An explicit PostgreSQL destination without URL overrides is required")
+    engine = create_async_engine(target, hide_parameters=True)
+    try:
+        async with async_sessionmaker(engine).begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            session.info["accounting_read_only_snapshot"] = True
+            return await preview_destination(session, organization, package, checksum(package), currencies)
+    except SQLAlchemyError as error:
+        raise ValueError("Destination database could not be checked read-only") from error
+    finally:
+        await engine.dispose()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -68,9 +92,11 @@ def main():
     parser.add_argument("--replay-sha256")
     parser.add_argument("--opening", type=Path)
     parser.add_argument("--opening-sha256")
-    parser.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
-    parser.add_argument("--rehearsal-currencies", type=Path, help="Post rehearsal using the verified 1C reference-to-ISO map")
-    parser.add_argument("--rehearsal-currencies-sha256")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
+    mode.add_argument("--preview-org", type=int, help="Check the book in ONEC_PREFLIGHT_DB_URL without updating it")
+    parser.add_argument("--rehearsal-currencies", "--currencies", type=Path, help="Verified 1C reference-to-ISO map")
+    parser.add_argument("--rehearsal-currencies-sha256", "--currencies-sha256")
     parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
     parser.add_argument("--historical-vat", type=Path, help="Record reconciled 1C VAT registers before closing")
     parser.add_argument("--historical-vat-sha256")
@@ -83,13 +109,16 @@ def main():
         parser.error("--replay and --replay-sha256 are required together")
     if bool(args.opening) != bool(args.opening_sha256):
         parser.error("--opening and --opening-sha256 are required together")
-    if args.stage_org is not None and (args.stage_org < 1 or args.opening is None or args.replay is not None):
-        parser.error("--stage-org requires a positive organization ID and --opening")
+    organization = args.preview_org if args.preview_org is not None else args.stage_org
+    if organization is not None and (organization < 1 or args.opening is None or args.replay is not None):
+        parser.error("--stage-org and --preview-org require a positive organization ID and --opening")
     if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
-            or (args.rehearsal_currencies is not None and args.stage_org is None)):
-        parser.error("--rehearsal-currencies requires its SHA-256 and --stage-org")
-    if args.close_quarter and args.rehearsal_currencies is None:
-        parser.error("--close-quarter requires --rehearsal-currencies")
+            or (args.rehearsal_currencies is not None and organization is None)):
+        parser.error("--currencies requires its SHA-256 and an organization")
+    if args.preview_org is not None and args.rehearsal_currencies is None:
+        parser.error("--preview-org requires --currencies")
+    if args.close_quarter and (args.rehearsal_currencies is None or args.stage_org is None):
+        parser.error("--close-quarter requires --stage-org and --currencies")
     if (bool(args.historical_vat) != bool(args.historical_vat_sha256)
             or (args.historical_vat and not args.close_quarter)):
         parser.error("--historical-vat requires its SHA-256 and --close-quarter")
@@ -106,8 +135,14 @@ def main():
         opening = load_verified(args.opening, args.opening_sha256) if args.opening else None
         if opening and opening["organizationUNP"] != book["scope"]["authorizedUNP"]:
             raise ValueError("Opening balances and ledger represent different organizations")
-        if args.stage_org is None:
+        if organization is None:
             result = review(book["source"], certificate, replay, opening=opening)
+        elif args.preview_org is not None:
+            if sys.platform == "win32":
+                asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+            currencies = load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
+            result = asyncio.run(preview_target(organization, {"book": book, "closing": certificate, "opening": opening},
+                                                currencies))
         else:
             from modules.accounting.onec_ledger_close import HistoricalReportPending
 
@@ -132,6 +167,8 @@ def main():
     except (OSError, KeyError, TypeError, ValueError) as error:
         parser.exit(1, f"Ledger preflight rejected: {type(error).__name__}\n")
     print(json.dumps(result, indent=2))
+    if args.preview_org is not None and result["status"] == "blocked":
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
