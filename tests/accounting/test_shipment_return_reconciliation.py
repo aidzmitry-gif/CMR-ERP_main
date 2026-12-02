@@ -3,6 +3,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from modules.accounting.service import AccountingError
 from modules.accounting.shipment_return_reconciliation import (
@@ -10,6 +11,7 @@ from modules.accounting.shipment_return_reconciliation import (
     _build_coverage,
     unknown_lots,
 )
+from tests.accounting.conftest import book, db  # noqa: F401
 
 
 def _basis():
@@ -133,7 +135,7 @@ def test_evidence_references_are_nonblank_bounded_and_unique_after_trim(referenc
         _command(evidence_refs=references)
 
 
-async def test_history_read_freezes_the_head_before_a_concurrent_first_insert(db, book):
+async def test_history_read_freezes_the_head_before_a_concurrent_first_insert(db, book):  # noqa: F811
     from modules.accounting.models import Entry, ShipmentAccountingReceipt
     from modules.accounting.shipment_return_reconciliation import (
         ShipmentReturnReconciliation,
@@ -159,7 +161,7 @@ async def test_history_read_freezes_the_head_before_a_concurrent_first_insert(db
     ))
     await db.flush()
     receipt_id = await db.scalar(
-        __import__("sqlalchemy").select(ShipmentAccountingReceipt.id).where(
+        select(ShipmentAccountingReceipt.id).where(
             ShipmentAccountingReceipt.source == source,
         )
     )
