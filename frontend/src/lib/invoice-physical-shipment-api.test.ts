@@ -1,6 +1,7 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearPending, createShipment, fingerprint, lineKey, loadPending, parsePreview, prepare, quantity, reconcileShipment, savePending, shipmentHistory, type OriginPolicy, type Pending, type Preview, type Receipt, type StockIssue } from "./invoice-physical-shipment-api";
+import { clearPending, createShipment, fingerprint, lineKey, loadPending, parsePreview, prepare, quantity, reconcileShipment, savePending, shipmentHistory, today, type OriginPolicy, type Pending, type Preview, type Receipt, type StockIssue } from "./invoice-physical-shipment-api";
+import { prepareInitialCargo } from "./waybill-workflow-api";
 
 const scope={organization_id:7,deal_id:3,document_id:11},h="a".repeat(64);
 const execution_context = { version: 2 as const, expected_principal: "app_user:5", installation_revision: 3, installation_request_id: "request-3", organization_unp: "123456789" };
@@ -11,6 +12,17 @@ async function receipt(p:Pending){const request_hash=await fingerprint({organiza
 beforeEach(()=>{vi.stubGlobal("crypto",webcrypto);sessionStorage.clear();});
 afterEach(()=>vi.unstubAllGlobals());
 describe("exact shipment adapter",()=>{
+ it("uses the Minsk business day for the date of shipment", () => {
+  expect(today(new Date("2026-09-30T20:59:59Z"))).toBe("2026-09-30");
+  expect(today(new Date("2026-09-30T21:00:00Z"))).toBe("2026-10-01");
+ });
+ it("asks the operator to correct the shipment date in both flows", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(ok({ detail: "physical_return_origin_before_admission" }, 409)));
+  const pending = make();
+  await expect(createShipment(pending)).rejects.toThrow("Дата выдачи раньше зачисления возвратной партии");
+  await expect(prepareInitialCargo(scope, pending.body, { gross_mass_kg: null, places: 1 }, new AbortController().signal))
+   .rejects.toThrow("Дата выдачи раньше зачисления возвратной партии");
+ });
  it("keeps decimal strings and duplicate SKUs as distinct original lines",()=>{expect(make().body.lines.map(l=>l.qty)).toEqual(["1.00","2.30"]);expect(quantity("999999999999.99")).toBe("999999999999.99");});
  it.each(["0","-1","1.001","1e2","NaN","1000000000000"])("rejects invalid quantity %s",v=>expect(()=>quantity(v)).toThrow());
  it("rejects overrun, blocked rows, future date and empty evidence",()=>{expect(()=>prepare(scope,preview,{[lineKey(preview.lines[0])]:"4"},"2026-01-01","x")).toThrow();expect(()=>prepare(scope,preview,{},"2099-01-01","x")).toThrow();expect(()=>prepare(scope,preview,{},"2026-01-01","")).toThrow();const blocked=structuredClone(preview);blocked.lines[0].blocking_reason="physical_reserves_exceed_stock";expect(()=>prepare(scope,blocked,{[lineKey(blocked.lines[0])]:"1"},"2026-01-01","x")).toThrow();});

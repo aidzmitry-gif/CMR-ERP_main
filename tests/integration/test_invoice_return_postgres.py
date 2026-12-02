@@ -1,6 +1,6 @@
 """Receive a returned lot against its posted shipment and restore its book value once."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -28,6 +28,7 @@ from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.accounting.test_trade_settlement_report import bank
 from tests.integration._invoice_issue_quarter import (
     _actor,
+    _cargo_issue_payload,
     _issued_snapshot,
     _one_native_partial,
     _post_receipt_lot_costs,
@@ -39,6 +40,15 @@ from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa
 
 
 async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # noqa: F811
+    from core.domain.models import Counterparty, Sku
+    from modules.sales.accounting_ownership import DealOwnership
+    from modules.sales.client_document_register import DealClientBinding, preview_snapshot
+    from modules.sales.models import DealItem
+    from modules.wms.invoice_shipments import PhysicalShipmentAct
+    from modules.wms.models import WarehouseDirectory
+    from tests.test_invoice_issuance import command as issue_invoice_command
+    from tests.test_invoice_issuance import create as issue_invoice
+
     api, factory = issuance_pg
     today = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
     arrival = date(2026, 9, 2)
@@ -162,6 +172,7 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
         assert (entry.operation, inventory.entry_id, inventory.side) == ("customer_return", entry.id, "debit")
         assert (inventory.quantity, inventory.amount) == (Decimal(2), Decimal("20.00"))
         assert inventory.dimensions["lot"] == f"return:{restored['quality_line_id']}"
+        restored_cost = inventory.amount
         assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before + 1
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == stock_before
         assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt)) == 1
@@ -187,6 +198,214 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before + 1
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == stock_before + 1
+
+    _actor(api, world, "wms")
+    async with factory.begin() as session:
+        warehouse = await session.get(WarehouseDirectory, lot["warehouse_id"])
+        buyer = await session.get(Counterparty, world["ids"]["buyer"])
+        sku = await session.get(Sku, world["ids"]["sku"])
+        assert warehouse is not None and buyer is not None and sku is not None
+        resale_deal = Deal(
+            number=f"RETURN-RESALE-{uuid4().hex[:8]}", title="Synthetic resale from accepted return",
+            counterparty=buyer.name, counterparty_id=buyer.id,
+        )
+        session.add(resale_deal)
+        await session.flush()
+        resale_item = DealItem(deal_id=resale_deal.id, sku_id=sku.id, qty=Decimal("2.00"))
+        session.add(resale_item)
+        session.add(DealOwnership(
+            deal_id=resale_deal.id, organization_id=org, snapshot={},
+            evidence="Synthetic ownership for returned-stock resale", actor="issuer",
+        ))
+        await session.flush()
+        session.add(DealClientBinding(
+            deal_id=resale_deal.id, organization_id=org, counterparty_id=buyer.id,
+            snapshot=await preview_snapshot(session, org, resale_deal, buyer.id),
+            evidence="Exact buyer binding for returned-stock resale", actor="issuer",
+        ))
+        resale_deal_id = resale_deal.id
+        resale_item_id = resale_item.id
+        warehouse_name = warehouse.name
+
+    resale_ids = {**world["ids"], "deal": resale_deal_id, "item": resale_item_id}
+    issue_day = date.fromisoformat(admitted.json()["admission"]["admitted_on"])
+    resale_base = {
+        "organization_id": org, "currency": "BYN", "document_date": issue_day.isoformat(),
+        "valid_until": issue_day.isoformat(),
+        "pricing": [{"item_id": resale_item_id, "unit_price_net": "75.00", "vat_rate": "20.00"}],
+        "pricing_evidence": "Synthetic explicit price for resale from the verified return lot",
+    }
+    resale_command, _ = await issue_invoice_command(
+        api, resale_ids, resale_base, key=f"return-resale-{uuid4().hex}",
+    )
+    resale_command["allocations"] = [{
+        "line_no": 1,
+        "warehouse": warehouse_name,
+        "qty": "2.00",
+        "origin_slices": [{
+            "source_movement_id": origin["source_movement_id"],
+            "receipt_line_id": origin["receipt_line_id"],
+            "qty": "2.00",
+        }],
+    }]
+    resale_issued = await issue_invoice(api, resale_ids, resale_command)
+    assert resale_issued.status_code == 201, resale_issued.text
+    resale_document = resale_issued.json()["document"]
+    assert resale_document["id"] != world["document_id"]
+    resale_world = {
+        "ids": resale_ids,
+        "document_id": resale_document["id"],
+        "identity": {
+            "expected_version": resale_document["version"],
+            "expected_content_sha256": resale_issued.json()["content_sha256"],
+        },
+        "accountant_username": world["accountant_username"],
+        "legacy_parent": False,
+    }
+    resale_deal_url = f"/sales/deals/{resale_deal_id}"
+    resale_contract = await api.post(resale_deal_url + "/contract", json={
+        "template_code": "return-source", "contract_date": issue_day.isoformat(),
+    })
+    assert resale_contract.status_code == 201, resale_contract.text
+    resale_contract_id = resale_contract.json()["id"]
+    approved = await api.post(f"/sales/documents/{resale_contract_id}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    packaged = await api.post(resale_deal_url + "/send-package", json={
+        "invoice_id": resale_document["id"], "contract_id": resale_contract_id,
+    })
+    assert packaged.status_code == 200 and not packaged.json()["sent"], packaged.text
+
+    async with factory.begin() as session:
+        office = User(username=f"resale-office-{uuid4().hex[:8]}", full_name="Synthetic resale office",
+                      role="assistant", status="active")
+        session.add(office)
+        await session.flush()
+        office_id = office.id
+        office_headers = {"X-User": office.username, "X-User-Roles": "assistant"}
+    book = f"/accounting/organizations/{org}"
+    appointment = await api.put(f"{book}/paper-waybill-operators/{office_id}", json={
+        "expected_revision": 0, "appointed": True, "request_key": str(uuid4()),
+    })
+    assert appointment.status_code == 200 and appointment.json()["appointed"], appointment.text
+    async with factory() as session:
+        entries_before_resale = await session.scalar(select(func.count()).select_from(Entry))
+        movements_before_resale = await session.scalar(select(func.count()).select_from(StockMovement))
+        receipts_before_resale = await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt))
+        acts_before_resale = await session.scalar(select(func.count()).select_from(PhysicalShipmentAct))
+
+    issue_costs = []
+    resale_acts = []
+    for index in range(2):
+        _actor(api, resale_world, "wms")
+        endpoint, shipment = await _one_native_partial(api, resale_world, quantity="1.00")
+        shipment["operation_date"] = issue_day.isoformat()
+        (shipment_line,) = shipment["lines"]
+        assert shipment_line["origin_slices"] == [{
+            "source_movement_id": origin["source_movement_id"],
+            "receipt_line_id": origin["receipt_line_id"],
+            "qty": "1.00",
+        }]
+        if index == 0:
+            backdated = await api.post(endpoint + "/cargo-preview", json={
+                **shipment, "operation_date": (issue_day - timedelta(days=1)).isoformat(),
+            })
+            assert backdated.status_code == 409, backdated.text
+            assert backdated.json()["detail"] == "physical_return_origin_before_admission"
+            async with factory() as session:
+                assert await session.scalar(select(func.count()).select_from(PhysicalShipmentAct)) == acts_before_resale
+                assert await session.scalar(select(func.count()).select_from(StockMovement)) == movements_before_resale
+
+        preview = await api.post(endpoint + "/cargo-preview", json=shipment)
+        assert preview.status_code == 200, preview.text
+        confirmation = await api.post(endpoint + "/cargo-confirm", json={
+            "shipment": shipment, "request_key": str(uuid4()), "expected_revision": 0,
+            "expected_cargo_digest": preview.json()["cargo_digest"], "gross_mass_kg": "1.000", "places": 1,
+        })
+        assert confirmation.status_code == 201, confirmation.text
+        cargo = confirmation.json()
+        blank = {"kind": "tn", "series": "AB", "number": f"{277 + index:06d}"}
+        checked = await api.post(f"{book}/paper-waybill-blank-checks", json={
+            **blank, "owner_unp": invoice["seller"]["unp"], "document_date": issue_day.isoformat(),
+            "result": "confirmed", "source_reference": f"Synthetic resale TN {blank['number']}",
+            "request_key": str(uuid4()),
+        }, headers=office_headers)
+        assert checked.status_code == 201, checked.text
+        documents = endpoint.replace("/wms/", "/accounting/", 1).replace("/physical-shipments", "/document-shipments")
+        registration = await api.post(documents + "/paper-waybill", json={
+            **resale_world["identity"], **blank, "source_key": shipment["source_key"], "request_key": str(uuid4()),
+            "cargo_confirmation_id": cargo["confirmation_id"], "expected_cargo_confirmation_digest": cargo["digest"],
+            "registered_date": issue_day.isoformat(), "signed_original_reference": f"Synthetic resale TN {blank['number']}",
+        }, headers=office_headers)
+        assert registration.status_code == 201, registration.text
+        cargo_url = f"{endpoint}/cargo/{shipment['source_key']}"
+        ready = await api.get(cargo_url)
+        assert ready.status_code == 200 and ready.json()["may_issue"], ready.text
+        issue_payload = _cargo_issue_payload(ready.json())
+        shipped = await api.post(cargo_url + "/issue", json=issue_payload)
+        assert shipped.status_code == 201 and shipped.json()["state"] == "issued", shipped.text
+        issue_result = shipped.json()
+        resale_acts.append(issue_result)
+        replayed = await api.post(cargo_url + "/issue", json=issue_payload)
+        assert replayed.status_code == 200 and replayed.json()["act_id"] == issue_result["act_id"], replayed.text
+
+        async with factory() as session:
+            source = await core.services.wms_reservations.accounting_shipment_source(
+                session, org, shipment["source_key"], core.services.sales_source,
+            )
+            facts = await core.services.wms_reservations.accounting_shipment_valuation_facts(
+                session, org, source["receipt"],
+            )
+            assert facts["allocations"][0]["acquisition"]["accounting_line_id"] == origin["accounting_line_id"]
+            if index == 1:
+                predecessors = await core.services.wms_reservations.accounting_shipment_lot_predecessors(
+                    session, org, source["receipt"], facts["allocations"],
+                )
+                assert [row["act_id"] for row in predecessors] == [resale_acts[0]["act_id"]]
+
+        accounting_source = f"wms:physical-shipment:{org}:{shipment['source_key']}"
+        async with factory() as session:
+            posted = await session.scalar(select(ShipmentAccountingReceipt).where(
+                ShipmentAccountingReceipt.organization_id == org,
+                ShipmentAccountingReceipt.source == accounting_source,
+            ))
+            assert posted is not None and posted.actor == shipment_auto_post.ACTOR
+            cost, = posted.snapshot["costs"]
+            assert cost["dimensions"]["lot"] == origin["lot"]
+            assert Decimal(cost["issue_quantity"]) == Decimal("1.000000")
+            assert Decimal(cost["issue_cost_byn"]) == Decimal("10.00")
+            mapping, = posted.snapshot["mapping"]
+            assert mapping["lot"] == origin["lot"]
+            assert Decimal(mapping["quantity"]) == Decimal("1.00")
+            assert Decimal(mapping["cost_byn"]) == Decimal("10.00")
+            entry = await session.get(Entry, posted.anchor_entry_id)
+            assert entry is not None and entry.operation == "inventory_sale"
+            journal = (await session.scalars(select(Line).where(
+                Line.entry_id == posted.anchor_entry_id,
+            ).order_by(Line.id))).all()
+            inventory_credits = [line for line in journal if line.side == "credit" and line.category == "asset"
+                                 and line.dimensions.get("lot") == origin["lot"]]
+            assert len(inventory_credits) == 1
+            assert inventory_credits[0].amount == Decimal("10.00")
+            assert inventory_credits[0].quantity == Decimal("1.00")
+            assert inventory_credits[0].dimensions["warehouse"] == warehouse_name
+            assert inventory_credits[0].dimensions["sku"] == world["ids"]["code"]
+            cost_debits = [line for line in journal if line.side == "debit" and line.account_code.startswith("90.4")]
+            assert len(cost_debits) == 1 and cost_debits[0].amount == Decimal("10.00")
+            movement, = (await session.scalars(select(StockMovement).where(
+                StockMovement.organization_id == org,
+                StockMovement.doc_ref == f"physical-act:{issue_result['act_id']}",
+            ))).all()
+            assert (movement.kind, movement.reason, movement.qty) == ("out", "shipment", Decimal("1.00"))
+            assert (movement.warehouse, movement.sku_code) == (warehouse_name, world["ids"]["code"])
+            issue_costs.append(cost["issue_cost_byn"])
+            assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before_resale + index + 1
+            assert await session.scalar(select(func.count()).select_from(StockMovement)) == movements_before_resale + index + 1
+            assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt)) == (
+                receipts_before_resale + index + 1
+            )
+
+    assert len({act["act_id"] for act in resale_acts}) == 2
+    assert sum((Decimal(cost) for cost in issue_costs), Decimal("0")) == restored_cost == Decimal("20.00")
 
 
 async def _r998_prepare(api, factory):

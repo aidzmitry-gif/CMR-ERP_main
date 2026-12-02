@@ -1,3 +1,4 @@
+import { businessDate as today } from "./business-date";
 import { fetchRegisterDocument } from "./document-register-api";
 
 export type Scope = { organization_id: number; deal_id: number; document_id: number };
@@ -51,7 +52,8 @@ export function quantity(x: string): string {
   if (n <= BigInt(0) || n >= BigInt("100000000000000")) throw new Error("Количество должно быть положительным.");
   return `${n / BigInt(100)}.${String(n % BigInt(100)).padStart(2, "0")}`;
 }
-export function today() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; }
+export { today };
+export const returnOriginDateError = "Дата выдачи раньше зачисления возвратной партии. Укажите дату зачисления или более позднюю дату.";
 export class ShipmentError extends Error {
   constructor(message: string, readonly status?: number, readonly code?: string, readonly stockIssue?: StockIssue) { super(message); }
 }
@@ -156,6 +158,7 @@ async function json(url: string, body?: unknown) {
       physical_line_origin_arrival_date_ambiguous: "В резерве есть партии без даты поступления. Уточните их до частичной отгрузки.",
       physical_line_origin_fifo_mismatch: "Порядок зарезервированных партий изменился. Обновите основания отгрузки.",
       physical_line_origin_exceeds_reservation: "Количество по зарезервированным партиям изменилось. Обновите основания отгрузки.",
+      physical_return_origin_before_admission: returnOriginDateError,
     };
     throw new ShipmentError(issue ? formatStockIssue(issue)
       : (code && originMessages[code]) || messages[r.status] || "Сервис недоступен. Результат требует проверки.", r.status, code, issue);

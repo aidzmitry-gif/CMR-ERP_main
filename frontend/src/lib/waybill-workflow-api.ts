@@ -1,4 +1,4 @@
-import { parsePreview, type Body, type ExecutionContext, type Identity, type Preview, type Scope } from "./invoice-physical-shipment-api";
+import { parsePreview, returnOriginDateError, type Body, type ExecutionContext, type Identity, type Preview, type Scope } from "./invoice-physical-shipment-api";
 
 type Paper = {
   kind: "tn" | "ttn"; series: string; number: string; state: "registered" | "cancelled";
@@ -108,6 +108,9 @@ async function request(url: string, signal: AbortSignal, body?: object) {
   if (!response.ok) {
     if (response.status === 404) throw new WaybillNotFoundError("Счёт или подтверждённый груз недоступен.");
     const detail = object(data) ? data.detail : null;
+    if (response.status === 409 && detail === "physical_return_origin_before_admission") {
+      throw new Error(returnOriginDateError);
+    }
     const labels: Record<number, string> = {
       409: "Состояние груза или накладной изменилось. Проверьте обновлённые данные.",
       422: url.endsWith("/packaging") ? "Проверьте массу, количество мест и причину исправления." : "Проверьте реквизиты накладной.",
