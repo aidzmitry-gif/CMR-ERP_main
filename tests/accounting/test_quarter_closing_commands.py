@@ -12,7 +12,9 @@ from alembic.operations import Operations
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
+from core.domain.models import AuditLog
 from core.domain.reference import Currency
+from core.services import nbrb
 from modules.accounting import (
     closing_commands,
     expense_budget_analysis,
@@ -1201,8 +1203,7 @@ async def test_finalize_already_closed_months_and_preserve_both_quarter_reports(
         assert "expense_plan_fact" not in mixed.snapshot
 
 
-async def run_fx_quarter_acceptance(session, org_id):
-    quarter = "2026-Q3"
+async def setup_fx_closing_policy(session, org_id):
     policy_id = 2001
     for account_id, (code, category) in enumerate(
         (("91.1", "income"), ("91.2", "expense"), ("99", "income"), ("84", "equity")), start=2001,
@@ -1227,18 +1228,28 @@ async def run_fx_quarter_acceptance(session, org_id):
                            "reference": "Synthetic closing instructions"},
     ))
     await session.commit()
+    return policy_id
+
+
+async def post_fx_cash(session, org_id, policy_id, on, source, *, reverse=False):
+    posting = _foreign_posting(policy_id, source=source)
+    posting.document_date = posting.operation_date = posting.posting_date = on
+    posting.lines[0].account = "51"
+    posting.lines[0].cash_activity = "operating"
+    for line in posting.lines:
+        line.rate_date = on
+        if reverse:
+            line.side = "credit" if line.side == "debit" else "debit"
+    await service.post(session, org_id, posting, "tester")
+    await session.commit()
+
+
+async def run_fx_quarter_acceptance(session, org_id):
+    quarter = "2026-Q3"
+    policy_id = await setup_fx_closing_policy(session, org_id)
 
     async def cash(on, source, *, reverse=False):
-        posting = _foreign_posting(policy_id, source=source)
-        posting.document_date = posting.operation_date = posting.posting_date = on
-        posting.lines[0].account = "51"
-        posting.lines[0].cash_activity = "operating"
-        for line in posting.lines:
-            line.rate_date = on
-            if reverse:
-                line.side = "credit" if line.side == "debit" else "debit"
-        await service.post(session, org_id, posting, "tester")
-        await session.commit()
+        await post_fx_cash(session, org_id, policy_id, on, source, reverse=reverse)
 
     async def valuation(on, rate, scope, correction_reference=None):
         month = on.strftime("%Y-%m")
@@ -1521,6 +1532,72 @@ async def run_fx_quarter_acceptance(session, org_id):
 
 async def test_fx_quarter_requires_fresh_cash_and_settlement_valuations(db, book):
     await run_fx_quarter_acceptance(db, book[0])
+
+
+@pytest.mark.integration
+async def test_quarter_close_applies_cached_month_end_fx_once(issuance_pg, pg_book):  # noqa: F811
+    api, factory = issuance_pg
+    api.headers.update({"X-User": "tester", "X-Expected-Principal": "tester"})
+    org_id = pg_book[0]
+    rates = {"2026-07-31": "310.00", "2026-08-31": "320.00", "2026-09-30": "320.00"}
+    quote_ids = []
+    async with factory() as session:
+        policy_id = await setup_fx_closing_policy(session, org_id)
+        await post_fx_cash(session, org_id, policy_id, date(2026, 7, 10), "synthetic-fx-cash")
+        for day, rate in rates.items():
+            quote = nbrb.parse_quote(
+                {"Cur_Abbreviation": "USD", "Date": day, "Cur_OfficialRate": rate, "Cur_Scale": 100},
+                "USD",
+                date.fromisoformat(day),
+            )
+            audit = AuditLog(actor="nbrb", action=nbrb.ACTION, entity_ref=f"nbrb:USD:{day}", detail=quote)
+            session.add(audit)
+            await session.flush()
+            quote_ids.append(audit.id)
+        await session.commit()
+
+    path = f"/accounting/organizations/{org_id}/quarters/2026-Q3"
+    preview = await api.get(path + "/financial-closing-readiness?automatic_evidence=true")
+    assert preview.status_code == 200, preview.text
+    ready = preview.json()
+    assert ready["status"] == "ready", ready
+    plans = [row["automatic_checks"]["fx_plan"] for row in ready["months"]]
+    assert [[item["quote_audit_ids"] for item in group] for group in plans] == [
+        [[quote_id], [quote_id]] for quote_id in quote_ids
+    ]
+
+    command = FinancialQuarterCloseInput(
+        request_key=uuid4(), expected_basis_digest=ready["basis_digest"], automatic_evidence=True,
+    ).model_dump(mode="json")
+    async with factory() as session:
+        assert await count(session, FxRevaluationReceipt) == 0
+    confirmed = await api.post(path + "/financial-closing-confirm", json=command)
+    assert confirmed.status_code == 201, confirmed.text
+    first = confirmed.json()
+    assert first["active"] is True
+    archive_path = f"{path}/financial-closing-history/{first['receipt_id']}/report"
+    saved = await api.get(archive_path)
+    assert saved.status_code == 200, saved.text
+    archive = saved.json()
+    assert archive["report"]["balance"]["difference"] == "0.00"
+    assert archive["report"]["cashflow_ledger"]["external_inflow"] == "300.00"
+    assert archive["report"]["cashflow_ledger"]["exchange_rate_effect"] == "20.00"
+    assert archive["report"]["cashflow_ledger"]["closing"] == "320.00"
+    assert list(archive["fx_revaluation"]) == [day[:7] for day in rates]
+    for month, item in archive["fx_revaluation"].items():
+        assert len(item["receipts"]) == 2
+        assert all((receipt["entry_id"] is None) == (month == "2026-09") for receipt in item["receipts"].values())
+
+    async with factory() as session:
+        entries = await count(session, Entry)
+        assert await count(session, FxRevaluationReceipt) == 6
+    retry = await api.post(path + "/financial-closing-confirm", json=command)
+    assert retry.status_code == 201, retry.text
+    assert retry.json() == first
+    assert (await api.get(archive_path)).json() == archive
+    async with factory() as session:
+        assert await count(session, FxRevaluationReceipt) == 6
+        assert await count(session, Entry) == entries
 
 
 @pytest.mark.integration
