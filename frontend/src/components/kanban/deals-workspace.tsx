@@ -24,6 +24,9 @@ import { CallWindow } from "@/components/calls/call-window";
 import { DealDrawerPreview } from "@/components/kanban/deal-drawer-preview";
 import { ActionCockpit, type CockpitTab } from "@/components/kanban/action-cockpit";
 import { dealBoardHref, rememberDealBoardSelection, takeDealBoardSelection } from "@/lib/deal-board-return";
+import { captureAuthGeneration } from "@/lib/auth-generation";
+import { boardCreateDraftKey, readBoardCreateDraft, writeBoardCreateDraft,
+  type BoardCreateAttempt, type CreateDealDraft } from "@/lib/deal-board-create-draft";
 import { createRepeatOrder } from "@/lib/repeat-order";
 import { lossGate } from "@/lib/deal-loss-api";
 import { LoseDealModal } from "@/components/kanban/lose-deal-modal";
@@ -39,6 +42,7 @@ import {
   logActivity,
   updateDeal,
   updateDealStage,
+  type DealBoardScope,
   type DealInput,
 } from "@/lib/api";
 import {
@@ -515,8 +519,8 @@ function Column({
   children,
 }: {
   stage: Stage;
-  onStageSaved: (patch: StageDefinitionPatch) => void;
-  onAdd: () => void;
+  onStageSaved?: (patch: StageDefinitionPatch) => void;
+  onAdd?: () => void;
   fmt: (value: number) => string;
   /** Застрявших сделок в колонке (isStuck) — янтарный счётчик в шапке при N>0. */
   stuckCount?: number;
@@ -567,12 +571,12 @@ function Column({
       >
         {items.slice(0, limit)}
         <ShowMore total={items.length} limit={limit} onMore={() => setLimit((l) => l + CARD_CAP)} />
-        <button
+        {onAdd && <button
           onClick={onAdd}
           className="flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-line-strong py-2.5 text-xs font-medium text-muted hover:bg-sunken"
         >
           <Plus size={14} /> Добавить сделку
-        </button>
+        </button>}
       </div>
     </div>
   );
@@ -592,6 +596,7 @@ function FunnelSection({
   onPreview,
   onOpen,
   onAddDeal,
+  canEditStages = true,
   onError,
   onRequestLoss,
   beginStageChange,
@@ -609,7 +614,8 @@ function FunnelSection({
   cardExtras: (deal: Deal, stageId: string, stages: Stage[]) => CardExtras;
   onPreview: (d: Deal) => void;
   onOpen: (d: Deal) => void;
-  onAddDeal: (stageId: string, sectionStages: Stage[]) => void;
+  onAddDeal?: (stageId: string, sectionStages: Stage[]) => void;
+  canEditStages?: boolean;
   /** ФИКС (адверсарная верификация): секция владеет своим стейтом стадий — откат карточки
    *  после неудачного winDeal делает она сама, но сообщение об ошибке рисует родитель
    *  (общий boardMsg-баннер над всей доской, см. DealsWorkspace). */
@@ -706,9 +712,9 @@ function FunnelSection({
                 key={stage.id}
                 stage={stage}
                 fmt={fmt}
-                onStageSaved={(patch) => setStages((previous) => previous.map((row) => row.id === stage.id ? { ...row, ...patch } : row))}
+                onStageSaved={canEditStages ? (patch) => setStages((previous) => previous.map((row) => row.id === stage.id ? { ...row, ...patch } : row)) : undefined}
                 stuckCount={extrasByDeal.filter(([, x]) => x.stuck).length}
-                onAdd={() => onAddDeal(stage.id, stages)}
+                onAdd={onAddDeal ? () => onAddDeal(stage.id, stages) : undefined}
               >
                 {extrasByDeal.map(([deal, extras]) => (
                   <DraggableDeal
@@ -974,21 +980,31 @@ const FUNNEL_SECTION_COLOR: Record<string, string> = {
 };
 
 export function DealsWorkspace({
+  funnel = "new_clients",
+  boardDemo = false,
   initialStages,
   initialKpis,
   funnelTabs,
   combinedStages: initialCombinedStages,
+  organizationColumns = false,
+  organizationColumnsUnavailable = false,
+  directBoardCreationScope,
   demoData = false,
   authError = false,
   kpiAccessDenied = false,
   ownerId,
   canAssignOwner = false,
 }: {
+  funnel?: string;
+  boardDemo?: boolean;
   initialStages: Stage[];
   initialKpis: Kpi[];
   funnelTabs?: React.ReactNode;
   /** «Все вместе» (funnel=all): доска каждой воронки своей секцией, одна под другой. */
-  combinedStages?: { code: string; title: string; stages: Stage[] }[];
+  combinedStages?: { code: string; title: string; stages: Stage[]; demo?: boolean }[];
+  organizationColumns?: boolean;
+  organizationColumnsUnavailable?: boolean;
+  directBoardCreationScope?: DealBoardScope;
   /** SSR-фетч доски упал в mock-fallback (backend недоступен) — показать плашку «демо». */
   demoData?: boolean;
   /** SSR-фетч доски вернул 401/403 — не показывать пустую/демо-доску без пояснения. */
@@ -1039,11 +1055,17 @@ export function DealsWorkspace({
   const [cockpitTab, setCockpitTab] = useState<CockpitTab>("now");
   // callDeal = открыто окно звонка по этой сделке (тот же кокпит, что и у лида).
   const [callDeal, setCallDeal] = useState<Deal | null>(null);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [modalStage, setModalStage] = useState<string>(initialStages[0]?.id ?? "new");
-  // «Все вместе»: клик «Добавить сделку» в секции воронки должен предложить стадии ЭТОЙ
-  // воронки в модалке, а не дефолтные new_clients (`stages`) — храним стадии секции-источника.
-  const [modalStages, setModalStages] = useState<Stage[] | null>(null);
+  const [createOpening, setCreateOpening] = useState<{
+    stageId: string;
+    funnel: string;
+    draftKey: string | null;
+    boardScope?: DealBoardScope;
+    sectionStages?: Stage[];
+    authGeneration: string | null;
+    draft?: CreateDealDraft;
+    attempt?: BoardCreateAttempt;
+  } | null>(null);
+  const createDrafts = useRef(new Map<string, CreateDealDraft>());
   const [query, setQuery] = useState("");
 
   useEffect(() => {
@@ -1360,19 +1382,62 @@ export function DealsWorkspace({
     }
   }
 
-  async function handleCreate(input: DealInput): Promise<boolean> {
-    const created = await createDeal(input);
+  async function handleCreate(
+    input: DealInput, onStageValidation?: (message: string) => void, draft?: CreateDealDraft,
+  ): Promise<boolean> {
+    if (!createOpening || captureAuthGeneration() !== createOpening.authGeneration) return false;
+    const { draftKey, boardScope, attempt } = createOpening;
+    const scoped = { ...input, funnel: createOpening.funnel };
+    let created;
+    if (boardScope) {
+      if (!draftKey || !draft) return false;
+      const pending = attempt ?? { input: scoped, requestKey: crypto.randomUUID() };
+      try {
+        if (!attempt) writeBoardCreateDraft(draftKey, { draft, attempt: pending });
+      } catch {
+        onStageValidation?.("Не удалось сохранить данные для безопасного повтора. Проверьте настройки хранилища браузера.");
+        return false;
+      }
+      const updateAttempt = (value?: BoardCreateAttempt) => {
+        setCreateOpening((current) => current?.draftKey === draftKey ? { ...current, attempt: value } : current);
+      };
+      updateAttempt(pending);
+      let rejected = false;
+      created = await createDeal(
+        pending.input, onStageValidation, { ...boardScope, request_key: pending.requestKey },
+        (status, code) => { rejected = !attempt || status === 422 || code === "board_deal_number_taken"; },
+      );
+      // After an uncertain response, a later access error cannot establish whether the first request committed.
+      if (!created && rejected && captureAuthGeneration() === createOpening.authGeneration) {
+        try {
+          writeBoardCreateDraft(draftKey, { draft });
+          updateAttempt();
+        } catch {
+          // Keep the safe retry available if the attempt could not be cleared.
+        }
+      }
+    } else {
+      if (organizationColumns) return false;
+      created = onStageValidation ? await createDeal(scoped, onStageValidation) : await createDeal(scoped);
+    }
     if (!created) return false;
-    if (modalStages) {
-      // Создано из секции «Все вместе» — её доска живёт в локальном стейте FunnelSection
-      // (не в `stages`), оптимистично туда не дотянуться отсюда; SSR-рефреш подтянет секцию.
+    if (captureAuthGeneration() !== createOpening.authGeneration) {
+      setCreateOpening((current) => current?.draftKey === draftKey ? null : current);
+      return true;
+    }
+    if (boardScope || createOpening.sectionStages) {
+      // Scoped and combined boards keep their own SSR state; refresh them after a confirmed create.
       router.refresh();
     } else {
       setStages((prev) =>
         recomputeStages(prev.map((s) => (s.id === input.stage ? { ...s, deals: [...s.deals, created] } : s))),
       );
     }
-    setModalOpen(false);
+    if (draftKey) {
+      createDrafts.current.delete(draftKey);
+      try { sessionStorage.removeItem(draftKey); } catch { /* A retained attempt remains idempotent. */ }
+    }
+    setCreateOpening(null);
     return true;
   }
 
@@ -1407,10 +1472,32 @@ export function DealsWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerId]);
 
-  function openModal(stageId: string, sectionStages?: Stage[]) {
-    setModalStage(stageId);
-    setModalStages(sectionStages ?? null);
-    setModalOpen(true);
+  function openModal(stageId: string, section?: { code: string; stages: Stage[]; demo?: boolean }) {
+    if (section ? section.demo : boardDemo) {
+      setBoardMsg("Воронка временно недоступна. Обновите доску перед созданием сделки.");
+      return;
+    }
+    if (organizationColumns && !directBoardCreationScope) {
+      setBoardMsg("Создание сделки из доски юрлица недоступно для вашего доступа.");
+      return;
+    }
+    const authGeneration = captureAuthGeneration();
+    const selectedFunnel = section?.code ?? funnel;
+    const boardScope = directBoardCreationScope;
+    const draftKey = authGeneration ? boardCreateDraftKey(authGeneration, selectedFunnel, stageId, boardScope) : null;
+    let record;
+    try {
+      if (draftKey) record = readBoardCreateDraft(draftKey);
+    } catch (error) {
+      if (boardScope) {
+        setBoardMsg(error instanceof Error ? error.message : "Не удалось открыть сохранённую форму.");
+        return;
+      }
+    }
+    setCreateOpening({
+      stageId, funnel: selectedFunnel, draftKey, sectionStages: section?.stages, boardScope, authGeneration,
+      draft: record?.draft ?? (draftKey ? createDrafts.current.get(draftKey) : undefined), attempt: record?.attempt,
+    });
   }
 
   // Поиск (номер/контрагент/описание) + приоритет + «только висяки» (SALES-43) +
@@ -1671,6 +1758,11 @@ export function DealsWorkspace({
             Нет доступа к доске сделок. Проверьте вход в систему или обратитесь к администратору.
           </div>
         )}
+        {organizationColumnsUnavailable && (
+          <p role="alert" className="mb-3 rounded-lg border border-line bg-sunken px-3 py-2 text-sm text-muted">
+            Не удалось загрузить данные доски юрлица.
+          </p>
+        )}
         {kpiAccessDenied && !authError && (
           <p role="status" className="mb-3 rounded-lg border border-line bg-sunken px-3 py-2 text-sm text-muted">
             Общие показатели отдела недоступны для вашего доступа. Ниже показаны доступные вам сделки.
@@ -1833,12 +1925,15 @@ export function DealsWorkspace({
                     </Link>
                     {/* Первичный CTA доски перенесён из тулбара на строку заголовка скорборда
                         (решение оператора «в одну строку» — эффективнее по вертикали). */}
-                    <button
-                      onClick={() => openModal(stages[0]?.id ?? "new")}
+                    {!boardDemo && (!organizationColumns || directBoardCreationScope) && <button
+                      onClick={() => {
+                        const first = combinedStages?.[0];
+                        openModal(stages[0]?.id ?? "new", first);
+                      }}
                       className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-accent-ink"
                     >
                       <Plus size={16} /> Создать сделку
-                    </button>
+                    </button>}
                   </div>
                 </div>
                 <div className="overflow-hidden rounded-2xl bg-line shadow-card">
@@ -2184,7 +2279,9 @@ export function DealsWorkspace({
                 cardExtras={combinedCardExtras}
                 onPreview={setPreviewDeal}
                 onOpen={(d) => openDeal(d.id)}
-                onAddDeal={openModal}
+                onAddDeal={organizationColumns && !directBoardCreationScope ? undefined : (stageId, sectionStages) =>
+                  openModal(stageId, { code: section.code, stages: sectionStages, demo: section.demo })}
+                canEditStages={!organizationColumns}
                 onError={setBoardMsg}
                 onRequestLoss={openLose}
                 beginStageChange={beginStageChange}
@@ -2202,11 +2299,11 @@ export function DealsWorkspace({
                   key={stage.id}
                   stage={stage}
                   fmt={fmt}
-                  onStageSaved={(patch) => setStages((previous) => previous.map((row) => row.id === stage.id ? { ...row, ...patch } : row))}
+                  onStageSaved={!organizationColumns ? (patch) => setStages((previous) => previous.map((row) => row.id === stage.id ? { ...row, ...patch } : row)) : undefined}
                   stuckCount={
                     now == null ? 0 : stage.deals.filter((d) => isStuck(d, stage.id, now)).length
                   }
-                  onAdd={() => openModal(stage.id)}
+                  onAdd={organizationColumns && !directBoardCreationScope ? undefined : () => openModal(stage.id)}
                 >
                   {/* B (слайс 3): порядок «деньги × срочность» — sortDealsForBoard (board.ts). */}
                   {sortDealsForBoard(stage.deals, stage.id, now).map((deal) => (
@@ -2237,11 +2334,21 @@ export function DealsWorkspace({
         {!combinedStages && <div className="[overflow-wrap:anywhere] max-sm:[&_.grid]:grid-cols-1"><FunnelTotals data={computeFunnel(filteredStages)} fmt={fmt} /></div>}
       </main>
 
-      {modalOpen && (
+      {createOpening && (
         <CreateDealModal
-          stages={modalStages ?? stages}
-          defaultStage={modalStage}
-          onClose={() => setModalOpen(false)}
+          directBoardCreation={Boolean(createOpening.boardScope)}
+          pendingAttempt={Boolean(createOpening.attempt)}
+          stages={createOpening.sectionStages ?? stages}
+          defaultStage={createOpening.stageId}
+          initialDraft={createOpening.draft}
+          isCurrent={() => captureAuthGeneration() === createOpening.authGeneration}
+          onDraft={(draft) => {
+            const { draftKey, authGeneration, attempt } = createOpening;
+            if (!draftKey || attempt || captureAuthGeneration() !== authGeneration) return;
+            createDrafts.current.set(draftKey, draft);
+            try { writeBoardCreateDraft(draftKey, { draft }); } catch { /* Keep the local draft. */ }
+          }}
+          onClose={() => setCreateOpening(null)}
           onCreate={handleCreate}
           canAssignOwner={canAssignOwner}
         />

@@ -125,7 +125,7 @@ function StageEditor({ stage, onSaved, onClose, placement }: {
   </dialog>;
 }
 
-export function StageHeading({ stage, onSaved }: { stage: Stage; onSaved: (patch: StageDefinitionPatch) => void }) {
+export function StageHeading({ stage, onSaved }: { stage: Stage; onSaved?: (patch: StageDefinitionPatch) => void }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const pencil = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
@@ -191,7 +191,7 @@ export function StageHeading({ stage, onSaved }: { stage: Stage; onSaved: (patch
       className="flex min-w-0 items-center gap-1 rounded text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
       <span className="truncate">{stage.title}</span><Info size={13} className="shrink-0 text-muted" />
     </button> : <span className="truncate">{stage.title}</span>}
-    <button ref={pencil} type="button" aria-label={`Редактировать стадию «${stage.title}»`}
+    {onSaved && <button ref={pencil} type="button" aria-label={`Редактировать стадию «${stage.title}»`}
       onClick={() => {
         pinned.current = false;
         setTip(null);
@@ -202,13 +202,13 @@ export function StageHeading({ stage, onSaved }: { stage: Stage; onSaved: (patch
           top: Math.max(12, Math.min(rect.bottom + 10, window.innerHeight - 560)) });
       }} className="shrink-0 rounded p-1 text-faint hover:bg-sunken hover:text-accent-ink focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
       <Pencil size={13} />
-    </button>
+    </button>}
     {tip && description && createPortal(<div ref={panel} id={tipId} role="tooltip" onMouseEnter={cancelClose} onMouseLeave={leave}
       className="fixed z-[100] rounded-2xl bg-accent p-4 text-sm font-normal leading-relaxed text-white shadow-pop"
       style={{ left: tip.left, top: tip.top, bottom: tip.bottom, width: tip.width }}>
       <span aria-hidden className="absolute left-6 h-3 w-3 rotate-45 bg-accent" style={tip.top !== undefined ? { top: -5 } : { bottom: -5 }} />
       <p className="overflow-y-auto whitespace-pre-wrap break-words" style={{ maxHeight: tip.maxHeight }}>{description}</p>
     </div>, document.body)}
-    {editor && <StageEditor stage={stage} placement={editor} onSaved={onSaved} onClose={() => setEditor(null)} />}
+    {editor && onSaved && <StageEditor stage={stage} placement={editor} onSaved={onSaved} onClose={() => setEditor(null)} />}
   </div>;
 }

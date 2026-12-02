@@ -10,11 +10,16 @@ import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-
 
 /** Переключатель ЮЛ + «Фильтры» + «Стадии»/«Лого» (иконки) — правее хлебных крошек
  *  «CRM / Сделки», в одну строку (решение оператора: раньше жили в тулбаре доски). */
-function DealsHeaderActions() {
+function DealsHeaderActions({ funnel, organizationColumns }: { funnel: string; organizationColumns: boolean }) {
+  const boardQuery = new URLSearchParams({ funnel });
+  if (!organizationColumns) boardQuery.set("organization_columns", "1");
   return (
     <div className="flex flex-wrap items-center gap-2">
       <CompanySwitcher />
       <FiltersMenu />
+      <Link href={`/crm/deals?${boardQuery}`} className="text-sm font-medium text-accent-ink underline">
+        {organizationColumns ? "Общая доска" : "Доска юрлица"}
+      </Link>
       <Link href="/crm/tasks" className="text-sm font-medium text-accent-ink underline">Задачи</Link>
       <Link
         href="/crm/deals/stages"
@@ -37,15 +42,19 @@ function DealsHeaderActions() {
 export default async function DealsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ funnel?: string; owner_id?: string }>;
+  searchParams: Promise<{ funnel?: string; owner_id?: string; organization_columns?: string }>;
 }) {
-  const { funnel, owner_id } = await searchParams;
+  const { funnel, owner_id, organization_columns } = await searchParams;
+  const organizationColumns = organization_columns === "1";
   const activeFunnel = funnel ?? "new_clients";
   const role = await currentRole();
   // Только визуальный gate: сам CRM-реестр и PATCH owner_id дополнительно проверяются API.
   const canAssignOwner = ["admin", "director", "commercial"].includes(role);
   const token = (await currentAccessToken()) ?? undefined;
   const username = await currentDevUsername();
+  const readBoard = (code: string) => organizationColumns
+    ? fetchBoardResult(role, code, token, username, true)
+    : fetchBoardResult(role, code, token, username);
   // Владелец плана (dev/демо через ?owner_id=) — «План» скорборда из согласованного PlanTarget.
   // Нет параметра → undefined → доска без изменений (как раньше). ponytail: связать с логином.
   const ownerId = owner_id ? Number.parseInt(owner_id, 10) || undefined : undefined;
@@ -62,25 +71,35 @@ export default async function DealsPage({
     // одна под другой. Справочник воронок — /sales/funnels (не хардкодим список).
     const [funnels, kpisRes] = await Promise.all([
       fetchFunnelsServer(role, token, username),
-      fetchKpisResult(role, token, username),
+      organizationColumns
+        ? Promise.resolve({ kpis: [], demo: false, authError: false })
+        : fetchKpisResult(role, token, username),
     ]);
     const sections = await Promise.all(
       funnels.map(async (f) => ({
         code: f.code,
         title: f.title,
-        ...(await fetchBoardResult(role, f.code, token, username)),
+        ...(await readBoard(f.code)),
       })),
     );
     const authError = sections.some((s) => s.authError);
+    const scope = sections[0]?.organizationScopeKey;
+    const coherent = !organizationColumns
+      || Boolean(scope && sections.every((section) => section.organizationScopeKey === scope));
+    const visibleSections = coherent ? sections : [];
     return (
-      <AppShell crumbs={["CRM", "Сделки"]} headerActions={<DealsHeaderActions />}>
+      <AppShell crumbs={["CRM", "Сделки"]} headerActions={<DealsHeaderActions funnel={activeFunnel} organizationColumns={organizationColumns} />}>
         <DealsWorkspace
-          key="all"
-          initialStages={sections[0]?.stages ?? []}
+          key={organizationColumns ? `organization-all-${coherent ? scope : "unavailable"}` : "all"}
+          initialStages={visibleSections[0]?.stages ?? []}
           initialKpis={kpisRes.kpis}
-          combinedStages={sections}
-          demoData={sections.some((r) => r.demo) || kpisRes.demo}
+          combinedStages={visibleSections}
+          demoData={visibleSections.some((r) => r.demo) || kpisRes.demo}
           authError={authError}
+          organizationColumns={organizationColumns}
+          organizationColumnsUnavailable={!coherent && !authError}
+          directBoardCreationScope={visibleSections.length && visibleSections.every((section) => section.directBoardCreationScope)
+            ? visibleSections[0].directBoardCreationScope : undefined}
           kpiAccessDenied={kpisRes.authError}
           funnelTabs={funnelTabs}
           ownerId={ownerId}
@@ -93,18 +112,25 @@ export default async function DealsPage({
   // SSR: стадии для выбранной воронки + KPI; key прокидывает funnel в DealsWorkspace,
   // чтобы клиентский стейт колонок сбрасывался при переключении воронки.
   const [board, kpisRes] = await Promise.all([
-    fetchBoardResult(role, activeFunnel, token, username),
-    fetchKpisResult(role, token, username),
+    readBoard(activeFunnel),
+    organizationColumns
+      ? Promise.resolve({ kpis: [], demo: false, authError: false })
+      : fetchKpisResult(role, token, username),
   ]);
   return (
-    <AppShell crumbs={["CRM", "Сделки"]} headerActions={<DealsHeaderActions />}>
+    <AppShell crumbs={["CRM", "Сделки"]} headerActions={<DealsHeaderActions funnel={activeFunnel} organizationColumns={organizationColumns} />}>
       {/* CurrencyProvider поднят в app/crm/layout.tsx — общий на весь CRM */}
       <DealsWorkspace
-        key={activeFunnel}
+        key={organizationColumns ? `organization-${activeFunnel}-${board.organizationScopeKey ?? "unavailable"}` : activeFunnel}
+        funnel={activeFunnel}
+        boardDemo={board.demo}
         initialStages={board.stages}
         initialKpis={kpisRes.kpis}
         demoData={board.demo || kpisRes.demo}
         authError={board.authError}
+        organizationColumns={organizationColumns}
+        organizationColumnsUnavailable={board.organizationColumnsUnavailable}
+        directBoardCreationScope={board.directBoardCreationScope}
         kpiAccessDenied={kpisRes.authError}
         funnelTabs={funnelTabs}
         ownerId={ownerId}

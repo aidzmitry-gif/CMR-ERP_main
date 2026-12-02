@@ -108,9 +108,20 @@ export async function fetchBoardResult(
   funnel?: string,
   accessToken?: string,
   devUsername?: string,
-): Promise<{ stages: Stage[]; demo: boolean; authError?: boolean }> {
+  organizationColumns = false,
+): Promise<{
+  stages: Stage[];
+  demo: boolean;
+  authError?: boolean;
+  organizationColumnsUnavailable?: boolean;
+  organizationScopeKey?: string;
+  directBoardCreationScope?: DealBoardScope;
+}> {
   try {
-    const qs = funnel ? `?funnel=${encodeURIComponent(funnel)}` : "";
+    const query = new URLSearchParams();
+    if (funnel) query.set("funnel", funnel);
+    if (organizationColumns) query.set("organization_columns", "true");
+    const qs = query.size ? `?${query}` : "";
     const res = await fetch(`${BASE}/sales/board${qs}`, {
       cache: "no-store",
       headers: roleHeaders(roles, accessToken, devUsername),
@@ -119,22 +130,42 @@ export async function fetchBoardResult(
       return { stages: [], demo: false, authError: true };
     }
     if (!res.ok) throw new Error(String(res.status));
-    const data = (await res.json()) as { stages: ApiStage[] };
+    const data = (await res.json()) as {
+      stages: ApiStage[];
+      organization_columns_version?: number | null;
+      organization_scope?: DealBoardScope | null;
+      direct_creation_available?: boolean | null;
+    };
+    let organizationScopeKey: string | undefined;
+    let directBoardCreationScope: DealBoardScope | undefined;
+    if (organizationColumns) {
+      const scope = data.organization_scope;
+      if (!scope || !Number.isSafeInteger(scope.organization_id) || scope.organization_id < 1
+        || !Number.isSafeInteger(scope.installation_revision) || scope.installation_revision < 1
+        || typeof data.organization_columns_version !== "number"
+        || !Number.isSafeInteger(data.organization_columns_version) || data.organization_columns_version < 0) {
+        return { stages: [], demo: false, organizationColumnsUnavailable: true };
+      }
+      organizationScopeKey = `${scope.organization_id}/${scope.installation_revision}`;
+      if (data.direct_creation_available === true) directBoardCreationScope = scope;
+    }
+    const stages = data.stages.map((s) => ({
+      id: s.id,
+      title: s.title,
+      description: typeof s.description === "string" ? s.description : "",
+      color: s.color,
+      count: s.count,
+      sum: s.sum,
+      deals: s.deals.map(mapDeal),
+    }));
     return {
       demo: false,
-      stages: ensureLostStage(
-        data.stages.map((s) => ({
-          id: s.id,
-          title: s.title,
-          description: typeof s.description === "string" ? s.description : "",
-          color: s.color,
-          count: s.count,
-          sum: s.sum,
-          deals: s.deals.map(mapDeal),
-        })),
-      ),
+      ...(organizationScopeKey ? { organizationScopeKey } : {}),
+      ...(directBoardCreationScope ? { directBoardCreationScope } : {}),
+      stages: organizationColumns ? stages : ensureLostStage(stages),
     };
   } catch {
+    if (organizationColumns) return { stages: [], demo: false, organizationColumnsUnavailable: true };
     return { stages: ensureLostStage(STAGES), demo: true };
   }
 }
@@ -464,7 +495,11 @@ export interface DealInput {
   /** Канонический владелец сделки. Передавать можно только ID из CRM-реестра. */
   owner_id?: number | null;
   next_step?: string;
+  next_step_at?: string;
 }
+
+export type DealBoardScope = { organization_id: number; installation_revision: number };
+type BoardDealCreationContext = DealBoardScope & { request_key: string };
 
 export type LinkedCrmClient = {
   id: number;
@@ -1132,17 +1167,62 @@ export async function lookupCounterparty(unp: string): Promise<RegistryInfo | nu
   return result.status === "found" ? result.data : null;
 }
 
+const CREATE_STAGE_FIELD_LABELS = new Map([
+  ["contact", "контакт клиента"],
+  ["need", "потребность клиента в поле «Описание»"],
+  ["invoice", "выпущенный счёт по сделке"],
+  ["contract", "выпущенный договор по сделке"],
+  ["invoice_contract_link", "связь действующих версий счёта и договора"],
+  ["next_step", "следующий шаг"],
+  ["next_step_at", "актуальная дата следующего шага"],
+  ["meeting_task", "предстоящую встречу по сделке"],
+  ["tender_submission", "факт подачи заявки"],
+]);
+
 /** Создать сделку (клиентский вызов через прокси /api). */
-export async function createDeal(input: DealInput): Promise<Deal | null> {
+export async function createDeal(
+  input: DealInput, onStageValidation?: (message: string) => void, boardScope?: BoardDealCreationContext,
+  onBoardRejection?: (status: number, code?: string) => void,
+): Promise<Deal | null> {
   try {
     const res = await fetch("/api/sales/deals", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
+      body: JSON.stringify(boardScope ? { ...input, board_scope: boardScope } : input),
     });
-    if (!res.ok) return null;
-    return mapDeal((await res.json()) as ApiDeal);
+    if (!res.ok) {
+      if (boardScope || (onStageValidation && res.status === 422)) {
+        const detail = (await res.json().catch(() => null))?.detail;
+        if (boardScope && res.status >= 400 && res.status < 500 && ![408, 425, 429].includes(res.status)) {
+          onBoardRejection?.(res.status, typeof detail?.code === "string" ? detail.code : undefined);
+        }
+        if (!onStageValidation) return null;
+        const missing = detail?.missing;
+        if (res.status === 422 && detail?.code === "crm_stage_fields_required"
+          && Array.isArray(missing) && missing.length > 0 && missing.length <= CREATE_STAGE_FIELD_LABELS.size
+          && missing.every((field) => CREATE_STAGE_FIELD_LABELS.has(field))) {
+          onStageValidation(`Для создания на этой стадии заполните: ${missing.map((field) => CREATE_STAGE_FIELD_LABELS.get(field)).join(", ")}.`);
+        } else if (typeof detail?.message === "string" && (
+          (res.status === 422 && ["crm_deal_rule_fields_required", "crm_deal_identity_required", "crm_custom_value_invalid"].includes(detail.code))
+          || (boardScope && detail.code === "board_deal_number_taken")
+        )) {
+          const message = detail.message.trim();
+          if (message) onStageValidation(detail.code === "crm_deal_rule_fields_required"
+            ? `${message.replace(/\.$/, "")}. Создайте сделку на первом этапе и заполните обязательные поля в карточке.`
+            : message);
+        } else if (typeof detail === "string" && (boardScope || detail === "Филиал не принадлежит выбранному активному контрагенту")) {
+          onStageValidation(detail);
+        }
+      }
+      return null;
+    }
+    const created = (await res.json()) as ApiDeal;
+    if (boardScope && (!Number.isSafeInteger(created?.id) || created.id <= 0 || created.number !== input.number)) {
+      throw new Error("Deal creation response was not confirmed");
+    }
+    return mapDeal(created);
   } catch {
+    if (boardScope) onStageValidation?.("Ответ о сохранении не получен. Повторите с теми же данными, чтобы подтвердить результат.");
     return null;
   }
 }
