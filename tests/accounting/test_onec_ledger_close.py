@@ -33,6 +33,7 @@ from modules.accounting.models import (
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS
+from scripts.verify_onec_report_documents import expected_scope, verify_target
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
@@ -145,7 +146,7 @@ def _cash_register(posting):
 
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "bank-cashflow", "historical-fx"))
-async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case):  # noqa: F811
+async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
     unp = "123456789"
@@ -292,6 +293,17 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [updated], **archive_scope,
                                    expected_previous={(entity, guid): first_revision["source_sha256"]}))
 
+        monkeypatch.setenv("ONEC_REPORT_COPY_DB_URL", factory.kw["bind"].url.render_as_string(hide_password=False))
+        scope = expected_scope((1, 0), (1, 0))
+        short = await verify_target(
+            org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence,
+            record=True, expected_summary=scope,
+        )
+        assert short["summary"] == {kind: {"matched": 1}}
+        assert short["expected_summary"] == scope and not short["scope_matches"] and not short["complete"]
+        async with factory() as session:
+            assert not await session.scalar(select(Audit.id).where(Audit.action == onec_report_documents.ACTION))
+
         async def record():
             async with factory.begin() as session:
                 return await onec_report_documents.record_document_revisions(
@@ -300,6 +312,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
 
         found, repeated = await asyncio.gather(record(), record())
         assert found == repeated and found["complete"] and found["summary"] == {kind: {"matched": 1}}
+        assert short["proof_digest"] == checksum(found)
         binding, = found["bindings"]
         assert binding["entry_id"] == row["entry_id"] and binding["line_id"] == row["line_id"]
         assert binding["edition"] == {"namespace": "cutover-archive", "revision_no": 1,
