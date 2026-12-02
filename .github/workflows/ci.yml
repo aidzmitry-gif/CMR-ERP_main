@@ -204,7 +204,11 @@ jobs:
         run: |
           evidence="$RUNNER_TEMP/backend-shards"
           python -m scripts.backend_ci_shards "$evidence" 4
-          coverage combine "$evidence"/backend-shard-*/coverage-data.*
+          coverage_files=()
+          for shard in {0..3}; do
+            coverage_files+=("$evidence/backend-shard-$shard/coverage-data.$shard")
+          done
+          coverage combine "${coverage_files[@]}"
           coverage xml -o coverage.xml
           coverage report --fail-under=90
       - name: Coverage summary
@@ -228,12 +232,24 @@ jobs:
           path: coverage.xml
           overwrite: true
 
+      - name: Gather PostgreSQL acceptance evidence
+        if: always()
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/backend-shards"
+          target="$RUNNER_TEMP/producer-pg-evidence"
+          mkdir -p "$target"
+          shopt -s nullglob
+          for proof in "$evidence"/backend-shard-{0..3}/producer-pg-evidence/*.json; do
+            test ! -e "$target/${proof##*/}"
+            cp -- "$proof" "$target/"
+          done
       - name: Upload PostgreSQL acceptance evidence
         if: always()
         uses: actions/upload-artifact@v5
         with:
           name: producer-postgres-evidence
-          path: ${{ runner.temp }}/backend-shards/backend-shard-*/producer-pg-evidence/*.json
+          path: ${{ runner.temp }}/producer-pg-evidence/
           if-no-files-found: warn
           overwrite: true
       - name: Require all backend test shards to pass

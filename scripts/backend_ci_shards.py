@@ -64,7 +64,8 @@ def verify_manifests(directory, count):
     for manifest in manifests:
         row = json.loads(manifest.read_text(encoding="utf-8"))
         index, selected = row["index"], row["selected"]
-        if row["count"] != count or index not in range(count) or index in selections:
+        if (row["count"] != count or index not in range(count) or index in selections
+                or manifest.parent.name != f"backend-shard-{index}"):
             raise ValueError("Backend shard index or count differs")
         coverage = CoverageData(basename=str(manifest.parent / f"coverage-data.{index}"))
         coverage.read()
