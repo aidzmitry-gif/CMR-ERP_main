@@ -183,7 +183,10 @@ async def test_pg_automatic_bank_concurrent_durable_replay_and_holds(automatic_p
 
 
 async def test_pg_automatic_shipment_concurrent_exact_cost_and_authorized_saved_replay(automatic_pg, posting, monkeypatch):  # noqa: F811
+    from tests.test_invoice_physical_shipments import configure_shipment_fixture
+
     api, factory, selected_book = automatic_pg
+    api.headers["X-User"] = "tester"
     services = api.test_app.state.core.services
     gateway, sales_source = services.wms_reservations, services.sales_source
     async with factory() as session:
@@ -209,12 +212,14 @@ async def test_pg_automatic_shipment_concurrent_exact_cost_and_authorized_saved_
         await apply(session, 27, [("SKU", "W", Decimal("1")), ("SKU", "W", Decimal("2"))],
                     organization_id=org, release=False)
         await session.commit()
+        await configure_shipment_fixture(api, session, org)
     wms_path = f"/wms/organizations/{org}/invoices/27/physical-shipments"
     identity = {"expected_version": facts["version"], "expected_content_sha256": facts["content_sha256"]}
     physical_preview = await api.post(wms_path + "/preview", json=identity)
     assert physical_preview.status_code == 200, physical_preview.text
     basis = physical_preview.json()
     created = await api.post(wms_path, json={**identity, "source_key": fake_receipt["source_key"],
+        "execution_context": basis["execution_context"],
         "expected_reservation_digest": basis["reservation_digest"],
         "expected_remaining_digest": basis["remaining_digest"],
         "expected_physical_digest": basis["physical_digest"], "operation_date": "2026-09-02",

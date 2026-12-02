@@ -24,6 +24,8 @@ from tests.test_invoice_issuance import command, create
 
 
 async def _sources(pg_app):
+    from tests.test_catalog_invoice_issuance import _grant_invoice_access
+
     pg_app.headers['X-User'] = 'original-pg'
     core = pg_app._transport.app.state.core
     factory = core.services.db.session_factory
@@ -68,6 +70,7 @@ async def _sources(pg_app):
         item_id = await session.scalar(select(DealItem.id).where(DealItem.deal_id == deal['id']))
         await session.commit()
         org_id = org.id
+    await _grant_invoice_access(pg_app, {"org": org_id}, username="original-pg", can_select=True)
     # Contracts use the configured legal seller; ERP invoices use its owned
     # seller profile. Bind both to this same synthetic company, without changing
     # process settings or allowing packages for mismatched legal entities.

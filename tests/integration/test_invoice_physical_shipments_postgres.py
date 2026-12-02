@@ -127,13 +127,16 @@ async def test_pg_rollback_after_stock_before_act(physical_pg, monkeypatch):
     import modules.wms.invoice_shipments as shipment
     api, factory, org, facts = physical_pg
     body = await request(api, org, facts)
-    original = shipment.act_result
-    async def fail(*args):
-        raise RuntimeError("Synthetic after all inserts")
+    observed = []
+
+    async def fail(session, _act):
+        observed.append(await counts(session))
+        raise RuntimeError("Synthetic failure after shipment inserts")
+
     monkeypatch.setattr(shipment, "act_result", fail)
-    with pytest.raises(RuntimeError, match="Synthetic"):
-        await api.post(endpoint(org), json=body)
-    monkeypatch.setattr(shipment, "act_result", original)
+    response = await api.post(endpoint(org), json=body)
+    assert response.status_code == 500, response.text
+    assert observed == [[1, 1, 3, 2]]
     async with factory() as session:
         assert await counts(session) == [0, 0, 2, 1]
 
@@ -219,11 +222,13 @@ async def test_pg_pending_shipment_serializes_no_shipment_decision(physical_pg):
     from core.services.auth import CurrentUser
     from modules.sales.reservation_source import SalesReservationSource
     from modules.wms.invoice_reservations import release_preview
-    from modules.wms.invoice_shipments import ShipmentInput, create
+    from modules.wms.invoice_shipments import ShipmentInput, _lock_shipment_installation, create
+    from modules.wms.warehouse_access import resolve_warehouse_access_scope
 
     api, factory, org, facts = physical_pg
     body = await request(api, org, facts)
     user = CurrentUser("allocator", ["director"])
+    core = api._transport.app.state.core
     async def cancellation_boundary():
         async with factory() as session:
             await AccountingService().source_member(session, org, user)
@@ -233,10 +238,14 @@ async def test_pg_pending_shipment_serializes_no_shipment_decision(physical_pg):
     async with factory() as writer:
         accounting = AccountingService()
         actor = await accounting.source_member(writer, org, user)
+        installation = await _lock_shipment_installation(writer, org)
         current = await SalesReservationSource().invoice_shipping_source(writer, 1, organization_id=org,
             expected_version=facts["version"], expected_content_sha256=facts["content_sha256"])
+        scope = await resolve_warehouse_access_scope(writer, user, org, core=core, required_permission="wms.count")
+        assert scope is not None
         await accounting.source_changed(writer, org, user, f"wms:physical-shipment:{org}:{body['source_key']}", 1, body["operation_date"])
-        await create(writer, org, current, ShipmentInput.model_validate(body), actor)
+        await create(writer, org, current, ShipmentInput.model_validate(body), actor,
+                     warehouse_access_scope=scope, installation_context=installation, core=core)
         pid = await writer.scalar(text("SELECT pg_backend_pid()"))
         pending = asyncio.create_task(cancellation_boundary())
         try:
