@@ -1,4 +1,5 @@
 import { expect, test as setup } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
 
 // Единый dev-логин для всех e2e. AppShell гейтит /crm/* и /erp/*: без cookie сессии
 // (aios_user) уводит на /login. Проходим экран входа как Директор (первый в списке —
@@ -7,6 +8,8 @@ import { expect, test as setup } from "@playwright/test";
 const authFile = "e2e/.auth/state.json";
 
 setup("dev-логин (Директор)", async ({ page }) => {
+  const backendCoverage = process.env.E2E_BACKEND_COVERAGE;
+  if (backendCoverage) await writeFile(backendCoverage + ".ready", "");
   await page.goto("/login");
   await page.getByLabel("Сотрудник").selectOption("kharkovich_d");
   // Список сотрудников грузится с backend (/system/users); кнопка активна, когда

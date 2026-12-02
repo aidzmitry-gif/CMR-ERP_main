@@ -41,7 +41,10 @@ def getaddrinfo(host, *args, **kwargs):
 socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.e2e_invoice_database import configure_async_postgres_loop, postgres_test_url  # noqa: E402
+from scripts.e2e_invoice_database import (  # noqa: E402
+    configure_async_postgres_loop,
+    postgres_test_url,
+)
 
 postgres_url = postgres_test_url()
 test_directory = TemporaryDirectory(prefix='crm-playwright-')
@@ -132,6 +135,46 @@ async def seed():
                                      'stock_sku_id': stocked.id, 'owner_employee_id': 2901}))
     await db.disconnect()
 
+
+def cover_browser_requests(asgi_app, output: Path):
+    """Measure requests after Playwright starts its authentication setup."""
+    from coverage import Coverage
+
+    marker = output.with_name(output.name + '.ready')
+    pending = output.with_name(output.name + '.tmp')
+    database = 'postgres' if postgres_url else 'sqlite'
+    measurement = Coverage(
+        config_file=str(Path(__file__).resolve().parents[2] / 'pyproject.toml'),
+        data_file=str(pending),
+        context=f'playwright-{database}',
+    )
+    started = False
+
+    async def measured(scope, receive, send):
+        nonlocal started
+        if scope['type'] == 'lifespan':
+            async def stop_before_shutdown():
+                message = await receive()
+                if started and message['type'] == 'lifespan.shutdown':
+                    measurement.stop()
+                return message
+
+            async def save_after_shutdown(message):
+                if started and message['type'] == 'lifespan.shutdown.complete':
+                    measurement.save()
+                    pending.replace(output)
+                await send(message)
+
+            await asgi_app(scope, stop_before_shutdown, save_after_shutdown)
+            return
+        if scope['type'] == 'http' and not started and marker.is_file():
+            measurement.start()
+            started = True
+        await asgi_app(scope, receive, send)
+
+    return measured
+
+
 if __name__ == '__main__':
     import uvicorn
     configure_async_postgres_loop()
@@ -143,6 +186,8 @@ if __name__ == '__main__':
         raise ValueError('Unsupported E2E bind port')
     async def serve():
         await seed()
-        await uvicorn.Server(uvicorn.Config(app, host=bind_host, port=bind_port)).serve()
+        output = os.environ.get('E2E_BACKEND_COVERAGE')
+        server_app = cover_browser_requests(app, Path(output)) if output else app
+        await uvicorn.Server(uvicorn.Config(server_app, host=bind_host, port=bind_port)).serve()
 
     asyncio.run(serve())

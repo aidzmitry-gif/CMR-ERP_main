@@ -57,6 +57,9 @@ export default defineConfig({
       cwd: "..",
       url: `http://localhost:${backendPort}/health`,
       reuseExistingServer: false,
+      gracefulShutdown: process.env.E2E_BACKEND_COVERAGE
+        ? { signal: "SIGINT", timeout: 15_000 }
+        : undefined,
       timeout: 120_000,
     },
     {
