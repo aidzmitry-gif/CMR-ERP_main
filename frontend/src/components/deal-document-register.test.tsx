@@ -154,7 +154,7 @@ it("explains an unavailable exact waybill after checking all pages without openi
   try {
     render(<DealDocumentRegister dealId="501" org="7" />);
     const notice = await screen.findByText("Накладная по ссылке недоступна в этой сделке.");
-    expect(notice).toHaveFocus();
+    await waitFor(() => expect(notice).toHaveFocus());
     expect(screen.getByText("ТН‑2 № AB 000667").closest("details")).not.toHaveAttribute("open");
     const cursors = fetcher.mock.calls.filter(([url]) => url.includes("document-register?"))
       .map(([url]) => new URL(url, window.location.origin).searchParams.get("after_id"));
