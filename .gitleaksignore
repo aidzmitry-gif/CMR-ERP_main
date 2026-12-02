@@ -77,3 +77,28 @@ a1967b5a571b598d0d1a29e7e26ec245d18b28be:frontend/src/components/kanban/deal-dra
 # Public IANA timezone Europe/Minsk in the next-step wire contract.
 0d28ead5e94774b5faa6ad2680ae123f84c5da39:frontend/src/lib/deal-next-step-command-api.ts:generic-api-key:12
 0d28ead5e94774b5faa6ad2680ae123f84c5da39:frontend/src/lib/deal-next-step-command-api.ts:generic-api-key:143
+
+# CRM-FIN-Q3-001: reviewed historical matches in the release range.
+# Synthetic request identifiers and fixture-only imports
+0f1152c318614a1e63cb588867adfc6767573233:frontend/src/components/erp/accounting-payroll-organization-review.test.tsx:generic-api-key:10
+2a582b1e168ffd9653cd8a3eb768391bcb0e4125:tests/test_identity_invitation.py:generic-api-key:111
+2ac83fc04c01fde31756842d132a5600d0f373dc:frontend/src/lib/procurement-scoped-claims.test.ts:generic-api-key:15
+79039a085f39145a8828c18be78b10b9d4bd2e98:tests/test_stock_reservation.py:generic-api-key:120
+7b594c54fb946d889a486c752429f2bd6e3ca3dd:frontend/src/components/erp/accounting-payroll-evidence-upload.test.tsx:generic-api-key:6
+8448ccc1d5e075ac9f115b447e9f17bbe7892405:tests/accounting/test_financial_closing_preview.py:generic-api-key:113
+a008206bf8c2e38cac6586360415e33fef4edc52:tests/test_sales_shipping_associations.py:generic-api-key:18
+b150c7170944cea3759fa0d5763dea23bebb0a5c:frontend/src/components/erp/procurement-receipts.test.tsx:generic-api-key:195
+df4da2d94d466e5ba004906577ad5f04bdb9824a:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:11
+df4da2d94d466e5ba004906577ad5f04bdb9824a:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:16
+df4da2d94d466e5ba004906577ad5f04bdb9824a:frontend/src/components/erp/accounting-payroll-rule-set.test.tsx:generic-api-key:6
+efd57b186a3985f7aabd09e2a44d7debda7856ce:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:30
+efd57b186a3985f7aabd09e2a44d7debda7856ce:frontend/src/lib/procurement-rfq.test.ts:generic-api-key:41
+# Documented operation name in a Python docstring
+1bb26fbd0aa4c0606afb89266be760207946f8aa:modules/eschf/bridge.py:generic-api-key:66
+# Imported Python identifiers
+1bb26fbd0aa4c0606afb89266be760207946f8aa:modules/eschf/source.py:generic-api-key:20
+8448ccc1d5e075ac9f115b447e9f17bbe7892405:modules/accounting/routes.py:generic-api-key:1313
+# File SHA-256 values verified against the corresponding Git blobs
+8daefb3098a4b1e4553e7c465b5cb08b4ac16a3c:scripts/check_reference_catalog_ui.py:generic-api-key:12
+b75dd70f4b2b3db7028bd15b389d57f84c3332ab:scripts/check_reference_catalog_ui.py:generic-api-key:11
+f9884650757b4c5d7727f03b2163599a7968d02f:scripts/check_reference_catalog_ui.py:generic-api-key:12
