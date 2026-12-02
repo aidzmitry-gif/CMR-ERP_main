@@ -298,3 +298,108 @@ async def test_quarter_imports_original_vat_advance_and_inventory_lines(issuance
     ]
     assert await load(export) == [entry_id]
     assert (await api.get(report_path)).json() == saved.json()
+
+
+async def test_registered_cost_intake_tick_and_outbox_replay_apply_once(issuance_pg, pg_book, monkeypatch):  # noqa: F811
+    import asyncio
+    from datetime import datetime, time
+
+    from config.settings import Settings
+    from core import services as service_registry
+    from core.domain.models import OutboxEvent
+    from core.runtime import app as runtime_app
+    from modules.accounting import cost_review_schedule, onec_cost_intake
+    from modules.accounting.models import Audit
+
+    api, factory = issuance_pg
+    org = pg_book[0]
+    fixture = Path(__file__).parent / "fixtures" / "onec_sale_cost_sep_2026.json"
+    package = onec_sale_cost.Export.model_validate_json(fixture.read_text(encoding="utf-8-sig"))
+    await prepare_cost_book(api, factory, org, package.results[0].sale.organization)
+
+    monkeypatch.setenv("AIOS_ACCOUNTING_ONEC_COST_INTAKE", "true")
+    monkeypatch.setenv("AIOS_ACCOUNTING_COST_REVIEW_TIME", "")
+    monkeypatch.setattr(service_registry, "get_settings", Settings)
+    core = runtime_app.create_app().state.core
+    core.services.db.session_factory = factory
+    assert core.services.config.accounting_onec_cost_intake is True
+    [tick] = [hook for hook in core.tick_hooks if getattr(hook, "func", None) is onec_cost_intake.tick]
+    assert tick.keywords["scheduled_time"] == time(2, 0)
+    assert onec_cost_intake.EVENT in core.outbox_recovery_organization_event_types
+
+    async def stage_with_pending_notification():
+        async with factory.begin() as db:
+            incoming = await onec_cost_intake.stage(db, org, package)
+            core.event_bus.emit(db, onec_cost_intake.EVENT, incoming)
+            source = await db.get(Audit, incoming["source_id"])
+            assert source is not None and source.action == onec_cost_intake.SOURCE
+            assert source.detail["digest"] == incoming["digest"]
+            assert onec_sale_cost.Export.model_validate(source.detail["package"]) == package
+            return incoming, source.created_at.astimezone(cost_review_schedule.MINSK)
+
+    async def applied():
+        async with factory() as db:
+            return (await db.scalars(select(Audit).where(
+                Audit.organization_id == org, Audit.actor == onec_cost_intake.ACTOR,
+                Audit.action == onec_cost_intake.APPLIED,
+            ).order_by(Audit.id))).all()
+
+    async def outbox_rows(source_id):
+        async with factory() as db:
+            rows = (await db.execute(select(OutboxEvent.id, OutboxEvent.processed_at).where(
+                OutboxEvent.event_type == onec_cost_intake.EVENT,
+                OutboxEvent.payload["source_id"].as_integer() == source_id,
+            ).order_by(OutboxEvent.id))).all()
+            return rows
+
+    async def run_registered_tick():
+        async with factory.begin() as db:
+            await tick(db, core.services)
+
+    async def journal_snapshot(entry_ids):
+        async with factory() as db:
+            entries = (await db.scalars(select(Entry).where(
+                Entry.organization_id == org, Entry.id.in_(entry_ids),
+            ).order_by(Entry.id))).all()
+            lines = (await db.scalars(select(Line).where(
+                Line.entry_id.in_(entry_ids),
+            ).order_by(Line.entry_id, Line.id))).all()
+            assert [entry.id for entry in entries] == sorted(entry_ids)
+            return (
+                [(entry.id, entry.source, entry.source_version, entry.operation, entry.digest) for entry in entries],
+                [(line.entry_id, line.account_code, line.side, line.amount, line.quantity, line.currency,
+                  line.dimensions) for line in lines],
+            )
+
+    incoming, received_at = await stage_with_pending_notification()
+    assert await applied() == []
+    [queued_event] = await outbox_rows(incoming["source_id"])
+    queued_event_id = queued_event.id
+    assert queued_event.processed_at is None
+    due = datetime.combine(received_at.date(), time(2, 0), cost_review_schedule.MINSK)
+    if due <= received_at:
+        due += timedelta(days=1)
+
+    monkeypatch.setattr(cost_review_schedule, "_now", lambda: due - timedelta(seconds=1))
+    await run_registered_tick()
+    assert await applied() == []
+    [still_pending] = await outbox_rows(incoming["source_id"])
+    assert still_pending.id == queued_event_id and still_pending.processed_at is None
+
+    monkeypatch.setattr(cost_review_schedule, "_now", lambda: due)
+    await asyncio.gather(run_registered_tick(), run_registered_tick())
+    [saved] = await applied()
+    entry_ids = saved.detail["entry_ids"]
+    assert len(entry_ids) == len(package.results)
+    assert saved.detail["night"] == due.date().isoformat()
+    [still_pending] = await outbox_rows(incoming["source_id"])
+    assert still_pending.id == queued_event_id and still_pending.processed_at is None
+    before_replay = await journal_snapshot(entry_ids)
+
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=(onec_cost_intake.EVENT,)) == 1
+    [after_replay] = await applied()
+    assert after_replay.detail["entry_ids"] == entry_ids
+    assert after_replay.detail["night"] == due.date().isoformat()
+    assert await journal_snapshot(entry_ids) == before_replay
+    [(event_id, processed_at)] = await outbox_rows(incoming["source_id"])
+    assert event_id == queued_event_id and processed_at is not None
