@@ -14,14 +14,15 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+import pytest_asyncio
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from core.services.auth import CurrentUser
 from modules.accounting import production_cost_review as review_module
 from modules.accounting import service
 from modules.accounting.gateway import AccountingService
-from modules.accounting.models import Account
+from modules.accounting.models import AccessGrant, Account, Organization, Policy
 from modules.accounting.production_cost_correction import (
     ProductionOverheadCorrectionConfirm,
     ProductionOverheadCorrectionPreview,
@@ -34,11 +35,23 @@ from modules.accounting.production_cost_sources import cost_sources
 from modules.accounting.schemas import PostingInput
 from modules.production.accounting_ownership import OwnershipCommand, assign_order, order_snapshot
 from modules.production.models import ProductionOrder
-from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
+from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.accounting.test_production_cost_policy import body, seed
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest_asyncio.fixture
+async def overhead_book(pg_factory, db, book):
+    # The 0199 and 0200 schemas predate the current warehouse directory model.
+    async with pg_factory() as session:
+        for model in (Organization, AccessGrant, Account, Policy):
+            for row in (await db.scalars(select(model))).all():
+                session.add(model(**{column.key: getattr(row, column.key) for column in model.__table__.columns}))
+            await session.flush()
+        await session.commit()
+    return book[0]
 
 
 def migration():
@@ -73,32 +86,32 @@ async def verifier_body(factory, *, close=False):
                                     {'signature': migration()._CLOSE_SIGNATURE if close else migration()._SIGNATURE})
 
 
-async def prepare(api, factory, book, material):
+async def prepare(api, factory, organization_id, material):
     api.headers['X-User'] = 'tester'
     async with factory() as session:
         for table in ['account', 'policy']:
             await session.execute(text(f"SELECT setval(pg_get_serial_sequence('accounting.{table}','id'), (SELECT max(id) FROM accounting.{table}))"))
-        await seed(session, book[0])
+        await seed(session, organization_id)
         if material is not None:
-            session.add(Account(organization_id=book[0], code=material, title='Synthetic material stock',
+            session.add(Account(organization_id=organization_id, code=material, title='Synthetic material stock',
                 category='asset', valid_from=date(2026, 1, 1), required_dimensions=['warehouse', 'sku', 'lot'],
                 cash=False, currency_tracking=False, quantity_tracking=True, normative_ref='Synthetic'))
             await session.commit()
     policy = body()
     if material is not None:
         policy['production_costing']['material_inventory_account'] = material
-    response = await api.post(f'/accounting/organizations/{book[0]}/policies', json=policy)
+    response = await api.post(f'/accounting/organizations/{organization_id}/policies', json=policy)
     assert response.status_code == 201, response.text
     policy_id = response.json()['id']
     async with factory() as session:
         order = ProductionOrder(number='POLICY-SHAPE', product='Synthetic owned cost target', qty=1)
         session.add(order)
         await session.flush()
-        await assign_order(session, AccountingService(), book[0], CurrentUser('tester', ['director']),
+        await assign_order(session, AccountingService(), organization_id, CurrentUser('tester', ['director']),
             OwnershipCommand(order_id=order.id, expected_digest=order_snapshot(order)[1],
                              evidence='Synthetic reviewed cost target ownership'))
         for account, amount in [('20', '1.00'), ('25', '3.33')]:
-            await service.post(session, book[0], PostingInput(source=f'SHAPE-{account}', source_version=1,
+            await service.post(session, organization_id, PostingInput(source=f'SHAPE-{account}', source_version=1,
                 operation='manual', document_date='2026-10-02', operation_date='2026-10-02', posting_date='2026-10-02',
                 policy_id=policy_id, rule_version='synthetic', explanation='Synthetic overhead policy source', lines=[
                     {'account': account, 'side': 'debit', 'amount': amount,
@@ -178,15 +191,16 @@ async def test_0200_empty_roundtrip_and_unknown_function_refusal(pg_factory):
 
 
 @pytest.mark.parametrize('material', [None, '10.01'])
-async def test_policy_shape_strict_verification_and_new_history_blocks_downgrade(issuance_pg, pg_book, material):
+@pytest.mark.parametrize('accounting_pg_revision', ['0200'], indirect=True)
+async def test_policy_shape_strict_verification_and_new_history_blocks_downgrade(issuance_pg, overhead_book, material):
     api, factory = issuance_pg
-    policy, order, production = await prepare(api, factory, pg_book, material)
-    command, result = await reviewed(factory, pg_book[0], policy, order, production)
+    policy, order, production = await prepare(api, factory, overhead_book, material)
+    command, result = await reviewed(factory, overhead_book, policy, order, production)
     settings = result['snapshot']['source']['snapshot']['settings']
     assert len(settings) == 8 and settings['material_inventory_account'] == material
     expected = [['20', 'debit', {'department': 'SHOP', 'order': f'ORDER-{order}'}, 3.33],
                 ['25', 'credit', {'department': 'SHOP'}, 3.33]]
-    assert await verify(factory, pg_book[0], policy, command, result) == expected
+    assert await verify(factory, overhead_book, policy, command, result) == expected
     for shape, accepted in [('legacy', material is None), ('wrong_material', False), ('unknown_key', False),
                             ('missing_reference', False), ('missing_finished_goods', False)]:
         changed = deepcopy(result)
@@ -207,26 +221,26 @@ async def test_policy_shape_strict_verification_and_new_history_blocks_downgrade
         changed['snapshot']['review'] = changed_command.model_dump(mode='json')
         changed['digest'] = sha(changed['snapshot'])
         if accepted:
-            assert await verify(factory, pg_book[0], policy, changed_command, changed) == expected
+            assert await verify(factory, overhead_book, policy, changed_command, changed) == expected
         else:
             with pytest.raises(DBAPIError, match='Invalid production overhead policy or review structure'):
-                await verify(factory, pg_book[0], policy, changed_command, changed)
+                await verify(factory, overhead_book, policy, changed_command, changed)
     confirmation = ProductionOverheadConfirm(request_key=uuid4(), review=command, expected_review_digest=result['digest'],
         posting_date='2026-10-31', evidence='Synthetic reviewed current overhead policy')
     async with factory() as session:
-        row = await confirm_overhead(session, pg_book[0], '2026-10', confirmation, 'tester', production)
+        row = await confirm_overhead(session, overhead_book, '2026-10', confirmation, 'tester', production)
         entry_id = row.entry_id
         await session.commit()
     async with factory() as session:
         await session.execute(text('SELECT accounting.assert_production_overhead_current(:org, :month)'),
-                              {'org': pg_book[0], 'month': '2026-10'})
+                              {'org': overhead_book, 'month': '2026-10'})
     before = await raw_history(factory)
     before_body = await verifier_body(factory)
     await migrate(factory, 'downgrade', '0199', error='Material-role overhead history prevents downgrade')
     assert await raw_history(factory) == before
     assert await verifier_body(factory) == before_body
     async with factory() as session:
-        replay = await confirm_overhead(session, pg_book[0], '2026-10', confirmation, 'tester', production)
+        replay = await confirm_overhead(session, overhead_book, '2026-10', confirmation, 'tester', production)
         assert replay.entry_id == entry_id
         await session.commit()
     assert await raw_history(factory) == before
@@ -238,9 +252,9 @@ async def test_policy_shape_strict_verification_and_new_history_blocks_downgrade
 
 
 @pytest.mark.parametrize('accounting_pg_revision', ['0199'], indirect=True)
-async def test_legacy_review_survives_upgrade_roundtrip_and_new_revision_blocks_downgrade(issuance_pg, pg_book, monkeypatch):
+async def test_legacy_review_survives_upgrade_roundtrip_and_new_revision_blocks_downgrade(issuance_pg, overhead_book, monkeypatch):
     api, factory = issuance_pg
-    policy, order, production = await prepare(api, factory, pg_book, None)
+    policy, order, production = await prepare(api, factory, overhead_book, None)
 
     async def legacy_sources(*args, **kwargs):
         # Reproduce the frozen seven-field source format using the real ledger,
@@ -252,16 +266,16 @@ async def test_legacy_review_survives_upgrade_roundtrip_and_new_revision_blocks_
 
     with monkeypatch.context() as patch:
         patch.setattr(review_module, 'cost_sources', legacy_sources)
-        command, result = await reviewed(factory, pg_book[0], policy, order, production, source_reader=legacy_sources)
+        command, result = await reviewed(factory, overhead_book, policy, order, production, source_reader=legacy_sources)
         confirmation = ProductionOverheadConfirm(request_key=uuid4(), review=command, expected_review_digest=result['digest'],
             posting_date='2026-10-31', evidence='Synthetic reviewed legacy overhead policy')
         async with factory() as session:
-            row = await confirm_overhead(session, pg_book[0], '2026-10', confirmation, 'tester', production)
+            row = await confirm_overhead(session, overhead_book, '2026-10', confirmation, 'tester', production)
             entry_id = row.entry_id
             await session.commit()
     async with factory() as session:
         await session.execute(text('SELECT accounting.assert_production_overhead_current(:org, :month)'),
-                              {'org': pg_book[0], 'month': '2026-10'})
+                              {'org': overhead_book, 'month': '2026-10'})
     before = await raw_history(factory)
     assert len(before) == 1
     assert 'material_inventory_account' not in json.loads(before[0][0])['snapshot']['source']['snapshot']['settings']
@@ -270,12 +284,12 @@ async def test_legacy_review_survives_upgrade_roundtrip_and_new_revision_blocks_
     new_body = await verifier_body(factory)
     async with factory() as session:
         await session.execute(text('SELECT accounting.assert_production_overhead_current(:org, :month)'),
-                              {'org': pg_book[0], 'month': '2026-10'})
-    assert await verify(factory, pg_book[0], policy, command, result, excluded=[entry_id]) == [
+                              {'org': overhead_book, 'month': '2026-10'})
+    assert await verify(factory, overhead_book, policy, command, result, excluded=[entry_id]) == [
         ['20', 'debit', {'department': 'SHOP', 'order': f'ORDER-{order}'}, 3.33],
         ['25', 'credit', {'department': 'SHOP'}, 3.33]]
     async with factory() as session:
-        assert (await confirm_overhead(session, pg_book[0], '2026-10', confirmation, 'tester', production)).entry_id == entry_id
+        assert (await confirm_overhead(session, overhead_book, '2026-10', confirmation, 'tester', production)).entry_id == entry_id
         await session.commit()
     assert await raw_history(factory) == before
     await migrate(factory, 'downgrade', '0199')
@@ -284,16 +298,16 @@ async def test_legacy_review_survives_upgrade_roundtrip_and_new_revision_blocks_
     assert await verifier_body(factory) == new_body and await raw_history(factory) == before
     # A new zero-delta revision has eight-field evidence even though its original
     # receipt is legacy. The revision alone must prevent an unsafe downgrade.
-    updated_command, updated_review = await reviewed(factory, pg_book[0], policy, order, production, correction_of=entry_id)
+    updated_command, updated_review = await reviewed(factory, overhead_book, policy, order, production, correction_of=entry_id)
     preview_command = ProductionOverheadCorrectionPreview(original_entry_id=entry_id, review=updated_command,
         expected_review_digest=updated_review['digest'], method='delta', posting_date='2026-10-31',
         evidence='Synthetic reviewed unchanged overhead correction')
     async with factory() as session:
-        preview = await preview_correction(session, pg_book[0], '2026-10', preview_command, production)
+        preview = await preview_correction(session, overhead_book, '2026-10', preview_command, production)
         assert preview['snapshot']['correction_lines'] == []
         correction = ProductionOverheadCorrectionConfirm(request_key=uuid4(), preview=preview_command,
                                                          expected_preview_digest=preview['digest'])
-        revision = await confirm_correction(session, pg_book[0], '2026-10', correction, 'tester', production)
+        revision = await confirm_correction(session, overhead_book, '2026-10', correction, 'tester', production)
         assert revision.entry_id is None
         await session.commit()
     await migrate(factory, 'downgrade', '0199', error='Material-role overhead history prevents downgrade')
