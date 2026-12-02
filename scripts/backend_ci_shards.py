@@ -9,6 +9,16 @@ from pathlib import Path
 import pytest
 from coverage import CoverageData
 
+# Keep whole files together while balancing the longest groups in three CI reports.
+FOUR_SHARD_FILE_ASSIGNMENTS = {
+    "tests/accounting/test_financial_receipt_postgres.py": 1,
+    "tests/test_catalog_invoice_issuance.py": 1,
+    "tests/test_deal_loss.py": 0,
+    "tests/test_no_stock_source_contract.py": 1,
+    "tests/test_office_shipping_associations.py": 0,
+    "tests/test_sales_contract.py": 0,
+}
+
 
 def collection_digest(node_ids):
     payload = json.dumps(sorted(node_ids), separators=(",", ":")).encode()
@@ -21,7 +31,10 @@ def pytest_addoption(parser):
 
 
 def _shard_for(node_id, count):
-    return zlib.crc32(node_id.split("::", 1)[0].encode()) % count
+    path = node_id.split("::", 1)[0]
+    if count == 4 and path in FOUR_SHARD_FILE_ASSIGNMENTS:
+        return FOUR_SHARD_FILE_ASSIGNMENTS[path]
+    return zlib.crc32(path.encode()) % count
 
 
 @pytest.hookimpl(trylast=True)
