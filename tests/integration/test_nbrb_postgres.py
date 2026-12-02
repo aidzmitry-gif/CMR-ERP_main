@@ -1,57 +1,67 @@
-"""Run only against the disposable NBRB database, never a configured ERP database."""
+"""Test concurrent dated rates in an isolated migrated PostgreSQL database."""
 import asyncio
-import os
 from datetime import date
+from decimal import Decimal
 
 import httpx
 import pytest
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import select
 
-from core.domain.models import AuditLog
+from core.domain.models import AuditLog, OutboxEvent
 from core.domain.reference import CurrencyRate
 from core.services import nbrb
 from core.services.nbrb_sync import sync_currency
+from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
-pytestmark = pytest.mark.skipif(os.getenv("NBRB_TEST_POSTGRES") != "1", reason="isolated NBRB database only")
+pytestmark = pytest.mark.integration
 
 
-async def test_concurrent_rate_fetch_and_reference_sync():
-    engine = create_async_engine("postgresql+psycopg://nbrb_test:nbrb_local_test@127.0.0.1:15437/nbrb_test")
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+async def test_concurrent_rate_fetch_and_reference_sync(pg_factory, monkeypatch):  # noqa: F811
     day = date(2026, 9, 2)
     calls = []
+    provider = "http://127.0.0.1:1/exrates/rates"
+    monkeypatch.setattr(nbrb, "URL", provider)
+    expected = {
+        "currency": "USD", "date": day.isoformat(), "official_rate": "3.1234",
+        "scale": 10, "rate": "0.31234", "source": "NBRB",
+    }
 
     async def handle(request):
         calls.append(request)
         await asyncio.sleep(0.05)
         return httpx.Response(200, json={"Cur_Abbreviation": "USD", "Date": str(day),
-                                        "Cur_OfficialRate": "3.1234", "Cur_Scale": 1})
+                                        "Cur_OfficialRate": "3.1234", "Cur_Scale": 10})
 
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            async def fetch():
-                async with factory() as session:
-                    rate = await nbrb.quote(session, "USD", day, client=client)
-                    await session.commit()
-                    return rate
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        async def fetch():
+            async with pg_factory.begin() as session:
+                return await nbrb.quote(session, "USD", day, client=client)
 
-            results = await asyncio.gather(fetch(), fetch())
-            assert results[0] == results[1]
-            assert len(calls) <= 1
+        assert await asyncio.gather(fetch(), fetch()) == [expected, expected]
+        assert len(calls) == 1
+        assert calls[0].url.copy_with(query=None) == httpx.URL(f"{provider}/USD")
+        assert calls[0].url.params == httpx.QueryParams(parammode=2, ondate=day.isoformat())
 
-        async def sync():
-            async with factory() as session:
-                await sync_currency(session, "USD", day)
-                await session.commit()
+    async def sync():
+        async with pg_factory.begin() as session:
+            return await sync_currency(session, "USD", day)
 
-        await asyncio.gather(sync(), sync())
-        async with factory() as session:
-            assert (await session.execute(select(func.count()).select_from(AuditLog).where(
-                AuditLog.action == nbrb.ACTION, AuditLog.entity_ref == f"nbrb:USD:{day}"
-            ))).scalar_one() == 1
-            assert (await session.execute(select(func.count()).select_from(CurrencyRate).where(
-                CurrencyRate.currency_code == "USD", CurrencyRate.start_date == day
-            ))).scalar_one() == 1
-    finally:
-        await engine.dispose()
+    assert await asyncio.gather(sync(), sync()) == [expected, expected]
+    async with pg_factory() as session:
+        key = f"nbrb:USD:{day}"
+        evidence = (await session.execute(select(AuditLog).where(
+            AuditLog.action == nbrb.ACTION, AuditLog.entity_ref == key,
+        ))).scalar_one()
+        assert evidence.detail == expected
+        assert evidence.actor == "nbrb"
+        notification = (await session.execute(select(OutboxEvent).where(
+            OutboxEvent.event_type == nbrb.QUOTE_AVAILABLE,
+        ))).scalar_one()
+        assert notification.payload == {
+            "currency": "USD", "rate_date": day.isoformat(), "audit_id": evidence.id,
+            "actor": "nbrb", "entity_ref": key,
+        }
+        stored_rate = (await session.execute(select(CurrencyRate.rate).where(
+            CurrencyRate.currency_code == "USD", CurrencyRate.start_date == day,
+        ))).scalar_one()
+        assert stored_rate == Decimal("0.312340")
