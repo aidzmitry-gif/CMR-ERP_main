@@ -37,6 +37,7 @@ from core.services.native_document_stage import (
     REQUIRED_HOLDS,
     SHARED,
     DocumentStageConflict,
+    merge_cutover_archive,
     move_document,
     stage_documents,
 )
@@ -140,6 +141,46 @@ def test_exact_text_replay_and_versioned_correction(db):
     assert len(revisions) == 2 and revisions[0].source_text == exact
     assert revisions[1].previous_sha == digest(exact)
     assert load(db, [corrected])["replayed"] == 1 and count(db) == 2
+
+
+def test_cutover_reuses_older_partition_and_preserves_a_verified_move(db):
+    original, moving = row(10), row(11)
+    load(db, [original, moving], namespace="synthetic:jul-aug")
+    db.commit()
+    correction = row(11, version="v2", Date="2026-09-10T12:00:00")
+    new = row(12, Date="2026-10-10T12:00:00")
+    key = ENTITY, moving["source_guid"]
+    options = dict(actor="synthetic-test", entity_scopes={ENTITY: BOUND}, organization_sha256=digest(ORG),
+                   period_start=START, period_end=datetime(2026, 12, 1))
+    with pytest.raises(DocumentStageConflict, match="EXPECTED_PREVIOUS_SHA"):
+        merge_cutover_archive(db, "synthetic:extended", [original, correction, new],
+                              expected_previous={key: "0" * 64}, **options)
+    assert count(db) == 2
+    expected_previous = {key: moving["source_sha256"]}
+    assert merge_cutover_archive(db, "synthetic:extended", [original, correction, new],
+                                 expected_previous=expected_previous, **options) == {
+        "created": 1, "corrected": 0, "moved": 1, "replayed": 1, "held": 3,
+    }
+    db.commit()
+    assert merge_cutover_archive(db, "synthetic:extended", [original, correction, new],
+                                 expected_previous=expected_previous, **options) == {
+        "created": 0, "corrected": 0, "moved": 0, "replayed": 3, "held": 3,
+    }
+    assert count(db) == 4
+    assert db.scalar(select(func.count()).select_from(DocumentSourceMove)) == 1
+    assert db.scalar(select(Revision.namespace).where(Revision.source_guid == original["source_guid"])) == "synthetic:jul-aug"
+
+
+def test_cutover_stops_when_earlier_archive_already_has_overlapping_active_sources(db):
+    original = row()
+    load(db, [original], namespace="synthetic:old")
+    load(db, [original], namespace="synthetic:parallel")
+    db.commit()
+    with pytest.raises(DocumentStageConflict, match="ARCHIVE_NAMESPACE_OVERLAP"):
+        merge_cutover_archive(db, "synthetic:extended", [original], actor="synthetic-test",
+                              entity_scopes={ENTITY: BOUND}, organization_sha256=digest(ORG),
+                              period_start=START, period_end=datetime(2026, 12, 1), expected_previous={})
+    assert count(db) == 2
 
 
 def test_period_move_keeps_revisions_replays_and_retires_old_namespace(db):

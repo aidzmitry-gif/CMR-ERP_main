@@ -9,9 +9,13 @@ from decimal import Decimal
 
 from sqlalchemy import and_, func, select, text, tuple_
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
-from core.domain.document_source import DocumentSourceMove, DocumentSourceRevision
+from core.domain.document_source import (
+    DocumentSourceMove,
+    DocumentSourceRevision,
+    source_is_current_in_namespace,
+)
 from core.services.native_catalog_import import CatalogImportConflict, _pairs, digest, guid
 
 BOUND = "BOUND_ORGANIZATION"
@@ -390,3 +394,111 @@ def stage_documents(
         )
         raise DocumentStageConflict(code) from None
     return totals
+
+
+def merge_cutover_archive(
+    session: Session,
+    namespace: str,
+    rows: list[dict],
+    *,
+    actor: str,
+    entity_scopes: dict[str, str],
+    organization_sha256: str,
+    period_start: datetime,
+    period_end: datetime,
+    expected_previous: dict[tuple[str, str], str],
+):
+    """Keep earlier archive partitions in place while extending one organization's cutover."""
+    if not _bounded(namespace, 64) or not _bounded(actor, 128):
+        raise DocumentStageConflict("IMPORT_SCOPE")
+    if session.new or session.dirty or session.deleted:
+        raise DocumentStageConflict("CLEAN_SESSION_REQUIRED")
+    if type(rows) is not list or not rows:
+        raise DocumentStageConflict("BATCH_SIZE")
+    context = _context(entity_scopes, organization_sha256, period_start, period_end)
+    if any(scope != BOUND for scope in entity_scopes.values()):
+        raise DocumentStageConflict("CUTOVER_REQUIRES_BOUND_SOURCE")
+
+    incoming = {}
+    for row in rows:
+        value, byte_count = _parse(row, entity_scopes, context)
+        key = value["entity"], value["source_guid"]
+        if key in incoming:
+            raise DocumentStageConflict("DUPLICATE_SOURCE_GUID")
+        incoming[key] = row, value, byte_count
+    if type(expected_previous) is not dict or any(
+        key not in incoming or not _sha(sha) for key, sha in expected_previous.items()
+    ):
+        raise DocumentStageConflict("EXPECTED_PREVIOUS_SCOPE")
+
+    model = DocumentSourceRevision
+    options = dict(actor=actor, entity_scopes=entity_scopes, organization_sha256=organization_sha256,
+                   period_start=period_start, period_end=period_end)
+    keys = sorted(incoming)
+    totals = dict(created=0, corrected=0, moved=0, replayed=0, held=len(incoming))
+    with session.begin_nested():
+        if session.get_bind().dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:scope,0))"),
+                            {"scope": "document-cutover:" + organization_sha256})
+        for offset in range(0, len(keys), 400):
+            batch_keys = keys[offset:offset + 400]
+            latest = aliased(model)
+            current = {}
+            for existing in session.scalars(select(model).where(
+                model.organization_sha256 == organization_sha256, model.source_scope == BOUND,
+                tuple_(model.entity, model.source_guid).in_(batch_keys), source_is_current_in_namespace(model),
+                ~select(1).where(
+                    latest.namespace == model.namespace, latest.entity == model.entity,
+                    latest.source_guid == model.source_guid, latest.revision_no > model.revision_no,
+                ).exists(),
+            )):
+                key = existing.entity, existing.source_guid
+                if key in current:
+                    raise DocumentStageConflict("ARCHIVE_NAMESPACE_OVERLAP")
+                current[key] = existing
+
+            pending, pending_bytes = [], 0
+            for key in batch_keys:
+                row, value, byte_count = incoming[key]
+                old = current.get(key)
+                previous = expected_previous.get(key)
+                if old is None:
+                    if previous is not None:
+                        raise DocumentStageConflict("EXPECTED_PREVIOUS_SHA")
+                    if pending_bytes + byte_count > MAX_BATCH_BYTES:
+                        totals["created"] += stage_documents(session, namespace, pending, **options)["created"]
+                        pending, pending_bytes = [], 0
+                    pending.append(row)
+                    pending_bytes += byte_count
+                    continue
+                if old.source_sha == value["source_sha"]:
+                    if any(getattr(old, name) != expected for name, expected in value.items()):
+                        raise DocumentStageConflict("REPLAY_POLICY_CHANGED")
+                    if previous is not None and not _cutover_previous_matches(session, old, previous):
+                        raise DocumentStageConflict("EXPECTED_PREVIOUS_SHA")
+                    totals["replayed"] += 1
+                    continue
+                if previous != old.source_sha:
+                    raise DocumentStageConflict("EXPECTED_PREVIOUS_SHA")
+                issued = datetime.fromisoformat(json.loads(value["source_text"])["Date"])
+                if old.period_start <= issued < old.period_end:
+                    original_options = {**options, "period_start": old.period_start, "period_end": old.period_end,
+                                        "entity_scopes": json.loads(old.entity_scopes_text)}
+                    totals["corrected"] += stage_documents(
+                        session, old.namespace, [row], expected_previous={key: previous}, **original_options,
+                    )["corrected"]
+                else:
+                    move_document(session, old.namespace, namespace, row, expected_previous_sha=previous, **options)
+                    totals["moved"] += 1
+            if pending:
+                totals["created"] += stage_documents(session, namespace, pending, **options)["created"]
+    return totals
+
+
+def _cutover_previous_matches(session, current, previous):
+    if current.previous_sha == previous:
+        return True
+    model = DocumentSourceRevision
+    return session.scalar(select(model.id).join(
+        DocumentSourceMove, DocumentSourceMove.previous_revision_id == model.id,
+    ).where(DocumentSourceMove.next_revision_id == current.id, model.source_sha == previous)) is not None
