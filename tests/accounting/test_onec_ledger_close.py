@@ -1,11 +1,14 @@
-from datetime import date
+import json
+from datetime import date, datetime
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import func, select
 
-from core.domain.models import User
+from core.domain.models import SyncLink, User
 from core.domain.reference import Currency
+from core.services.native_document_stage import BOUND, REQUIRED_HOLDS, stage_documents
 from modules.accounting import (
     onec_ledger_close,
     onec_ledger_intake,
@@ -27,6 +30,7 @@ from modules.accounting.models import (
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS
+from scripts.verify_onec_report_documents import verify_document_revisions
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
@@ -258,6 +262,45 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert (await api.get(path, params={**params, "digest": "0" * 64})).status_code == 409
         assert (await api.get(path.replace("2026-Q3", "2026-Q4"), params=params)).status_code == 404
         assert (await api.get(path, params=params, headers={"X-User": "unrelated-user"})).status_code in {401, 403}
+        org_ref = str(uuid4())
+        entity, guid = row["recorder_type"], row["recorder"]
+        header = {"Ref_Key": guid, "DataVersion": "cutover-v1", "Date": f"{row['date']}T00:00:00",
+                  "Posted": True, "DeletionMark": False, "Организация_Key": org_ref}
+
+        def revision(value):
+            raw = json.dumps(value, ensure_ascii=False)
+            return {"entity": entity, "source_guid": guid, "data_version": value["DataVersion"], "source_text": raw,
+                    "source_sha256": sha256(raw.encode()).hexdigest(), "source_scope": BOUND,
+                    "status": "HELD_SOURCE_ONLY", "holds": sorted(REQUIRED_HOLDS)}
+
+        first_revision = revision(header)
+        archive_scope = {"actor": "historical-reviewer", "entity_scopes": {entity: BOUND},
+                         "organization_sha256": sha256(org_ref.encode()).hexdigest(),
+                         "period_start": datetime(2026, 7, 1), "period_end": datetime(2026, 10, 1)}
+        evidence = {"organization_ref": org_ref, "book_digest": digest,
+                    "headers": {"source": {"sets": {entity: {"rows": [header]}}}}}
+
+        async with factory.begin() as session:
+            session.add(SyncLink(entity_type="organization", entity_id=org_id, system="1c", external_ref=org_ref,
+                                 origin="1c", direction="in", state="synced"))
+            await session.flush()
+            await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [first_revision], **archive_scope))
+            updated = revision({**header, "DataVersion": "current-v2", "Number": "Changed after cutover"})
+            await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [updated], **archive_scope,
+                                   expected_previous={(entity, guid): first_revision["source_sha256"]}))
+            found = await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence)
+            assert found["complete"] and found["summary"] == {kind: {"matched": 1}}
+            binding, = found["bindings"]
+            assert binding["entry_id"] == row["entry_id"] and binding["line_id"] == row["line_id"]
+            assert binding["edition"] == {"namespace": "cutover-archive", "revision_no": 1,
+                                          "source_sha256": first_revision["source_sha256"], "data_version": "cutover-v1"}
+            with pytest.raises(service.AccountingError, match="другому пакету"):
+                await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"],
+                                                {**evidence, "book_digest": "0" * 64})
+            await session.run_sync(lambda sync: stage_documents(sync, "second-archive", [first_revision], **archive_scope))
+            ambiguous = await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence)
+            assert not ambiguous["complete"] and ambiguous["summary"] == {kind: {"ambiguous_edition": 1}}
+            assert not ambiguous["bindings"]
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     async with factory.begin() as session:
