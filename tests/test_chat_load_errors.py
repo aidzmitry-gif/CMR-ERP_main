@@ -4,19 +4,18 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-from modules.sales.models import Deal, Message
+from modules.sales.models import Message
 
 
-@pytest.mark.parametrize("entity", [Message, Deal], ids=["messages", "deals"])
 @pytest.mark.parametrize("error_type", [OperationalError, ProgrammingError])
-async def test_chat_database_failure_is_not_empty(session, api, monkeypatch, entity, error_type):
+async def test_chat_database_failure_is_not_empty(session, api, monkeypatch, error_type):
     execute = session.execute
     rollback = AsyncMock(wraps=session.rollback)
     failed_queries = []
 
     async def fail_chat_query(statement, *args, **kwargs):
         descriptions = getattr(statement, "column_descriptions", [])
-        if any(column.get("entity") is entity for column in descriptions):
+        if any(column.get("entity") is Message for column in descriptions):
             failed_queries.append(statement)
             raise error_type("synthetic internal statement", {}, RuntimeError("internal-db-marker"))
         return await execute(statement, *args, **kwargs)

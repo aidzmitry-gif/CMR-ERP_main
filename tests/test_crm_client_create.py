@@ -170,6 +170,7 @@ async def test_numeric_deal_link_does_not_claim_same_name_mdm(api, session):
     saved_deal = await session.get(Deal, deal['id'])
     assert saved_deal.counterparty_id is None
     assert (await session.get(CrmClient, client['id'])).unp == '123456789'
+    await session.refresh(cp)
     assert cp.unp == '999999999'
     history = SalesTouchHistory()
     assert await history.touches(session, cp.id) == []
