@@ -4,7 +4,6 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -15,11 +14,11 @@ from core.runtime.app import create_app
 from core.runtime.deps import get_session
 from core.services.auth import CurrentUser
 from modules.accounting.gateway import AccountingService
-from modules.sales.reservation_source import SalesReservationSource
-from modules.wms.invoice_shipments import create
+from modules.wms.invoice_reservations import invoice_availability
 from modules.wms.models import StockMovement
 from modules.wms.warehouse_catalog import WarehouseStockPolicyUpdate, update_stock_policy
-from tests.test_warehouse_execution_mode import prepared
+from tests.test_invoice_physical_shipments import endpoint, request
+from tests.test_warehouse_execution_mode import document_path, prepared
 
 
 @pytest_asyncio.fixture
@@ -50,121 +49,80 @@ async def pg_book_api():
         await connection.run_sync(Base.metadata.drop_all)
     await engine.dispose()
 
-@pytest.mark.parametrize("wms",[False,True])
-async def test_two_competing_shipments_do_not_overdraw(pg_book_api,wms):
-    factory,api,core=pg_book_api
-    async with factory() as s:
-        org,facts,actor,warehouse,basis,command=await prepared(api,s,wms)
-        s.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty=9,reason="shipment"))
-        await s.flush()
-        from modules.wms.invoice_shipments import preview
-        b=await preview(s,org,facts)
-        command=command.model_copy(update={"expected_physical_digest":b["physical_digest"]})
-        await s.commit()
-    held=asyncio.Event()
-    release=asyncio.Event()
-    started=asyncio.Event()
-    async def writer(key,first):
-        if not first:
-            await held.wait()
-        async with factory() as s:
-            try:
-                if not first:
-                    await s.execute(text("SET LOCAL application_name='negative_policy_ship2'"))
-                    started.set()
-                who=await AccountingService().source_member(s,org,CurrentUser("allocator",["director"]))
-                if first:
-                    held.set()
-                    await release.wait()
-                current=await SalesReservationSource().invoice_shipping_source(s,facts["document_id"],organization_id=org,expected_version=facts["version"],expected_content_sha256=facts["content_sha256"])
-                _result=await create(s,org,current,command.model_copy(update={"source_key":key}),who,execution_mode="wms" if wms else "document")
-                await s.commit()
-                return 201
-            except HTTPException as e:
-                await s.rollback()
-                return e.status_code
-    tasks=[asyncio.create_task(writer(uuid4(),True)),asyncio.create_task(writer(uuid4(),False))]
-    try:
-        await asyncio.wait_for(started.wait(),10)
-        async with factory() as observer:
-            for attempt in range(50):
-                blocked=await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE application_name='negative_policy_ship2' AND wait_event_type='Lock'"))
-                if blocked==1:
-                    break
-                await asyncio.sleep(.1)
-            else:
-                raise AssertionError("second shipment never blocked on first organization lock")
-        release.set()
-        results=await asyncio.wait_for(asyncio.gather(*tasks),20)
-        assert sorted(results)==[201,409],results
-    finally:
-        release.set()
-        for task in tasks:
-            if not task.done():
+async def wait_for_book_lock(factory, blocker):
+    pid = await blocker.scalar(text("SELECT pg_backend_pid()"))
+    async with factory() as observer:
+        for _ in range(100):
+            blocked = await observer.scalar(text(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE :pid=ANY(pg_blocking_pids(pid)))"
+            ), {"pid": pid})
+            if blocked:
+                return
+            await asyncio.sleep(0.05)
+    raise AssertionError("The outbound request never waited for the PostgreSQL book lock")
+
+
+@pytest.mark.parametrize("wms", [False, True])
+async def test_two_competing_shipments_do_not_overdraw(pg_book_api, wms):
+    factory, api, _ = pg_book_api
+    async with factory() as session:
+        org, facts, _ = await prepared(api, session, wms)
+        session.add(StockMovement(
+            organization_id=org, sku_code="A", warehouse="W", kind="out", qty=9, reason="shipment",
+        ))
+        await session.commit()
+    path = endpoint(org, facts["document_id"]) if wms else document_path(org, facts)
+    first = await request(api, org, facts, preview_path=path + "/preview")
+    second = {**first, "source_key": str(uuid4())}
+
+    async with factory() as blocker:
+        await AccountingService().lock_event_organization(blocker, org)
+        tasks = [asyncio.create_task(api.post(path, json=body)) for body in (first, second)]
+        try:
+            await wait_for_book_lock(factory, blocker)
+            await blocker.rollback()
+            results = await asyncio.wait_for(asyncio.gather(*tasks), 20)
+            assert sorted(result.status_code for result in results) == [201, 409], [result.text for result in results]
+        finally:
+            for task in tasks:
                 task.cancel()
-        await asyncio.gather(*tasks,return_exceptions=True)
-    async with factory() as s:
-        from modules.wms.invoice_reservations import invoice_availability
-        await s.execute(text("SELECT 1"))
-        state=await invoice_availability(s,org,["A"])
-        assert next(r for r in state["rows"] if r["warehouse"]=="W")["physical"]=="0.00"
+            await asyncio.gather(*tasks, return_exceptions=True)
+    async with factory.begin() as session:
+        state = await invoice_availability(session, org, ["A"])
+        assert next(row for row in state["rows"] if row["warehouse"] == "W")["physical"] == "0.00"
 
 async def test_policy_switch_serializes_with_outbound_guard(pg_book_api):
-    factory,api,core=pg_book_api
-    async with factory() as s:
-        org,facts,actor,warehouse,basis,command=await prepared(api,s,False)
-        warehouse.prohibit_negative_stock=False
-        wid=warehouse.id
-        s.add(StockMovement(organization_id=org,sku_code="A",warehouse="W",kind="out",qty=10,reason="shipment"))
-        await s.commit()
-    held=asyncio.Event()
-    release=asyncio.Event()
-    started=asyncio.Event()
-    async def setter():
-        async with factory() as s:
-            await AccountingService().source_member(s,org,CurrentUser("allocator",["director"]))
-            await update_stock_policy(org,wid,WarehouseStockPolicyUpdate(expected_prohibit_negative_stock=False,prohibit_negative_stock=True),session=s,core=core,user=CurrentUser("allocator",["director"]))
-            held.set()
-            await release.wait()
-            await s.commit()
-    async def writer():
-        await held.wait()
-        async with factory() as s:
-            await s.execute(text("SET LOCAL application_name='negative_policy_setting2'"))
-            started.set()
-            await AccountingService().source_member(s,org,CurrentUser("allocator",["director"]))
-            from modules.wms.invoice_shipments import preview
-            current=await SalesReservationSource().invoice_shipping_source(s,facts["document_id"],organization_id=org,expected_version=facts["version"],expected_content_sha256=facts["content_sha256"])
-            b=await preview(s,org,current)
-            try:
-                await create(s,org,current,command.model_copy(update={"expected_physical_digest":b["physical_digest"]}),actor,execution_mode="document")
-            except HTTPException as e:
-                assert e.detail["code"]=="stock_shortage"
-                await s.rollback()
-                return 409
-            raise AssertionError("stale policy allowed negative stock")
-    setting=asyncio.create_task(setter())
-    writing=asyncio.create_task(writer())
-    try:
-        await asyncio.wait_for(started.wait(),10)
-        async with factory() as observer:
-            for attempt in range(50):
-                blocked=await observer.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE application_name='negative_policy_setting2' AND wait_event_type='Lock'"))
-                if blocked==1:
-                    break
-                await asyncio.sleep(.1)
-            else:
-                raise AssertionError("outbound never blocked on policy setter")
-        assert not writing.done()
-        release.set()
-        await asyncio.wait_for(setting,10)
-        assert await asyncio.wait_for(writing,10)==409
-    finally:
-        release.set()
-        for task in (setting,writing):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(setting,writing,return_exceptions=True)
+    factory, api, core = pg_book_api
+    async with factory() as session:
+        org, facts, warehouse = await prepared(api, session, False)
+        warehouse.prohibit_negative_stock = False
+        warehouse_id = warehouse.id
+        session.add(StockMovement(
+            organization_id=org, sku_code="A", warehouse="W", kind="out", qty=10, reason="shipment",
+        ))
+        await session.commit()
+    path = document_path(org, facts)
+    body = await request(api, org, facts, preview_path=path + "/preview")
+
+    async with factory() as setter:
+        await update_stock_policy(
+            org, warehouse_id,
+            WarehouseStockPolicyUpdate(expected_prohibit_negative_stock=False, prohibit_negative_stock=True),
+            session=setter, core=core, user=CurrentUser("allocator", ["director"]),
+        )
+        pending = asyncio.create_task(api.post(path, json=body))
+        try:
+            await wait_for_book_lock(factory, setter)
+            await setter.commit()
+            result = await asyncio.wait_for(pending, 20)
+            assert result.status_code == 409, result.text
+            assert result.json()["detail"]["code"] == "stock_shortage", result.text
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+    async with factory.begin() as session:
+        state = await invoice_availability(session, org, ["A"])
+        assert next(row for row in state["rows"] if row["warehouse"] == "W")["physical"] == "0.00"
 
 async def test_additive_policy_migration_default_and_downgrade_guard(pg_book_api):
     import importlib.util
@@ -174,7 +132,7 @@ async def test_additive_policy_migration_default_and_downgrade_guard(pg_book_api
     from sqlalchemy.exc import DBAPIError
     factory,api,core=pg_book_api
     async with factory() as session:
-        org,_,_,warehouse,_,_=await prepared(api,session,False)
+        _, _, warehouse = await prepared(api, session, False)
         wid=warehouse.id
         await session.commit()
     path=__import__("pathlib").Path("migrations/versions/0194_warehouse_negative_stock_policy.py")
