@@ -1,14 +1,17 @@
 """Accepted native invoice, physical issue, automatic posting, and quarter report path."""
 
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
-from core.domain.models import User
+from core.domain.installation import PlatformInstallation
+from core.domain.models import OutboxEvent, User
+from core.runtime.deps import get_session
 from modules.accounting import shipment_auto_post
 from modules.accounting.models import (
     AccessGrant,
@@ -22,6 +25,102 @@ from modules.wms.models import WarehouseDirectory, WarehouseEmployeeAccess
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.accounting.test_trade_settlement_report import bank
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+from tests.test_invoice_physical_shipments import counts as shipment_counts
+from tests.test_invoice_physical_shipments import shipment_request
+
+
+@pytest.mark.asyncio
+async def test_mixed_warehouse_reconciliation_is_read_only_after_issue(issuance_pg):  # noqa: F811
+    from tests.integration._invoice_issue_quarter import _actor, _preview, _slice, _world
+
+    api, factory = issuance_pg
+    world = await _world(api, factory, mode="wms")
+    _actor(api, world, "wms")
+    endpoint, identity, basis = await _preview(api, world, "wms")
+    assert {row["mode"] for row in basis["origin_policy"]["warehouses"]} == {"receipt_bound_v1", "legacy"}
+    strict = next(row for row in basis["lines"] if row["origin_mode"] == "receipt_bound_v1")
+    legacy = next(row for row in basis["lines"] if row["origin_mode"] == "legacy")
+    facts = {"version": identity["expected_version"], "content_sha256": identity["expected_content_sha256"]}
+    command = shipment_request(facts, basis, [
+        {"line_no": strict["line_no"], "warehouse": strict["warehouse"], "qty": "4.00",
+         "origin_slices": [_slice(strict["reserved_origin_slices"][0], "4.00")]},
+        {"line_no": legacy["line_no"], "warehouse": legacy["warehouse"], "qty": "1.00"},
+    ])
+    original = deepcopy(command)
+    app = api._transport.app
+
+    async def counts():
+        async with factory() as session:
+            return [*await shipment_counts(session), await session.scalar(select(func.count()).select_from(OutboxEvent))]
+
+    async def reconcile():
+        previous = app.dependency_overrides[get_session]
+        statements, commits, rollbacks = [], [], []
+
+        def capture(_conn, _cursor, sql, _parameters, _context, _many):
+            statements.append(sql.lstrip().split(None, 1)[0].upper())
+
+        def committed(_conn):
+            commits.append(True)
+
+        def rolled_back(_conn):
+            rollbacks.append(True)
+
+        async def observed_session():
+            async with factory() as session:
+                # The reconciliation may lock the organization row while reading the original act.
+                connection = (await session.connection()).sync_connection
+                event.listen(connection, "before_cursor_execute", capture)
+                event.listen(connection, "commit", committed)
+                event.listen(connection, "rollback", rolled_back)
+                try:
+                    yield session
+                finally:
+                    event.remove(connection, "before_cursor_execute", capture)
+                    event.remove(connection, "commit", committed)
+                    event.remove(connection, "rollback", rolled_back)
+
+        app.dependency_overrides[get_session] = observed_session
+        try:
+            response = await api.post(endpoint + "/reconcile", json=command)
+        finally:
+            app.dependency_overrides[get_session] = previous
+        assert "SELECT" in statements and set(statements) <= {"SELECT", "SHOW"}
+        assert not commits and rollbacks
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "private, no-store"
+        assert command == original
+        return response.json()
+
+    before = await counts()
+    absent = await reconcile()
+    assert absent["state"] == "not_observed"
+    assert absent["source_key"] == command["source_key"]
+    assert len(absent["command_digest"]) == 64
+    assert await counts() == before
+
+    issued = await api.post(endpoint, json=command)
+    assert issued.status_code == 201, issued.text
+    act = issued.json()
+    assert act["request_hash"] == absent["command_digest"]
+    after_issue = await counts()
+    assert after_issue != before
+
+    async with factory.begin() as session:
+        installation = (await session.scalars(select(PlatformInstallation).where(
+            PlatformInstallation.id == 1, PlatformInstallation.organization_id == world["ids"]["org"],
+        ))).one()
+        installation.revision += 1
+    assert await counts() == after_issue
+
+    found = await reconcile()
+    assert found["state"] == "found"
+    assert found["command_digest"] == act["request_hash"]
+    assert found["act"] == act
+    assert await counts() == after_issue
+    replay = await api.post(endpoint, json=command)
+    assert replay.status_code == 201 and replay.json() == act, replay.text
+    assert await counts() == after_issue
 
 
 @pytest.mark.asyncio
