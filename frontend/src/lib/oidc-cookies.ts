@@ -30,7 +30,12 @@ export function applyOidcTokenCookies(
   if (!preparedGeneration) throw new Error("Auth generation unavailable");
   writeAuthGenerationCookie(set, preparedGeneration);
 
-  const base = { path: "/", httpOnly: true, sameSite: "lax" as const };
+  const base = {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: preparedGeneration.options.secure,
+  };
   set(TOKEN_COOKIE, tokens.access_token, { ...base, maxAge: tokens.expires_in ?? 300 });
   if (tokens.refresh_token) {
     set(REFRESH_COOKIE, tokens.refresh_token, { ...base, maxAge: YEAR });

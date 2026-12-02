@@ -72,7 +72,13 @@ export async function GET(req: NextRequest): Promise<Response> {
   }
   writeAuthGenerationCookie((name, value, cookieOptions) => jar.set(name, value, cookieOptions), authGeneration);
 
-  const opts = { path: "/", httpOnly: true, sameSite: "lax" as const, maxAge: YEAR };
+  const opts = {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: authGeneration.options.secure,
+    maxAge: YEAR,
+  };
   jar.set(TOKEN_COOKIE, tokens.access_token, {
     ...opts,
     maxAge: tokens.expires_in ?? 300,

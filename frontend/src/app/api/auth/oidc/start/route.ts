@@ -25,7 +25,13 @@ export async function GET(req: NextRequest): Promise<Response> {
   const state = randomUrlSafe(16);
   const challenge = pkceChallenge(verifier);
   const jar = await cookies();
-  const opts = { path: "/", httpOnly: true, sameSite: "lax" as const, maxAge: 600 };
+  const opts = {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    maxAge: 600,
+  };
   jar.set(OIDC_VERIFIER_COOKIE, verifier, opts);
   jar.set(OIDC_STATE_COOKIE, state, opts);
 

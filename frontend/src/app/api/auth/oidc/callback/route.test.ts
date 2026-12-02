@@ -31,6 +31,12 @@ describe("OIDC callback runtime origin", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   it("exchanges the code for the runtime callback and returns to the same instance", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    exchange.mockResolvedValue({
+      access_token: "fixture-access-token",
+      refresh_token: "fixture-refresh-token",
+      expires_in: 300,
+    });
     const response = await GET(new NextRequest(
       "http://127.0.0.1:3100/api/auth/oidc/callback?code=fixture-code&state=fixture-state",
     ));
@@ -39,7 +45,9 @@ describe("OIDC callback runtime origin", () => {
     }));
     expect(new URL(response.headers.get("Location")!).origin).toBe("http://127.0.0.1:3100");
     expect(jar.set).toHaveBeenCalledWith("aios_access_token", "fixture-access-token",
-      expect.objectContaining({ httpOnly: true }));
+      expect.objectContaining({ httpOnly: true, secure: true }));
+    expect(jar.set).toHaveBeenCalledWith("aios_refresh_token", "fixture-refresh-token",
+      expect.objectContaining({ httpOnly: true, secure: true }));
   });
 
   it("returns callback errors to the runtime instance without exchanging a code", async () => {
