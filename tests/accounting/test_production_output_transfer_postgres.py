@@ -157,6 +157,7 @@ async def test_reviewed_output_transfer_is_atomic_replayable_and_immutable(pg_fa
     production, warehouse, documents, _ = await accepted_production_outputs(
         issuance_pg[0], pg_factory, pg_book, same_lot=False,
         order_ids=(42,), lot_by_order={42: "LOT-1"})
+    api, _ = issuance_pg
     command = transfer_input(policy_id).model_copy(update={"output_document_ids": [documents[42]]})
 
     async with pg_factory() as session:
@@ -173,14 +174,19 @@ async def test_reviewed_output_transfer_is_atomic_replayable_and_immutable(pg_fa
         })
         await session.commit()
 
+    confirm_url = (
+        f"/accounting/organizations/{pg_book[0]}/periods/2026-10"
+        "/production-output-transfer-confirm"
+    )
+    payload = confirmed.model_dump(mode="json")
+
     async def confirm_once():
-        async with pg_factory() as session:
-            entry = await confirm_output_transfer(
-                session, pg_book[0], "2026-10", confirmed, "tester",
-                production=production, warehouse_gateway=warehouse,
-            )
-            await session.commit()
-            return entry.id
+        response = await api.post(confirm_url, json=payload, headers={"X-User": "tester"})
+        assert response.status_code == 201, response.text
+        outcome = response.json()
+        assert outcome["digest"] == confirmed.digest
+        assert outcome["posted"] is True and outcome["final_cost_certified"] is False
+        return outcome["entry_id"]
 
     first, second = await asyncio.gather(confirm_once(), confirm_once())
     assert first == second
