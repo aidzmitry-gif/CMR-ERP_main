@@ -1,4 +1,4 @@
-"""Admit the verified native 1C source to the isolated rehearsal database."""
+"""Validate and record a verified native 1C source and its cutover protocol."""
 
 import hashlib
 import json
@@ -104,21 +104,27 @@ async def read_source(session, org_id, receipt_id, expected_digest):
     return _receipt(saved), saved.detail["payload"]
 
 
-async def read_booked_source(session, org_id, receipt_id, expected_digest):
-    """Ordinary reports may resolve a posted cutover, or a marked rehearsal."""
+async def require_cutover_protocol(session, org_id, receipt_id, digest, plan):
+    if not isinstance(plan, str) or not re.fullmatch(r"[0-9a-f]{64}", plan):
+        raise service.AccountingError("Некорректная контрольная сумма плана переноса 1С.")
+    protocol = (await session.scalars(select(Audit.id).where(
+        Audit.organization_id == org_id, Audit.action == CUTOVER_BOOKED_ACTION,
+        Audit.detail["receipt_id"].as_integer() == receipt_id,
+        Audit.detail["source_digest"].as_string() == digest,
+        Audit.detail["plan_sha256"].as_string() == plan,
+    ))).one_or_none()
+    if protocol is None:
+        raise service.AccountingError("Историческая книга 1С не подтверждена протоколом переноса.")
+
+
+async def read_booked_source(session, org_id, receipt_id, expected_digest, *, cutover_plan=None):
+    """Resolve a posted cutover, or a marked rehearsal when no plan is required."""
     saved = await _read_admission(session, org_id, receipt_id, expected_digest)
     plan = saved.detail.get("cutover_plan_sha256")
+    if cutover_plan is not None and cutover_plan != plan:
+        raise service.AccountingError("Квитанция книги 1С относится к другому плану переноса.")
     if plan is not None:
-        if not isinstance(plan, str) or not re.fullmatch(r"[0-9a-f]{64}", plan):
-            raise service.AccountingError("Некорректная контрольная сумма плана переноса 1С.")
-        cutover = (await session.scalars(select(Audit.id).where(
-            Audit.organization_id == org_id, Audit.action == CUTOVER_BOOKED_ACTION,
-            Audit.detail["receipt_id"].as_integer() == receipt_id,
-            Audit.detail["source_digest"].as_string() == expected_digest,
-            Audit.detail["plan_sha256"].as_string() == plan,
-        ))).one_or_none()
-        if cutover is None:
-            raise service.AccountingError("Историческая книга 1С не подтверждена протоколом переноса.")
+        await require_cutover_protocol(session, org_id, receipt_id, expected_digest, plan)
     elif not await is_fixture(session):
         raise service.AccountingError("Историческая книга 1С не подтверждена протоколом переноса.")
     return _receipt(saved), saved.detail["payload"]

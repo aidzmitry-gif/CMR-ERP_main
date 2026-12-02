@@ -104,6 +104,31 @@ async def apply_cutover(organization, package, currencies, plan_sha256):
         await engine.dispose()
 
 
+async def close_cutover(organization, package, quarter, receipt_id, plan_sha256, *, vat, cash, trial):
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from modules.accounting.closing_commands import checksum
+    from modules.accounting.onec_ledger_close import finalize
+    from modules.accounting.onec_vat_rehearsal import register
+
+    if any(control is None for control in (vat, cash, trial)):
+        raise ValueError("Closing a cutover requires all three historical controls")
+    digest = checksum(package)
+    engine = create_async_engine(_postgres_target("ONEC_CUTOVER_DB_URL"), hide_parameters=True)
+    try:
+        async with async_sessionmaker(engine).begin() as session:
+            await register(session, organization, quarter, receipt_id, digest, vat, cutover_plan=plan_sha256)
+            return await finalize(
+                session, organization, quarter, receipt_id, digest,
+                historical_cash=cash, historical_trial=trial, cutover_plan=plan_sha256,
+            )
+    except SQLAlchemyError as error:
+        raise ValueError("Historical closing transaction was not confirmed") from error
+    finally:
+        await engine.dispose()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--book", type=Path, required=True)
@@ -118,6 +143,8 @@ def main():
     mode.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
     mode.add_argument("--preview-org", type=int, help="Check the book in ONEC_PREFLIGHT_DB_URL without updating it")
     mode.add_argument("--apply-org", type=int, help="Book a reviewed cutover in ONEC_CUTOVER_DB_URL")
+    mode.add_argument("--finalize-org", type=int, help="Reconcile and close an already booked cutover in ONEC_CUTOVER_DB_URL")
+    parser.add_argument("--source-receipt-id", type=int, help="Receipt of the booked cutover")
     parser.add_argument("--plan-sha256", help="Exact plan_sha256 from the read-only preview after opening balances")
     parser.add_argument("--rehearsal-currencies", "--currencies", type=Path, help="Verified 1C reference-to-ISO map")
     parser.add_argument("--rehearsal-currencies-sha256", "--currencies-sha256")
@@ -133,7 +160,8 @@ def main():
         parser.error("--replay and --replay-sha256 are required together")
     if bool(args.opening) != bool(args.opening_sha256):
         parser.error("--opening and --opening-sha256 are required together")
-    organization = next((value for value in (args.preview_org, args.apply_org, args.stage_org) if value is not None), None)
+    organization = next((value for value in (args.preview_org, args.apply_org, args.finalize_org, args.stage_org)
+                         if value is not None), None)
     if organization is not None and (organization < 1 or args.opening is None or args.replay is not None):
         parser.error("The destination modes require a positive organization ID and --opening")
     if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
@@ -141,10 +169,17 @@ def main():
         parser.error("--currencies requires its SHA-256 and an organization")
     if (args.preview_org is not None or args.apply_org is not None) and args.rehearsal_currencies is None:
         parser.error("--preview-org and --apply-org require --currencies")
-    if bool(args.plan_sha256) != (args.apply_org is not None):
-        parser.error("--apply-org and --plan-sha256 are required together")
-    if args.close_quarter and (args.rehearsal_currencies is None or args.stage_org is None):
-        parser.error("--close-quarter requires --stage-org and --currencies")
+    if bool(args.plan_sha256) != (args.apply_org is not None or args.finalize_org is not None):
+        parser.error("Use --plan-sha256 with --apply-org or --finalize-org")
+    if args.finalize_org is not None:
+        if (not args.source_receipt_id or args.source_receipt_id < 1 or not args.close_quarter
+                or not all((args.historical_vat, args.historical_cash, args.historical_trial))
+                or args.rehearsal_currencies is not None):
+            parser.error("--finalize-org requires --source-receipt-id, --close-quarter and all three historical controls")
+    elif args.source_receipt_id is not None:
+        parser.error("--source-receipt-id requires --finalize-org")
+    elif args.close_quarter and (args.rehearsal_currencies is None or args.stage_org is None):
+        parser.error("--close-quarter requires --stage-org and --currencies, or --finalize-org")
     if (bool(args.historical_vat) != bool(args.historical_vat_sha256)
             or (args.historical_vat and not args.close_quarter)):
         parser.error("--historical-vat requires its SHA-256 and --close-quarter")
@@ -186,11 +221,18 @@ def main():
             historical_trial = (load_verified(args.historical_trial, args.historical_trial_sha256)
                                 if args.historical_trial else None)
             try:
-                result = asyncio.run(stage_in_rehearsal(
-                    args.stage_org, {"book": book, "closing": certificate, "opening": opening}, currencies,
-                    close_quarter=args.close_quarter, historical_vat=historical_vat, historical_cash=historical_cash,
-                    historical_trial=historical_trial,
-                ))
+                package = {"book": book, "closing": certificate, "opening": opening}
+                if args.finalize_org is not None:
+                    result = asyncio.run(close_cutover(
+                        args.finalize_org, package, args.close_quarter, args.source_receipt_id, args.plan_sha256,
+                        vat=historical_vat, cash=historical_cash, trial=historical_trial,
+                    ))
+                else:
+                    result = asyncio.run(stage_in_rehearsal(
+                        args.stage_org, package, currencies,
+                        close_quarter=args.close_quarter, historical_vat=historical_vat,
+                        historical_cash=historical_cash, historical_trial=historical_trial,
+                    ))
             except HistoricalReportPending as error:
                 parser.exit(1, f"{error}\n")
     except (OSError, KeyError, TypeError, ValueError) as error:

@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from modules.accounting import (
     onec_ledger_intake,
@@ -99,25 +99,40 @@ def _result(saved):
 async def saved_report(session, org_id, quarter, receipt_id):
     from modules.accounting.onec_cost_intake import is_fixture
 
-    if not await is_fixture(session):
-        return None
     saved = await session.scalar(select(Audit).where(
         Audit.organization_id == org_id, Audit.id == receipt_id, Audit.action == ACTION, Audit.actor == ACTOR,
         Audit.detail["quarter"].as_string() == quarter,
     ))
     if saved is not None:
-        return {**_result(saved), "report": saved.detail["snapshot"]["report"]}
+        snapshot = saved.detail["snapshot"]
+        plan = snapshot.get("cutover_plan_sha256")
+        if plan is None and not await is_fixture(session):
+            return None
+        result = _result(saved)
+        if plan is not None:
+            await onec_ledger_intake.require_cutover_protocol(
+                session, org_id, snapshot["source_receipt_id"], snapshot["source_digest"], plan,
+            )
+        return {**result, "report": snapshot["report"]}
     return None
 
 
-async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_cash=None, historical_trial=None):
+async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_cash=None, historical_trial=None,
+                   cutover_plan=None):
     from modules.accounting.onec_cash_rehearsal import verified_report
     from modules.accounting.onec_financial_rehearsal import verified_reports
     from modules.accounting.onec_vat_rehearsal import quarter_result
     from modules.accounting.quarter_closing import quarter_months
 
-    receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
     await service.lock_organization(session, org_id)
+    if cutover_plan is None:
+        receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
+    else:
+        receipt, payload = await onec_ledger_intake.read_booked_source(
+            session, org_id, receipt_id, digest, cutover_plan=cutover_plan,
+        )
+        if historical_cash is None or historical_trial is None:
+            raise service.AccountingError("Закрытие переноса требует сверки ДДС и контрольной ОСВ 1С.")
     cash_digest = checksum(historical_cash) if historical_cash is not None else None
     trial_digest = checksum(historical_trial) if historical_trial is not None else None
     previous = (await session.scalars(select(Audit).where(
@@ -126,7 +141,9 @@ async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_c
     ))).one_or_none()
     if previous is not None:
         prior = previous.detail["snapshot"]
-        if prior["source_receipt_id"] != receipt_id or prior["source_digest"] != digest:
+        if (prior["source_receipt_id"], prior["source_digest"], prior.get("cutover_plan_sha256")) != (
+            receipt_id, digest, cutover_plan,
+        ):
             raise service.AccountingError("Квартал уже закрыт по другому пакету 1С.")
         if cash_digest is not None and prior.get("historical_cash_digest") != cash_digest:
             raise service.AccountingError("Сохранённый отчёт относится к другому пакету движения денег 1С.")
@@ -143,7 +160,11 @@ async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_c
     opening = await opening_import.read_receipt(session, org_id, booked["result"]["opening_receipt_id"])
     if opening is None or opening["source_digest"] != checksum(payload["opening"]):
         raise service.AccountingError("Начальные остатки не подтверждены квитанцией ERP по исходному пакету.")
-    historical_vat = await quarter_result(session, org_id, quarter, receipt_id, digest)
+    historical_vat = await quarter_result(
+        session, org_id, quarter, receipt_id, digest, cutover_plan=cutover_plan,
+    )
+    if cutover_plan is not None and historical_vat is None:
+        raise service.AccountingError("Закрытие переноса требует сверки регистра НДС 1С.")
     before = await reports.report(session, org_id, start, end)
     checks = _monthly_checks(payload["book"]["source"], certificate, before, months)
     if before["pending_documents"] or len(before["opening_movements"]) != opening["control_totals"]["line_count"]:
@@ -186,6 +207,9 @@ async def finalize(session, org_id, quarter, receipt_id, digest, *, historical_c
                 "report": {key: after[key] for key in (
                     "from", "to", "status", "pending_documents", "statutory_certified", *balance_keys,
                 )}}
+    if cutover_plan is not None:
+        snapshot["cutover_plan_sha256"] = cutover_plan
+        snapshot["closed_by"] = await session.scalar(text("select current_user"))
     if historical_vat is not None:
         snapshot["report"]["historical_vat"] = historical_vat
     if cashflow is not None:
