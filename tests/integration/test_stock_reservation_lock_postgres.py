@@ -126,6 +126,7 @@ async def test_cancelled_replacement_and_new_invoice_serialize_stock_reservation
     from modules.wms.models import ReservationVersion, StockMovement, WarehouseDirectory
     from tests.integration.test_document_original_postgres import _cancel_for_replacement
     from tests.test_invoice_issuance import command, create, seed
+    from tests.test_shipping_producer_concurrency_postgres import ready
 
     api, factory = issuance_pg
     app = api._transport.app
@@ -135,7 +136,7 @@ async def test_cancelled_replacement_and_new_invoice_serialize_stock_reservation
         session.add(low)
         await session.commit()
         low_id = low.id
-        ids, base = await seed(api, session, suffix="-HIGH", wms_enabled=wms_enabled)
+        ids, base = await seed(api, session, suffix="-HIGH", wms_enabled=wms_enabled, reserve_access=True)
         competitor = Deal(number="COMPETE", title="LOW + HIGH", counterparty="Exact buyer-HIGH")
         session.add(competitor)
         await session.flush()
@@ -192,8 +193,9 @@ async def test_cancelled_replacement_and_new_invoice_serialize_stock_reservation
     gateway = app.state.core.services.wms_reservations
     original_reserve = gateway.reserve_invoice
 
-    async def pause_after_reserve(session, organization_id, source, request, actor):
-        result = await original_reserve(session, organization_id, source, request, actor)
+    async def pause_after_reserve(session, organization_id, source, request, actor, *, warehouse_scope=None):
+        result = await original_reserve(session, organization_id, source, request, actor,
+                                        warehouse_scope=warehouse_scope)
         if source["document_id"] == replacement_id:
             await session.flush()
             reserved.set()
@@ -206,7 +208,7 @@ async def test_cancelled_replacement_and_new_invoice_serialize_stock_reservation
     try:
         replacement = asyncio.create_task(api.post(replacement_path, json=revised))
         tasks.append(replacement)
-        await asyncio.wait_for(reserved.wait(), 15)
+        await ready(reserved, replacement)
         competing = asyncio.create_task(api.post(watch_path, json={"kind": "invoice", **other}))
         tasks.append(competing)
         await asyncio.wait_for(request_started.wait(), 15)

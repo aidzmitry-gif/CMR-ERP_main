@@ -7,7 +7,7 @@ from tests.test_invoice_issuance import command, create, seed
 
 
 async def test_issued_invoice_stays_unchanged_after_new_customer_quote(api, session):
-    ids, base = await seed(api, session)
+    ids, base = await seed(api, session, reserve_access=True)
     customer = (await session.get(Counterparty, ids["buyer"])).name
     session.add(PriceQuote(sku_code=ids["code"], counterparty=customer, price=Decimal("100")))
     await session.commit()

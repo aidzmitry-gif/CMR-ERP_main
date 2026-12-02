@@ -129,6 +129,7 @@ async def interleave_http(pg, first, second, *, first_rollback=False, fault=Fals
                 holding.set()
                 await asyncio.wait_for(release.wait(), TIMEOUT)
                 if fault:
+                    trace["fault_injected"] = True
                     raise RuntimeError("Synthetic cancel fault before actual commit")
 
         async def commit(self):
@@ -151,13 +152,11 @@ async def interleave_http(pg, first, second, *, first_rollback=False, fault=Fals
             yield session
 
     async def call(command, role):
-        try:
-            response = await pg.api.post(command[0], json=command[1], headers={"X-PG-Test-Role": role})
-            return {"status": response.status_code, "body": response.json()}
-        except RuntimeError as exc:
-            if not fault or role != "holder" or str(exc) != "Synthetic cancel fault before actual commit":
-                raise
-            return {"status": "injected_fault"}
+        response = await pg.api.post(command[0], json=command[1], headers={"X-PG-Test-Role": role})
+        if fault and role == "holder":
+            assert trace.get("fault_injected") is True
+            return {"status": response.status_code}
+        return {"status": response.status_code, "body": response.json()}
 
     app.dependency_overrides[get_session] = request_session
     tasks = []
@@ -272,7 +271,7 @@ async def test_pg_cancel_fault_rollback_unblocks_physical(cancel_pg):
     physical = endpoint(pg.org), await request(pg.api, pg.org, pg.facts)
     before = await state(pg)
     responses = await interleave_http(pg, command, physical, fault=True)
-    assert [r["status"] for r in responses] == ["injected_fault", 201]
+    assert [r["status"] for r in responses] == [500, 201]
     after = await state(pg)
     cancellation_state(before, after, False)
     assert not after["InvoiceReservationReleaseLine"]
