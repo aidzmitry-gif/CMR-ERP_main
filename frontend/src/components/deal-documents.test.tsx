@@ -907,6 +907,7 @@ describe("DealDocuments", () => {
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "order" } });
     fireEvent.click(screen.getByText("Сформировать"));
     await waitFor(() => expect(api.createDocumentResult).toHaveBeenCalledWith("1", "order"));
+    await waitFor(() => expect(screen.getByTitle("Отклонить")).toBeEnabled());
     fireEvent.click(screen.getByTitle("Отклонить"));
     await waitFor(() => expect(api.decideDocument).toHaveBeenCalledWith(4, false, "Юрист"));
   });
