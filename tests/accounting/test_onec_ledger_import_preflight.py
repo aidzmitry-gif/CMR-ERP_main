@@ -14,7 +14,15 @@ from modules.accounting import (
     service,
 )
 from modules.accounting.closing_commands import checksum
-from modules.accounting.models import Account, Audit, Entry, Organization, Policy
+from modules.accounting.models import (
+    Account,
+    Audit,
+    Entry,
+    Line,
+    OpeningImportReceipt,
+    Organization,
+    Policy,
+)
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
@@ -100,7 +108,8 @@ def test_preflight_checks_opening_plus_turnover_against_saved_closing(workbook):
         review(book, certificate, opening=opening)
 
 
-async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, workbook):  # noqa: F811
+@pytest.fixture
+def ledger_package(workbook):
     book, closing = workbook
     unp = "123456789"
     controls = closing["months"]["2026-07"]
@@ -112,14 +121,35 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
          "departmentRef": None, "activityRef": None}
         for code, reference, cents in (("90.04.1", "source-cost", 100), ("84", "source-equity", -100))
     ]
-    package = {
+    return {
         "book": {"source": book, "scope": {"authorizedUNP": unp, "through": "2026-07-31"}},
         "closing": closing,
         "opening": {"organizationUNP": unp, "cutover": "2026-07-01", "positions": positions},
     }
+
+
+async def seed_destination_chart(session, org_id, start):
+    policy = Policy(
+        organization_id=org_id, effective_from=start, reference="Rehearsal",
+        inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
+        normative_reference="Training", normative_verified=True, approved_by="tester",
+    )
+    session.add(policy)
+    for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense"), ("84", "equity")):
+        session.add(Account(
+            organization_id=org_id, code=code, valid_from=start, title=code, category=category,
+            cash=False, currency_tracking=False, quantity_tracking=False,
+            required_dimensions=[], normative_ref="Training",
+        ))
+    await session.flush()
+    return policy.id
+
+
+async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, ledger_package):  # noqa: F811
+    package = ledger_package
     digest = checksum(package)
     async with pg_factory.begin() as session:
-        org = Organization(name="Rehearsal", unp=unp)
+        org = Organization(name="Rehearsal", unp=package["opening"]["organizationUNP"])
         other = Organization(name="Other company", unp="987654321")
         session.add_all([org, other])
         await session.flush()
@@ -151,17 +181,7 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
 
     start = date.fromisoformat(first["cutover"])
     async with pg_factory.begin() as session:
-        session.add(Policy(
-            organization_id=org_id, effective_from=start, reference="Rehearsal",
-            inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
-            normative_reference="Training", normative_verified=True, approved_by="tester",
-        ))
-        for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense"), ("84", "equity")):
-            session.add(Account(
-                organization_id=org_id, code=code, valid_from=start, title=code, category=category,
-                cash=False, currency_tracking=False, quantity_tracking=False,
-                required_dimensions=[], normative_ref="Training",
-            ))
+        await seed_destination_chart(session, org_id, start)
     async with pg_factory.begin() as session:
         session.info["accounting_read_only_snapshot"] = True
         with pytest.raises(service.AccountingError, match="requires repeatable read"):
@@ -193,3 +213,73 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, wo
         with pytest.raises(service.ClosingSourceBlocked) as hold:
             await service.validate_close_sources(session, org_id, "2026-07")
         assert "выполненные операции закрытия" in hold.value.message
+
+
+async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurrent_retry(
+    pg_factory, ledger_package, monkeypatch,  # noqa: F811
+):
+    package = ledger_package
+    digest = checksum(package)
+    start = date.fromisoformat(package["opening"]["cutover"])
+    async with pg_factory.begin() as session:
+        org = Organization(name="Operator cutover", unp=package["opening"]["organizationUNP"])
+        session.add(org)
+        await session.flush()
+        org_id = org.id
+        policy_id = await seed_destination_chart(session, org_id, start)
+
+    async def preview():
+        async with pg_factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            session.info["accounting_read_only_snapshot"] = True
+            return await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+
+    async def apply(plan):
+        async with pg_factory.begin() as session:
+            return await onec_ledger_replay.book_cutover(session, org_id, package, digest, {}, plan)
+
+    initial = await preview()
+    assert initial["status"] == "compatible" and not initial["opening_already_confirmed"]
+    with pytest.raises(service.AccountingError, match="примите начальные остатки"):
+        await apply(initial["plan_sha256"])
+
+    async with pg_factory.begin() as session:
+        command = onec_ledger_replay._opening_command(package["opening"], policy_id, {})
+        opening = await opening_import.confirm(session, org_id, command, "tester")
+    prepared = await preview()
+    assert prepared["opening_already_confirmed"]
+    plan = prepared["plan_sha256"]
+    assert plan != initial["plan_sha256"]
+    with pytest.raises(service.AccountingError, match="Состояние книги изменилось"):
+        await apply(initial["plan_sha256"])
+
+    post_prepared = onec_ledger_replay._post_prepared
+
+    async def fail_after_book_entries(*args):
+        result = await post_prepared(*args)
+        assert (result["entries"], result["lines"]) == (2, 4)
+        raise RuntimeError("Synthetic interruption after ledger flush")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(onec_ledger_replay, "_post_prepared", fail_after_book_entries)
+        with pytest.raises(RuntimeError, match="interruption after ledger flush"):
+            await apply(plan)
+
+    actions = (onec_ledger_intake.ACTION, onec_ledger_replay.ACTION, onec_ledger_intake.CUTOVER_BOOKED_ACTION)
+    async with pg_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry)) == 1
+        assert await session.scalar(select(func.count()).select_from(Line)) == 2
+        assert await session.scalar(select(func.count()).select_from(Audit).where(Audit.action.in_(actions))) == 0
+    assert (await preview())["plan_sha256"] == plan
+
+    first, retry = await asyncio.wait_for(asyncio.gather(apply(plan), apply(plan)), timeout=30)
+    assert first == retry
+    assert first["opening_receipt_id"] == opening["receipt_id"]
+    assert (first["entries"], first["lines"], first["opening_lines"]) == (2, 4, 2)
+    async with pg_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry)) == 3
+        assert await session.scalar(select(func.count()).select_from(Line)) == 6
+        assert await session.scalar(select(func.count()).select_from(OpeningImportReceipt)) == 1
+        receipts = (await session.execute(select(Audit.action, func.count()).where(Audit.action.in_(actions))
+                                          .group_by(Audit.action))).all()
+        assert dict(receipts) == dict.fromkeys(actions, 1)
