@@ -8,7 +8,7 @@ from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 
 from modules.accounting import onec_ledger_intake, opening_import, service
 from modules.accounting.closing_commands import checksum
@@ -274,12 +274,8 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
     return _opening_command(payload["opening"], initial.id, currencies), pending
 
 
-async def preview_destination(session, org_id, payload, digest, currencies):
-    """Check compatibility with a new historical import on a stable read-only snapshot."""
-    if session.get_bind().dialect.name != "postgresql" or not session.info.get("accounting_read_only_snapshot"):
-        raise service.AccountingError("Для проверки книги требуется снимок PostgreSQL только для чтения.")
-    org = await service.lock_organization(session, org_id)
-    payload, cutover, through, _ = onec_ledger_intake.verified_payload(payload, digest, org.unp)
+async def _prepare_destination(session, org, payload, cutover, through, digest, currencies):
+    org_id = org.id
     posted, historical = (await session.execute(select(
         func.count(), func.count().filter(Entry.operation == OPERATION),
     ).where(Entry.organization_id == org_id, Entry.posting_date >= cutover, Entry.opening.is_(False)))).one()
@@ -289,7 +285,7 @@ async def preview_destination(session, org_id, payload, digest, currencies):
     result = {
         "organization_id": org_id, "cutover": cutover.isoformat(), "through": through.isoformat(),
         "source_digest": digest, "posted_since_cutover": posted, "historical_posted_since_cutover": historical,
-        "closed_months": closed_months, "read_only": True,
+        "closed_months": closed_months,
     }
     blockers = []
     if posted:
@@ -297,14 +293,74 @@ async def preview_destination(session, org_id, payload, digest, currencies):
     if closed_months:
         blockers.append("closed_periods")
     if blockers:
-        return {**result, "status": "blocked", "blockers": blockers}
+        return {**result, "status": "blocked", "blockers": blockers}, None
 
     opening, pending = await _prepare_entries(session, org_id, payload, cutover, digest, currencies)
     opening_review = await opening_import.preview(session, org_id, opening)
-    return {**result, "status": "compatible", "blockers": [],
-            "opening_rows": opening_review["control_totals"]["line_count"],
-            "opening_already_confirmed": opening_review.get("already_confirmed", False),
-            "source_entries": len(pending), "source_lines": sum(len(lines) for _, lines in pending)}
+    opening_id = opening_review.get("receipt_id")
+    if opening_id is not None:
+        confirmed_opening = await opening_import.read_receipt(session, org_id, opening_id)
+        if confirmed_opening is None or confirmed_opening["digest"] != opening_review["digest"]:
+            raise service.AccountingError("Квитанция начальных остатков не совпадает с проводкой.")
+    destination = (await session.execute(text("""
+        SELECT current_database(), oid, host(inet_server_addr()), inet_server_port()
+        FROM pg_database WHERE datname=current_database()
+    """))).one()
+    chart = {line["account_id"]: [line["account_code"], line["account_title"], line["category"], line["cash"]]
+             for _, lines in pending for line in lines}
+    plan = checksum({"version": 1, "destination": list(destination), "organization_id": org.id,
+                     "organization_generation": org.generation, "source_digest": digest,
+                     "currencies": currencies, "opening_command": opening_review["command_digest"],
+                     "opening_receipt": opening_id,
+                     "entry_policies": [entry.policy_id for entry, _ in pending], "account_snapshots": chart})
+    result.update(status="compatible", blockers=[], plan_sha256=plan,
+                  opening_rows=opening_review["control_totals"]["line_count"],
+                  opening_already_confirmed=opening_review.get("already_confirmed", False),
+                  source_entries=len(pending), source_lines=sum(len(lines) for _, lines in pending))
+    return result, (opening, pending)
+
+
+async def preview_destination(session, org_id, payload, digest, currencies):
+    """Check compatibility with a new historical import on a stable read-only snapshot."""
+    if session.get_bind().dialect.name != "postgresql" or not session.info.get("accounting_read_only_snapshot"):
+        raise service.AccountingError("Для проверки книги требуется снимок PostgreSQL только для чтения.")
+    org = await service.lock_organization(session, org_id)
+    payload, cutover, through, _ = onec_ledger_intake.verified_payload(payload, digest, org.unp)
+    result, _ = await _prepare_destination(session, org, payload, cutover, through, digest, currencies)
+    return {**result, "read_only": True}
+
+
+async def book_cutover(session, org_id, payload, digest, currencies, expected_plan):
+    """Post a reviewed cutover under the operator's PostgreSQL account in one transaction."""
+    if session.get_bind().dialect.name != "postgresql" or not re.fullmatch(r"[0-9a-f]{64}", expected_plan):
+        raise service.AccountingError("Нужна точная контрольная сумма проверенного плана переноса PostgreSQL.")
+    org = await service.lock_organization(session, org_id)
+    payload, cutover, through, summary = onec_ledger_intake.verified_payload(payload, digest, org.unp)
+    existing = await onec_ledger_intake._admission_for_period(session, org_id, cutover, through)
+    if existing is not None:
+        if existing.detail.get("cutover_plan_sha256") != expected_plan or existing.detail["digest"] != digest:
+            raise service.AccountingError("Для этого периода уже зарегистрирован другой перенос 1С.")
+        await onec_ledger_intake.read_booked_source(session, org_id, existing.id, digest)
+        booked = await booked_source(session, org_id, existing.id, digest)
+        if booked["currencies"] != currencies:
+            raise service.AccountingError("В повторе переноса изменилось соответствие валют.")
+        return booked["result"]
+
+    preview, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies)
+    if prepared is None or preview["plan_sha256"] != expected_plan:
+        raise service.AccountingError("Состояние книги изменилось. Нужна повторная проверка плана переноса.")
+    if not preview["opening_already_confirmed"]:
+        raise service.AccountingError("Сначала примите начальные остатки штатным импортом.")
+    receipt = await onec_ledger_intake._record_admission(
+        session, org_id, payload, cutover, through, summary, digest, cutover_plan=expected_plan,
+    )
+    result = await _post_prepared(session, org, receipt, digest, currencies, prepared)
+    actor = await session.scalar(text("SELECT current_user"))
+    service.audit(session, org_id, actor, onec_ledger_intake.CUTOVER_BOOKED_ACTION, {
+        "plan_sha256": expected_plan, "source_digest": digest, "receipt_id": receipt["receipt_id"],
+    })
+    await session.flush()
+    return result
 
 
 async def book_source(session, org_id, receipt_id, digest, currencies):
@@ -321,7 +377,14 @@ async def book_source(session, org_id, receipt_id, digest, currencies):
         Entry.organization_id == org_id, Entry.posting_date >= cutover, Entry.opening.is_(False),
     ).limit(1)) is not None:
         raise service.AccountingError("Для репетиции требуется книга без операций с даты переноса.")
-    command, pending = await _prepare_entries(session, org_id, payload, cutover, digest, currencies)
+    prepared = await _prepare_entries(session, org_id, payload, cutover, digest, currencies)
+    return await _post_prepared(session, org, receipt, digest, currencies, prepared)
+
+
+async def _post_prepared(session, org, receipt, digest, currencies, prepared):
+    org_id = org.id
+    receipt_id = receipt["receipt_id"]
+    command, pending = prepared
     opening = await opening_import.confirm(session, org_id, command, onec_ledger_intake.ACTOR)
     session.add_all(entry for entry, _ in pending)
     await session.flush()
@@ -360,7 +423,9 @@ async def verified_lines(session, org_id, rows, through):
     result = {}
     for rule, entries in grouped.items():
         proof = proofs[rule]
-        _, payload = await onec_ledger_intake.read_source(session, org_id, proof["receipt_id"], proof["source_digest"])
+        _, payload = await onec_ledger_intake.read_booked_source(
+            session, org_id, proof["receipt_id"], proof["source_digest"],
+        )
         for source, day, expected in _plan(payload["book"]["source"], proof["currencies"]):
             if day > through:
                 continue

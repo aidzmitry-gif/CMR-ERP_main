@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import date
 
 from sqlalchemy import select
@@ -10,10 +11,11 @@ from modules.accounting import onec_ledger_source, service
 from modules.accounting.closing_commands import checksum
 from modules.accounting.financial_closing import canonical
 from modules.accounting.models import Audit
-from modules.accounting.onec_cost_intake import require_fixture
+from modules.accounting.onec_cost_intake import is_fixture, require_fixture
 
 ACTOR = "system:onec-ledger-rehearsal"
 ACTION = "onec_ledger_source_verified"
+CUTOVER_BOOKED_ACTION = "onec_ledger_cutover_booked"
 
 
 def _receipt(row):
@@ -52,35 +54,71 @@ def verified_payload(payload, expected_digest, organization_unp):
     return payload, cutover, through, summary
 
 
-async def admit(session, org_id, payload, expected_digest):
-    await require_fixture(session)
-    org = await service.lock_organization(session, org_id)
-    payload, cutover, through, summary = verified_payload(payload, expected_digest, org.unp)
-    query = select(Audit).where(
+async def _admission_for_period(session, org_id, cutover, through):
+    return (await session.scalars(select(Audit).where(
         Audit.organization_id == org_id, Audit.actor == ACTOR, Audit.action == ACTION,
         Audit.detail["cutover"].as_string() == cutover.isoformat(),
         Audit.detail["through"].as_string() == through.isoformat(),
-    )
-    saved = (await session.scalars(query)).one_or_none()
-    if saved is not None:
-        if saved.detail["digest"] != expected_digest or checksum(saved.detail["payload"]) != expected_digest:
-            raise service.AccountingError("На этот период уже принят другой пакет книги 1С.")
-        return _receipt(saved)
-    saved = Audit(organization_id=org_id, actor=ACTOR, action=ACTION, detail={
-        "cutover": cutover.isoformat(), "through": through.isoformat(),
-        "digest": expected_digest, "review": summary, "payload": payload,
-    })
+    ))).one_or_none()
+
+
+async def _record_admission(session, org_id, payload, cutover, through, summary, digest, *, cutover_plan=None):
+    detail = {"cutover": cutover.isoformat(), "through": through.isoformat(),
+              "digest": digest, "review": summary, "payload": payload}
+    if cutover_plan is not None:
+        detail["cutover_plan_sha256"] = cutover_plan
+    saved = Audit(organization_id=org_id, actor=ACTOR, action=ACTION, detail=detail)
     session.add(saved)
     await session.flush()
     return _receipt(saved)
 
 
-async def read_source(session, org_id, receipt_id, expected_digest):
+async def admit(session, org_id, payload, expected_digest):
     await require_fixture(session)
+    org = await service.lock_organization(session, org_id)
+    payload, cutover, through, summary = verified_payload(payload, expected_digest, org.unp)
+    saved = await _admission_for_period(session, org_id, cutover, through)
+    if saved is not None:
+        if (saved.detail.get("cutover_plan_sha256") is not None or saved.detail["digest"] != expected_digest
+                or checksum(saved.detail["payload"]) != expected_digest):
+            raise service.AccountingError("На этот период уже принят другой пакет книги 1С.")
+        return _receipt(saved)
+    return await _record_admission(session, org_id, payload, cutover, through, summary, expected_digest)
+
+
+async def _read_admission(session, org_id, receipt_id, expected_digest):
     saved = await session.scalar(select(Audit).where(
         Audit.id == receipt_id, Audit.organization_id == org_id, Audit.actor == ACTOR, Audit.action == ACTION,
     ))
     if (saved is None or saved.detail["digest"] != expected_digest
             or checksum(saved.detail["payload"]) != expected_digest):
         raise service.AccountingError("Квитанция книги 1С не совпадает с исходным пакетом.")
+    return saved
+
+
+async def read_source(session, org_id, receipt_id, expected_digest):
+    await require_fixture(session)
+    saved = await _read_admission(session, org_id, receipt_id, expected_digest)
+    if saved.detail.get("cutover_plan_sha256") is not None:
+        raise service.AccountingError("Книга принята вне учебного переноса.")
+    return _receipt(saved), saved.detail["payload"]
+
+
+async def read_booked_source(session, org_id, receipt_id, expected_digest):
+    """Ordinary reports may resolve a posted cutover, or a marked rehearsal."""
+    saved = await _read_admission(session, org_id, receipt_id, expected_digest)
+    plan = saved.detail.get("cutover_plan_sha256")
+    if plan is not None:
+        if not isinstance(plan, str) or not re.fullmatch(r"[0-9a-f]{64}", plan):
+            raise service.AccountingError("Некорректная контрольная сумма плана переноса 1С.")
+        cutover = (await session.scalars(select(Audit.id).where(
+            Audit.organization_id == org_id, Audit.action == CUTOVER_BOOKED_ACTION,
+            Audit.detail["receipt_id"].as_integer() == receipt_id,
+            Audit.detail["source_digest"].as_string() == expected_digest,
+            Audit.detail["plan_sha256"].as_string() == plan,
+        ))).one_or_none()
+        if cutover is None:
+            raise service.AccountingError("Историческая книга 1С не подтверждена протоколом переноса.")
+    elif not await is_fixture(session):
+        raise service.AccountingError("Историческая книга 1С не подтверждена протоколом переноса.")
     return _receipt(saved), saved.detail["payload"]

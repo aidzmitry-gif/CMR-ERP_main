@@ -58,19 +58,24 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
         await engine.dispose()
 
 
+def _postgres_target(variable):
+    from sqlalchemy.engine import make_url
+
+    target = make_url(os.environ[variable])
+    if target.drivername != "postgresql+psycopg" or not target.host or not target.database or target.query:
+        raise ValueError("An explicit PostgreSQL destination without URL overrides is required")
+    return target
+
+
 async def preview_target(organization, package, currencies):
     from sqlalchemy import text
-    from sqlalchemy.engine import make_url
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from modules.accounting.closing_commands import checksum
     from modules.accounting.onec_ledger_replay import preview_destination
 
-    target = make_url(os.environ["ONEC_PREFLIGHT_DB_URL"])
-    if target.drivername != "postgresql+psycopg" or not target.host or not target.database or target.query:
-        raise ValueError("An explicit PostgreSQL destination without URL overrides is required")
-    engine = create_async_engine(target, hide_parameters=True)
+    engine = create_async_engine(_postgres_target("ONEC_PREFLIGHT_DB_URL"), hide_parameters=True)
     try:
         async with async_sessionmaker(engine).begin() as session:
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
@@ -78,6 +83,23 @@ async def preview_target(organization, package, currencies):
             return await preview_destination(session, organization, package, checksum(package), currencies)
     except SQLAlchemyError as error:
         raise ValueError("Destination database could not be checked read-only") from error
+    finally:
+        await engine.dispose()
+
+
+async def apply_cutover(organization, package, currencies, plan_sha256):
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from modules.accounting.closing_commands import checksum
+    from modules.accounting.onec_ledger_replay import book_cutover
+
+    engine = create_async_engine(_postgres_target("ONEC_CUTOVER_DB_URL"), hide_parameters=True)
+    try:
+        async with async_sessionmaker(engine).begin() as session:
+            return await book_cutover(session, organization, package, checksum(package), currencies, plan_sha256)
+    except SQLAlchemyError as error:
+        raise ValueError("Historical cutover transaction was not confirmed") from error
     finally:
         await engine.dispose()
 
@@ -95,6 +117,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
     mode.add_argument("--preview-org", type=int, help="Check the book in ONEC_PREFLIGHT_DB_URL without updating it")
+    mode.add_argument("--apply-org", type=int, help="Book a reviewed cutover in ONEC_CUTOVER_DB_URL")
+    parser.add_argument("--plan-sha256", help="Exact plan_sha256 from the read-only preview after opening balances")
     parser.add_argument("--rehearsal-currencies", "--currencies", type=Path, help="Verified 1C reference-to-ISO map")
     parser.add_argument("--rehearsal-currencies-sha256", "--currencies-sha256")
     parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
@@ -109,14 +133,16 @@ def main():
         parser.error("--replay and --replay-sha256 are required together")
     if bool(args.opening) != bool(args.opening_sha256):
         parser.error("--opening and --opening-sha256 are required together")
-    organization = args.preview_org if args.preview_org is not None else args.stage_org
+    organization = next((value for value in (args.preview_org, args.apply_org, args.stage_org) if value is not None), None)
     if organization is not None and (organization < 1 or args.opening is None or args.replay is not None):
-        parser.error("--stage-org and --preview-org require a positive organization ID and --opening")
+        parser.error("The destination modes require a positive organization ID and --opening")
     if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
             or (args.rehearsal_currencies is not None and organization is None)):
         parser.error("--currencies requires its SHA-256 and an organization")
-    if args.preview_org is not None and args.rehearsal_currencies is None:
-        parser.error("--preview-org requires --currencies")
+    if (args.preview_org is not None or args.apply_org is not None) and args.rehearsal_currencies is None:
+        parser.error("--preview-org and --apply-org require --currencies")
+    if bool(args.plan_sha256) != (args.apply_org is not None):
+        parser.error("--apply-org and --plan-sha256 are required together")
     if args.close_quarter and (args.rehearsal_currencies is None or args.stage_org is None):
         parser.error("--close-quarter requires --stage-org and --currencies")
     if (bool(args.historical_vat) != bool(args.historical_vat_sha256)
@@ -137,12 +163,15 @@ def main():
             raise ValueError("Opening balances and ledger represent different organizations")
         if organization is None:
             result = review(book["source"], certificate, replay, opening=opening)
-        elif args.preview_org is not None:
+        elif args.preview_org is not None or args.apply_org is not None:
             if sys.platform == "win32":
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             currencies = load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
-            result = asyncio.run(preview_target(organization, {"book": book, "closing": certificate, "opening": opening},
-                                                currencies))
+            package = {"book": book, "closing": certificate, "opening": opening}
+            if args.preview_org is not None:
+                result = asyncio.run(preview_target(organization, package, currencies))
+            else:
+                result = asyncio.run(apply_cutover(organization, package, currencies, args.plan_sha256))
         else:
             from modules.accounting.onec_ledger_close import HistoricalReportPending
 
