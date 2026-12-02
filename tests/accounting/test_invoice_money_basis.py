@@ -422,7 +422,7 @@ async def test_postgres_basis_holds_against_concurrent_known_bank_insert(pg_fact
             settlement_dimensions={"settlement_document": "sales:document:1"}))
 
     async with pg_factory() as session:
-        await gateway.source_owner_authority(session, org, user)
+        actor = await gateway.source_owner_authority(session, org, user)
         session.add(Deal(id=2, number="A1-SYN", title="Synthetic", counterparty="Synthetic"))
         await session.flush()
         doc = DealDocument(**vars(doc_value))
@@ -436,7 +436,7 @@ async def test_postgres_basis_holds_against_concurrent_known_bank_insert(pg_fact
             entry = await service.post(session, org, bank_input(f"a1-{index}", qty, direction).posting(), "tester")
             result = await allocate(org, 1, AllocationInput(source_key=f"a1-{index}",
                 bank_entry_id=entry.id, amount=qty, refund_of=receipt_id if index else None,
-                evidence="Synthetic"), (session, "tester"), DealAccess("all"), core, user)
+                evidence="Synthetic"), (session, actor, DealAccess("all")), core, user)
             if index == 0:
                 receipt_id = result["id"]
         await session.commit()

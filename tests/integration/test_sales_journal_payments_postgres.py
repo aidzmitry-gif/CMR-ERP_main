@@ -26,7 +26,7 @@ async def test_journal_waits_for_actual_book_transaction(issuance_pg, direction)
     core = api._transport.app.state.core
     user = CurrentUser("issuer", ["director"])
     async with factory() as session:
-        ids, base = await seed(api, session, suffix=uuid4().hex[:8])
+        ids, base = await seed(api, session, suffix=uuid4().hex[:8], reserve_access=True)
         cmd, _ = await command(api, ids, base)
         issued = await create(api, ids, cmd)
         assert issued.status_code == 201, issued.text
@@ -60,7 +60,7 @@ async def test_journal_waits_for_actual_book_transaction(issuance_pg, direction)
         writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
         await allocate(ids["org"], doc_id, AllocationInput(bank_entry_id=entry,
             source_key="concurrent", amount="240.00", refund_of=refund_of, evidence="Synthetic"),
-            (writer, actor), DealAccess("all"), core, user)
+            (writer, actor, DealAccess("all")), core, user)
         task = asyncio.create_task(project_journal_payments(reader, services, user, [deal]))
         try:
             async with asyncio.timeout(10):
@@ -94,7 +94,7 @@ async def test_journal_waits_for_concurrent_first_issue(issuance_pg, monkeypatch
     user = CurrentUser("issuer", ["director"])
     draft_id = None
     async with factory() as setup:
-        ids, base = await seed(api, setup, suffix=uuid4().hex[:8])
+        ids, base = await seed(api, setup, suffix=uuid4().hex[:8], reserve_access=True)
         if initial == "draft":
             draft = DealDocument(deal_id=ids["deal"], kind="invoice", number="SYN-DRAFT", status="draft")
             setup.add(draft)
