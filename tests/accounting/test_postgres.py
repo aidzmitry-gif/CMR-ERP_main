@@ -1082,7 +1082,8 @@ async def test_revoked_contract_history_cursor_postgres(pg_factory, pg_book):
         await session.commit()
     async with pg_factory() as session:
         page = await list_contracts(pg_book[0], supplier_id=1, status="revoked",
-                                    before_at=timestamp, before_id=ids[2], ctx=(session, None))
+                                    before_at=timestamp, before_id=ids[2], after_number=None,
+                                    ctx=(session, None))
         assert [row["id"] for row in page["items"]] == [ids[1], ids[0]]
         assert page["truncated"] is False
 
@@ -1768,7 +1769,7 @@ async def test_close_and_post_are_serialized(pg_factory, pg_book, posting):
     assert (close_result, post_result) in {("closed", "blocked"), ("stale", "posted")}
 
 
-async def test_report_snapshot_serializes_concurrent_post_and_close(pg_factory, pg_book, posting):
+async def test_report_snapshot_serializes_concurrent_post_and_close(pg_factory, pg_book, posting, monkeypatch):
     from datetime import date
 
     from modules.accounting import reports
@@ -1776,30 +1777,23 @@ async def test_report_snapshot_serializes_concurrent_post_and_close(pg_factory, 
     async with pg_factory() as session:
         await service.post(session, pg_book[0], posting("sale-1", "62", "90.1"), "tester")
         await session.commit()
-    rows_read, release_reader, writer_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    reader_locked, release_reader, writer_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    class PausedReader:
-        def __init__(self, session):
-            self.session = session
-
-        def __getattr__(self, name):
-            return getattr(self.session, name)
-
-        async def execute(self, statement):
-            result = await self.session.execute(statement)
-            rows_read.set()
-            await release_reader.wait()
-            return result
+    async def pause_with_lock(session, organization_id):
+        organization = await service.lock_organization(session, organization_id)
+        reader_locked.set()
+        await release_reader.wait()
+        return organization
 
     async def reader():
         async with pg_factory() as session:
-            result = await reports.report(PausedReader(session), pg_book[0],
+            result = await reports.report(session, pg_book[0],
                                           date(2026, 9, 1), date(2026, 9, 30))
             await session.commit()
             return result
 
     async def writer():
-        await rows_read.wait()
+        await reader_locked.wait()
         async with pg_factory() as session:
             writer_started.set()
             await service.post(session, pg_book[0], posting("sale-2", "62", "90.1"), "tester")
@@ -1807,14 +1801,15 @@ async def test_report_snapshot_serializes_concurrent_post_and_close(pg_factory, 
                 expected_generation=2, evidence={k: "checked" for k in service.CLOSE_STEPS}), "tester")
             await session.commit()
 
-    read_task, write_task = asyncio.create_task(reader()), asyncio.create_task(writer())
-    await writer_started.wait()
-    try:
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(write_task), timeout=0.2)
-    finally:
-        release_reader.set()
-    first, _ = await asyncio.gather(read_task, write_task)
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "lock_organization", pause_with_lock)
+        async with asyncio.TaskGroup() as group:
+            read_task, write_task = group.create_task(reader()), group.create_task(writer())
+            await asyncio.wait_for(writer_started.wait(), timeout=10)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(write_task), timeout=0.2)
+            release_reader.set()
+    first = read_task.result()
     assert first["pnl"]["profit"] == "100.00"
     assert first["status"] == "preliminary"
     async with pg_factory() as session:
@@ -2163,6 +2158,7 @@ async def test_wms_concurrent_accept_preserves_owner_without_duplicate_moves(pg_
     from modules.accounting.gateway import AccountingService
     from modules.wms.models import Receipt, ReceiptLine, StockMovement, Task, WarehouseDirectory
     from modules.wms.routes import router
+    from tests.test_wms_organization import grant_warehouse_access
     async with pg_factory() as session:
         await session.execute(text("SELECT setval(pg_get_serial_sequence('wms.warehouse_directory','id'), (SELECT max(id) FROM wms.warehouse_directory))"))
         session.add(WarehouseDirectory(organization_id=pg_book[0], name="Test", title="Synthetic test warehouse",
@@ -2172,6 +2168,7 @@ async def test_wms_concurrent_accept_preserves_owner_without_duplicate_moves(pg_
         await session.flush()
         receipt_id = receipt.id
         session.add(ReceiptLine(receipt_id=receipt.id, sku_code="A", expected_qty="1.25"))
+        await grant_warehouse_access(session, pg_book[0], "Test", username="tester", receive=True)
         await session.commit()
     app = FastAPI()
     app.include_router(router, prefix="/wms")
@@ -2246,9 +2243,11 @@ async def test_wms_qc_concurrent_stale_snapshot_cannot_overwrite(pg_factory, pg_
     from modules.wms.organization import qc_revision
     from modules.wms.routes import qc_receipt
     from modules.wms.schemas import QcDecisionIn
+    from tests.test_wms_organization import grant_warehouse_access
 
     async with pg_factory() as session:
-        receipt = Receipt(organization_id=pg_book[0], status="pending_qc")
+        await grant_warehouse_access(session, pg_book[0], "warehouse1", username="tester", receive=True)
+        receipt = Receipt(organization_id=pg_book[0], warehouse="warehouse1", status="pending_qc")
         session.add(receipt)
         await session.flush()
         line = ReceiptLine(receipt_id=receipt.id, sku_code="A", expected_qty="10")
