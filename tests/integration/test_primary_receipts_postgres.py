@@ -16,7 +16,15 @@ async def test_concurrent_partial_receipts_serialize_limit_and_exact_replay(issu
     api, factory = issuance_pg
     services = create_app().state.core.services
     async with factory() as session:
-        org, source, _, _, _ = await setup(api, session, services)
+        org, source, _, _, _ = await setup(api, session, services, source_warehouse="Planned warehouse")
+    endpoint = f"/wms/organizations/{org}/primary-receipts/{source}"
+    for submitted, detail in (
+        (command(arrival_date=None), "Actual arrival date is required for a new physical receipt"),
+        (command(warehouse_change_reason=None), "Explain the change of physical receipt warehouse"),
+    ):
+        refused = await api.post(endpoint, json=submitted.model_dump(mode="json"))
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"] == detail
     # A damaged gateway projection must fail on the FIRST binding, independently
     # of duplicate keys or comparison with an earlier saved binding.
     from modules.procurement.source_gateway import ProcurementSourceService
@@ -30,8 +38,7 @@ async def test_concurrent_partial_receipts_serialize_limit_and_exact_replay(issu
 
     with monkeypatch.context() as patch:
         patch.setattr(ProcurementSourceService, "warehouse_receipt_source", damaged_projection)
-        refused = await api.post(f"/wms/organizations/{org}/primary-receipts/{source}",
-                                 json=command().model_dump(mode="json"))
+        refused = await api.post(endpoint, json=command().model_dump(mode="json"))
         assert refused.status_code == 409, refused.text
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(PrimaryReceiptBinding)) == 0
@@ -39,10 +46,14 @@ async def test_concurrent_partial_receipts_serialize_limit_and_exact_replay(issu
     first, second = command(), command()
 
     async def prepare(cmd):
-        response = await api.post(f"/wms/organizations/{org}/primary-receipts/{source}",
-                                  json=cmd.model_dump(mode="json"))
+        response = await api.post(endpoint, json=cmd.model_dump(mode="json"))
         assert response.status_code in {201, 409}, response.text
-        return response.json()["receipt_id"] if response.status_code == 201 else response.json()["detail"]
+        body = response.json()
+        if response.status_code == 409:
+            return body["detail"]
+        assert body["arrival_date"] == "2026-11-01"
+        assert body["warehouse_change_reason"] == "Synthetic receiving location"
+        return body["receipt_id"]
 
     results = await asyncio.gather(prepare(first), prepare(second))
     assert sum(type(result) is int for result in results) == 1
@@ -50,10 +61,19 @@ async def test_concurrent_partial_receipts_serialize_limit_and_exact_replay(issu
     winner = first if type(results[0]) is int else second
     replay = await asyncio.gather(prepare(winner), prepare(winner))
     assert replay[0] == replay[1] and type(replay[0]) is int
+    changed = winner.model_dump(mode="json") | {"arrival_date": "2026-11-02"}
+    refused = await api.post(endpoint, json=changed)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == "Receipt request key already identifies different content"
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(PrimaryReceiptBinding)) == 1
         assert await session.scalar(select(func.count()).select_from(Receipt)) == 1
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == 0
+        binding = await session.get(PrimaryReceiptBinding, replay[0])
+        receipt = await session.get(Receipt, replay[0])
+        assert binding.command == winner.model_dump(mode="json")
+        assert binding.source_snapshot["document"]["warehouse"] == "Planned warehouse"
+        assert receipt.warehouse == "Main" and receipt.status == "pending_qc"
         with pytest.raises(DBAPIError, match="warehouse catalogue ID is required"):
             async with session.begin_nested():
                 await session.execute(text("""

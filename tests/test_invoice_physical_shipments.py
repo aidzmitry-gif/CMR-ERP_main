@@ -20,6 +20,27 @@ from modules.wms.reservation_gateway import WmsReservationService
 from tests.test_invoice_stock_allocation import setup
 
 
+def test_partial_issue_uses_arrival_date_and_movement_id_with_no_undated_fallback():
+    from fastapi import HTTPException
+
+    from modules.wms.invoice_shipments import _fifo_origin_slices
+
+    slices = [
+        {"source_movement_id": 10, "receipt_line_id": 1, "qty": "3.00"},
+        {"source_movement_id": 20, "receipt_line_id": 2, "qty": "1.00"},
+        {"source_movement_id": 30, "receipt_line_id": 3, "qty": "2.00"},
+    ]
+    dates = {10: "2026-07-07", 20: "2026-07-01", 30: "2026-07-01"}
+    expected = [slices[1], {**slices[2], "qty": "0.50"}]
+    assert _fifo_origin_slices(slices, Decimal("1.50"), dates) == expected
+
+    del dates[30]
+    with pytest.raises(HTTPException) as error:
+        _fifo_origin_slices(slices, Decimal("1.50"), dates)
+    assert (error.value.status_code, error.value.detail) == (409, "physical_line_origin_arrival_date_ambiguous")
+    assert _fifo_origin_slices(slices, Decimal("6.00"), dates) == slices
+
+
 async def ensure_installation(session, organization_id):
     organization = await session.get(Organization, organization_id, populate_existing=True)
     assert organization is not None
