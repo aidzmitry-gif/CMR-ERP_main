@@ -10,7 +10,7 @@ from modules.accounting import expenses
 from modules.accounting.expense_models import ExpenseArticle
 from modules.accounting.expense_schemas import BudgetLine
 from tests.accounting.test_expense_control import budget_command, catalog_command
-from tests.accounting.test_postgres import pg_factory  # noqa: F401
+from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
 
@@ -204,3 +204,282 @@ async def test_pg_budget_line_bounds_bypass_input_validation(issuance_pg, line_c
         for table in ("expense_budget", "expense_budget_transaction", "expense_budget_line"):
             assert await session.scalar(text(f"SELECT count(*) FROM accounting.{table}")) == 0
         assert await session.scalar(text("SELECT count(*) FROM accounting.expense_command_receipt WHERE kind='budget'")) == 0
+
+
+async def test_pg_limit_handoff_partial_payment_calendar_and_bdds_are_one_journey(issuance_pg, pg_book):  # noqa: F811
+    from datetime import date, timedelta
+
+    from sqlalchemy import select
+
+    from core.domain.models import User
+    from modules.accounting import bank_import, service, supplier_expense_calendar
+    from modules.accounting import supplier_expense_payment_plans as payment_plans
+    from modules.accounting.expense_schemas import BudgetApprovalCommand
+    from modules.accounting.models import AccessGrant, Account, BankAccountMapping
+    from modules.procurement.models import PurchaseOrder
+    from modules.procurement.ownership import OrderRequestLink, PurchaseOwnership, source_snapshot
+    from modules.procurement.supplier_contracts import SupplierContract
+    from tests.accounting.test_additional_expense_sources import expense
+
+    api, factory = issuance_pg
+    org, policy_id = pg_book
+    root = f"/accounting/organizations/{org}"
+    today = supplier_expense_calendar.today()
+    planned_on = today + timedelta(days=2)
+    director = {"X-User": "tester", "X-User-Roles": "director", "X-Expected-Principal": "tester"}
+    preparer = {"X-User": "budget-preparer", "X-User-Roles": "accountant",
+                "X-Expected-Principal": "budget-preparer"}
+    api.headers.update(director)
+
+    async with factory.begin() as session:
+        cash = await session.scalar(select(Account).where(
+            Account.organization_id == org, Account.code == "51"))
+        mapping = BankAccountMapping(
+            organization_id=org, provider="r543-r951-bank", external_account="synthetic", currency="BYN",
+            version=1, ledger_account_id=cash.id, valid_from=date(2026, 1, 1), dimensions={},
+            evidence="Synthetic bank mapping", actor="tester",
+        )
+        contract = SupplierContract(
+            organization_id=org, supplier_id=1, number="carrier-contract", title="Synthetic supplier agreement",
+            signed_on=date(2026, 1, 1), evidence="Synthetic", created_by="tester", is_active=True,
+        )
+        session.add_all([
+            mapping,
+            contract,
+            User(username="tester", full_name="Synthetic director", role="director"),
+            User(username="budget-preparer", full_name="Synthetic accountant", role="accountant"),
+            AccessGrant(id=88, organization_id=org, subject="budget-preparer", role="accountant"),
+        ])
+        await session.flush()
+        mapping_id = mapping.id
+
+    catalog = await api.post(root + "/expense-catalog/commands",
+                             json=catalog_command().model_dump(mode="json"))
+    assert catalog.status_code == 200, catalog.text
+    article, empty_article = [row["id"] for row in catalog.json()["result"]["articles"][:2]]
+
+    cells = [None] * 12
+    cells[planned_on.month - 1] = "90.00"
+    empty_cells = cells.copy()
+    empty_cells[planned_on.month - 1] = "0.00"
+    draft = await api.post(root + "/expense-budgets/drafts", json=budget_command(
+        article, year=planned_on.year, basis="limit", lines=[
+            {"article_id": article, "months": cells},
+            {"article_id": empty_article, "months": empty_cells},
+        ],
+    ).model_dump(mode="json"))
+    assert draft.status_code == 200, draft.text
+    approval_command = BudgetApprovalCommand(
+        request_key=uuid4(), budget_id=draft.json()["result"]["id"], expected_revision=1,
+        evidence="Synthetic approved limit",
+    )
+    approved_limit = await api.post(root + "/expense-budgets/approve", json=approval_command.model_dump(mode="json"))
+    assert approved_limit.status_code == 200, approved_limit.text
+
+    saved = await api.post(f"/procurement/organizations/{org}/additional-expenses", json={
+        "key": "r543-r951-synthetic-expense",
+        "document": expense(
+            invoice_reference="R543-R951-SYNTH", supplier="supplier1", receipt_lines=[], expense_scope="period",
+            registration={"supplier_id": 1, "supplier_unp": "190000001", "contract_id": contract.id,
+                          "expense_article_id": article, "input_vat": "0.00"},
+        ),
+    })
+    assert saved.status_code == 201, saved.text
+    expense_path = root + f"/additional-expenses/{saved.json()['id']}"
+    posting = {
+        "allocation": {"expected_version": 1, "policy_id": policy_id, "posting_date": "2026-09-10",
+                       "capitalizable_amount_byn": "0.00", "excluded_amount_byn": "100.00",
+                       "classification_evidence": "Synthetic exact supplier payable"},
+        "accounts": {"settlement_account": "60", "excluded_costs": [{
+            "account": "90.4", "amount_byn": "100.00", "dimensions": {"expense_article_id": str(article)},
+        }]},
+    }
+    preview = await api.post(expense_path + "/posting-preview", json=posting)
+    assert preview.status_code == 200, preview.text
+    booked = await api.post(expense_path + "/confirm", json={
+        **posting, "request_key": str(uuid4()), "expected_basis_digest": preview.json()["basis_digest"],
+        "expected_digest": preview.json()["digest"],
+    })
+    assert booked.status_code == 201, booked.text
+    entry_id = booked.json()["entry_id"]
+
+    async def read_limit():
+        result = await api.get(root + "/procurement-limits", params={
+            "year": planned_on.year, "month": planned_on.month, "article_id": article, "requested": "75.00",
+        })
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    async def create_request(amount: str):
+        result = await api.post(f"/procurement/organizations/{org}/requests", json={
+            "request_key": str(uuid4()), "ownership_evidence": "Synthetic customer order allocation",
+            "document": {"supplier": "supplier1", "item": "Synthetic transport service", "qty": 1,
+                         "amount": amount},
+        })
+        assert result.status_code == 201, result.text
+        return result.json()["request_id"], root + f"/procurement-limits/requests/{result.json()['request_id']}"
+
+    def reserve_command(amount: str, **extra):
+        return {"action": "reserve", "request_key": str(uuid4()), "expected_revision": 0,
+                "expected_request_amount": amount, "currency": "BYN", "article_id": article,
+                "cash_on": planned_on.isoformat(), **extra}
+
+    request_id, request_path = await create_request("30.00")
+    reservation = reserve_command("30.00")
+    reserved = await api.post(request_path, json=reservation)
+    assert reserved.status_code == 200, reserved.text
+    assert (await read_limit())["available"] == "60.00"
+
+    _, exception_path = await create_request("75.00")
+    over_limit = await api.post(exception_path, json=reserve_command("75.00"))
+    assert over_limit.status_code == 409 and "директора" in over_limit.text
+    exception = reserve_command("75.00", expected_available="60.00", exception_reason="Synthetic urgent exception")
+    denied = await api.post(exception_path, headers=preparer, json=exception)
+    assert denied.status_code == 403, denied.text
+    approved_exception = await api.post(exception_path, json=exception)
+    assert approved_exception.status_code == 200, approved_exception.text
+    assert (approved_exception.json()["available_before"], approved_exception.json()["available_after"]) == (
+        "60.00", "-15.00",
+    )
+    released = await api.post(exception_path, json={
+        "action": "release", "request_key": str(uuid4()), "expected_revision": 1,
+        "reason": "Synthetic exception test complete",
+    })
+    assert released.status_code == 200, released.text
+
+    async with factory.begin() as session:
+        request_owner = await session.scalar(select(PurchaseOwnership).where(
+            PurchaseOwnership.organization_id == org, PurchaseOwnership.kind == "request",
+            PurchaseOwnership.source_id == request_id,
+        ))
+        assert request_owner is not None
+        order = PurchaseOrder(number="SYNTH-R543-ORDER", supplier="supplier1", supplier_id=1)
+        session.add(order)
+        await session.flush()
+        order_owner = PurchaseOwnership(
+            organization_id=org, kind="order", source_id=order.id,
+            snapshot=await source_snapshot(session, "order", order.id), evidence="Synthetic purchase order",
+            actor="tester",
+        )
+        session.add(order_owner)
+        await session.flush()
+        link = OrderRequestLink(
+            organization_id=org, order_ownership_id=order_owner.id, request_ownership_id=request_owner.id,
+            evidence="Synthetic request-to-order link", actor="tester",
+        )
+        session.add(link)
+        await session.flush()
+        link_id = link.id
+
+    statement = await api.post(root + "/bank-statement/sources", json={
+        "evidence": "Synthetic partial supplier payment",
+        "line": {"provider": "r543-r951-bank", "account_code": "synthetic", "external_id": "r543-r951-paid-60",
+                 "direction": "payment", "operation_date": today.isoformat(), "amount": "60.00",
+                 "currency": "BYN", "counterparty_name": "supplier1", "counterparty_identifier": "190000001",
+                 "purpose": "Synthetic partial payment for R543-R951-SYNTH", "source_kind": "file",
+                 "source_reference": "Synthetic bank statement"},
+    })
+    assert statement.status_code == 201, statement.text
+    source = statement.json()
+    payment = {
+        "request_key": str(uuid4()), "source_transaction_id": source["source_transaction_id"],
+        "source_digest": source["source_digest"], "policy_id": policy_id, "bank_account": "51",
+        "settlement_account": "60", "settlement_dimensions": {
+            "counterparty": "supplier1", "contract": "carrier-contract", "settlement_document": "R543-R951-SYNTH",
+        }, "posting_date": today.isoformat(), "cash_activity": "operating",
+        "explanation": "Synthetic partial payment of the supplier invoice",
+    }
+    async with factory.begin() as session:
+        proposal = await bank_import.prepare(session, org, bank_import.BankImportInput.model_validate(payment))
+        receipt = await bank_import.confirm(session, org, bank_import.BankImportConfirmInput.model_validate({
+            **payment, "basis_digest": proposal["basis_digest"], "digest": proposal["digest"],
+        }), "tester")
+        assert receipt.source_transaction_id == source["source_transaction_id"]
+
+    plan_path = root + f"/supplier-expense-calendar/{entry_id}/payment-plans"
+    created_plan = await api.post(plan_path, headers=preparer, json={
+        "request_key": str(uuid4()), "expected_revision": 0, "planned_on": planned_on.isoformat(),
+        "currency": "BYN", "amount": "20.00", "bank_mapping_id": mapping_id,
+    })
+    assert created_plan.status_code == 201, created_plan.text
+    plan_id = created_plan.json()["plan_id"]
+    approval_path = plan_path + f"/{plan_id}/approve"
+    approval = {
+        "request_key": str(uuid4()), "expected_revision": 1, "limit_byn": "20.00",
+        "procurement_reserve": {"order_link_id": link_id, "reservation_revision": 1,
+                                "evidence": "Synthetic order payment"},
+    }
+    handed = await api.post(approval_path, headers=director, json=approval)
+    assert handed.status_code == 200, handed.text
+    handoff = handed.json()["procurement_reserve"]
+    assert handoff["amount"] == "20.00"
+    assert (await api.post(approval_path, headers=director, json=approval)).json() == handed.json()
+    request_after_handoff = await api.get(request_path)
+    assert request_after_handoff.status_code == 200, request_after_handoff.text
+    assert request_after_handoff.json()["active_handoffs"] == [handoff]
+    limit_after_handoff = await read_limit()
+    assert limit_after_handoff["request_reservations"][0]["remaining_amount"] == "10.00"
+
+    cancelled = await api.post(plan_path + f"/{plan_id}/cancel", headers=preparer, json={
+        "request_key": str(uuid4()), "expected_revision": 2, "reason": "Synthetic plan cancellation",
+    })
+    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled", cancelled.text
+    restored_request = await api.get(request_path)
+    assert restored_request.status_code == 200, restored_request.text
+    assert restored_request.json()["untransferred_amount"] == "30.00"
+    assert restored_request.json()["active_handoffs"] == []
+
+    invalid_plan = payment_plans.PlanInput(
+        request_key=uuid4(), expected_revision=0, planned_on=planned_on, currency="BYN", amount="41.00",
+        bank_mapping_id=mapping_id,
+    )
+    with pytest.raises(service.AccountingError, match="plans exceed the open payable"):
+        async with factory.begin() as session:
+            await payment_plans.record(session, org, entry_id, None, invalid_plan, "planned", "budget-preparer")
+
+    exact_plan = await api.post(plan_path, headers=preparer, json={
+        "request_key": str(uuid4()), "expected_revision": 0, "planned_on": planned_on.isoformat(),
+        "currency": "BYN", "amount": "40.00", "bank_mapping_id": mapping_id,
+    })
+    assert exact_plan.status_code == 201, exact_plan.text
+    exact_id = exact_plan.json()["plan_id"]
+    exact_approval = {"request_key": str(uuid4()), "expected_revision": 1, "limit_byn": "40.00"}
+    approved = await api.post(plan_path + f"/{exact_id}/approve", headers=director, json=exact_approval)
+    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
+
+    calendar = await api.get(root + "/supplier-expense-calendar/payment-plans", params={
+        "as_of": today.isoformat(),
+    })
+    assert calendar.status_code == 200, calendar.text
+    snapshot = calendar.json()
+    [payable] = [row for row in snapshot["payables"] if row["source"] and row["source"]["entry_id"] == entry_id]
+    assert payable["outstanding"] == "40.00"
+    assert {row["plan_id"]: row["status"] for row in snapshot["payment_plans"]} == {
+        plan_id: "cancelled", exact_id: "approved",
+    }
+    [visible_plan] = [row for row in snapshot["payment_plans"] if row["plan_id"] == exact_id]
+    assert (visible_plan["status"], visible_plan["amount"], visible_plan["expense_entry_id"]) == (
+        "approved", "40.00", entry_id,
+    )
+
+    actual_period = (today.year, today.month)
+    planned_period = (planned_on.year, planned_on.month)
+    expected_periods = (
+        {actual_period: ("-60.00", "-40.00", "-100.00", [receipt.entry_id], [exact_id])}
+        if actual_period == planned_period else {
+            actual_period: ("-60.00", "0.00", "-60.00", [receipt.entry_id], []),
+            planned_period: ("0.00", "-40.00", "-40.00", [], [exact_id]),
+        }
+    )
+    for (year, month), (actual, planned, forecast, entries, plans) in expected_periods.items():
+        bdds = await api.get(root + "/expense-budgets/analysis", params={
+            "year": year, "month": month, "currency": "BYN", "basis": "bdds",
+        })
+        assert bdds.status_code == 200, bdds.text
+        cashflow = bdds.json()["cashflow"]
+        assert cashflow["actual"]["outflow"] == actual
+        assert cashflow["approved_supplier_outflow"] == planned
+        assert cashflow["forecast"]["outflow"] == forecast
+        assert cashflow["registered_future"]["outflow"] == "0.00"
+        assert [row["entry_id"] for row in cashflow["actual_sources"]] == entries
+        assert [row["plan_id"] for row in cashflow["approved_supplier_sources"]] == plans
