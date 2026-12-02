@@ -24,7 +24,7 @@ it("requires an applied organization, exposes the exact balance equation, and dr
   const fetchMock = vi.fn().mockImplementation((url: string) => {
     if (url === "/api/accounting/organizations") return Promise.resolve({ ok: true, json: async () => [{ id: 7, name: "Компания A", unp: "111" }] });
     if (url.includes("/reports?")) return Promise.resolve({ ok: true, json: async () => report });
-    if (url.endsWith("/entries/9")) return Promise.resolve({ ok: true, json: async () => ({ id: 9, source: "opening; line", operation: "opening_import", posting_date: "2026-09-01", explanation: "Синтетический ввод остатков", lines: [{ id: 10, account_code: "51", account_title: "Банк", side: "debit", amount: "15.00", currency: "USD" }] }) });
+    if (url.endsWith("/entries/9")) return Promise.resolve({ ok: true, json: async () => ({ id: 9, organization_id: 7, source: "opening; line", operation: "opening_import", posting_date: "2026-09-01", explanation: "Синтетический ввод остатков", lines: [{ id: 10, account_code: "51", account_title: "Банк", side: "debit", amount: "15.00", currency: "BYN" }] }) });
     throw new Error(url);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -48,7 +48,7 @@ it("requires an applied organization, exposes the exact balance equation, and dr
   expect(screen.getByText("15.00 BYN · валюта позиции: USD (переоценка; валюта строки: BYN)")).toBeInTheDocument();
   fireEvent.click(screen.getAllByRole("button", { name: "Открыть" })[0]);
   expect(await screen.findByText("Синтетический ввод остатков")).toBeInTheDocument();
-  expect(screen.getByText(/15.00 BYN · валюта строки: USD/)).toBeInTheDocument();
+  expect(screen.getByRole("listitem", { current: true })).toHaveTextContent("Строка отчёта № 10 · 51 · Банк: Дебет 15.00 BYN");
   expect(fetchMock).toHaveBeenCalledWith("/api/accounting/organizations/7/entries/9", { cache: "no-store" });
 });
 

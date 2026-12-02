@@ -3,6 +3,7 @@
 import { useInstanceOrganization,withInstanceOrganization } from "@/components/instance-organization-gate";
 
 import { businessDate } from "@/lib/business-date";
+import { checkedReportEntry,focusReportLine,type ReportEntryDetail } from "@/lib/finance-ledger-entry";
 
 import { useEffect,useRef,useState } from "react";
 
@@ -23,10 +24,6 @@ type ReviewItem = { code: string; count: number; message: string };
 type Report = {
   organization_id: number; from: string; to: string; status: string; pending_documents: number;
   review_items?: ReviewItem[]; balance: Balance; balance_movements: Movement[];
-};
-type EntryDetail = {
-  id: number; source: string; operation: string; posting_date: string; explanation: string;
-  lines: { id: number; account_code: string; account_title: string; side: "debit" | "credit"; amount: string; currency: string }[];
 };
 
 const categoryLabels: Record<Category, string> = {
@@ -85,16 +82,6 @@ function checkedReport(value: unknown, applied: Applied): Report {
   return report as Report;
 }
 
-function checkedEntry(value: unknown, expectedId: number): EntryDetail {
-  const entry = value as Partial<EntryDetail>;
-  if (!entry || entry.id !== expectedId || typeof entry.source !== "string" || typeof entry.operation !== "string"
-    || typeof entry.posting_date !== "string" || typeof entry.explanation !== "string" || !Array.isArray(entry.lines)
-    || !entry.lines.every(line => line && Number.isSafeInteger(line.id) && typeof line.account_code === "string"
-      && typeof line.account_title === "string" && typeof line.amount === "string" && typeof line.currency === "string"
-      && (line.side === "debit" || line.side === "credit"))) throw new Error("Неверный формат операции.");
-  return entry as EntryDetail;
-}
-
  function FinanceLedgerBalanceWorkspace() {
   const now = today();
   const [organizations, setOrganizations] = useState<Organization[]>([]);
@@ -104,7 +91,7 @@ function checkedEntry(value: unknown, expectedId: number): EntryDetail {
   const [applied, setApplied] = useState<Applied | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState("");
-  const [detail, setDetail] = useState<EntryDetail | null>(null);
+  const [detail, setDetail] = useState<ReportEntryDetail | null>(null);
   const [detailError, setDetailError] = useState("");
   const request = useRef(0);
   const detailRequest = useRef(0);
@@ -145,7 +132,7 @@ function checkedEntry(value: unknown, expectedId: number): EntryDetail {
       const response = await fetch(`/api/accounting/organizations/${encodeURIComponent(applied.org)}/entries/${row.entry_id}`, { cache: "no-store" });
       const body: unknown = await response.json();
       if (!response.ok) throw new Error(errorText(body, "Не удалось загрузить операцию."));
-      const entry = checkedEntry(body, row.entry_id);
+      const entry = checkedReportEntry(body, applied.org, row);
       if (detailRequest.current === token) setDetail(entry);
     } catch (reason) {
       if (detailRequest.current === token) setDetailError(reason instanceof Error ? reason.message : "Не удалось загрузить операцию.");
@@ -183,7 +170,11 @@ function checkedEntry(value: unknown, expectedId: number): EntryDetail {
       <div className={`rounded-lg border p-3 text-sm ${balanced ? "border-emerald-200 bg-emerald-50" : "border-red-200 bg-red-50 text-red-700"}`}><p>Уравнение: {balance.assets} = {balance.liabilities} + {balance.equity} + {balance.current_result} + {balance.difference} BYN</p><p role={balanced ? "status" : "alert"}>{balanced ? "Расхождений баланса нет." : `Расхождение баланса: ${balance.difference} BYN. Требуется проверка.`}</p></div>
       <div className="overflow-x-auto"><table className="min-w-full text-left text-sm"><caption className="mb-2 text-left font-semibold text-ink">Строки, вошедшие в баланс</caption><thead className="border-b border-line text-muted"><tr><th>Период</th><th>Категория</th><th>Дата</th><th>Источник</th><th>Счёт</th><th>Сторона</th><th>Сумма</th><th>Аналитика</th><th>Операция</th></tr></thead><tbody>{report.balance_movements.map(row => <tr key={row.line_id} className="border-b border-line"><td>{row.period_bucket === "opening" ? "Остаток на начало" : "Движение периода"}</td><td>{categoryLabels[row.category]}</td><td>{row.date}</td><td>{row.source} · №{row.entry_id}</td><td>{row.account} · {row.title}</td><td>{row.side === "debit" ? "Дебет" : "Кредит"}</td><td>{movementAmount(row)}</td><td>{Object.entries(row.dimensions).map(([key, value]) => `${key}: ${value}`).join(", ") || "—"}</td><td><Button size="sm" variant="ghost" onClick={() => void openEntry(row)}>Открыть</Button></td></tr>)}</tbody></table>{!report.balance_movements.length && <p className="py-3 text-sm text-muted">До конца выбранного периода нет балансовых строк.</p>}</div>
       {detailError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{detailError}</p>}
-      {detail && <div className="rounded-lg border border-line p-3 text-sm"><h3 className="font-semibold text-ink">Операция № {detail.id}</h3><p className="text-muted">{detail.posting_date} · {detail.source} · {detail.operation}</p><p className="mt-1">{detail.explanation}</p><ul className="mt-2 list-disc pl-5">{detail.lines.map(line => <li key={line.id}>{line.account_code} · {line.account_title}: {line.side === "debit" ? "Дебет" : "Кредит"} {line.amount} BYN{line.currency !== "BYN" ? ` · валюта строки: ${line.currency}` : ""}</li>)}</ul></div>}
+      {detail && <div className="rounded-lg border border-line p-3 text-sm"><h3 className="font-semibold text-ink">Операция № {detail.id}</h3><p className="text-muted">{detail.posting_date} · {detail.source} · {detail.operation}</p><p className="mt-1">{detail.explanation}</p><ul className="mt-2 list-disc pl-5">{detail.lines.map(line => <li key={line.id}
+        aria-current={line.id === detail.reportLineId || undefined}
+        tabIndex={line.id === detail.reportLineId ? -1 : undefined} ref={line.id === detail.reportLineId ? focusReportLine : undefined}>
+        {line.id === detail.reportLineId && <strong>Строка отчёта № {line.id} · </strong>}{line.account_code} · {line.account_title}: {line.side === "debit" ? "Дебет" : "Кредит"} {line.amount} BYN{line.currency !== "BYN" ? ` · валюта строки: ${line.currency}` : ""}
+      </li>)}</ul></div>}
     </div>}
   </section>;
 }

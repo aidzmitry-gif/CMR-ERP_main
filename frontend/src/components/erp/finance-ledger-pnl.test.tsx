@@ -10,7 +10,7 @@ import { FinanceLedgerPnl,pnlCsv } from "./finance-ledger-pnl";
 
 const report = { organization_id: 7, from: "2026-09-01", to: "2026-09-30", status: "preliminary", pending_documents: 2,
   review_items: [{ code: "check", count: 1, message: "Нужна проверка" }], pnl: { income: "20.00", expenses: "3.33", profit: "16.67" },
-  pnl_movements: [{ entry_id: 11, source: "sale; one", date: "2026-09-04", account: "90.1", title: "Доход", line_id: 21, currency: "USD", side: "credit" as const, amount: "20.00", dimensions: { note: "a\"b\nc" }, category: "income" as const }, { entry_id: 11, source: "sale", date: "2026-09-04", account: "90.4", title: "Расход", line_id: 22, currency: "BYN", side: "debit" as const, amount: "3.33", dimensions: {}, category: "expense" as const }] };
+  pnl_movements: [{ entry_id: 11, source: "sale; one", date: "2026-09-04", account: "90.1", title: "Доход", line_id: 21, currency: "USD", side: "credit" as const, amount: "20.00", dimensions: { note: "a\"b\nc" }, category: "income" as const }, { entry_id: 11, source: "sale; one", date: "2026-09-04", account: "90.4", title: "Расход", line_id: 22, currency: "BYN", side: "debit" as const, amount: "3.33", dimensions: {}, category: "expense" as const }] };
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -18,7 +18,13 @@ it("requires explicit organization and displays only the applied accounting repo
   const fetchMock = vi.fn().mockImplementation((url: string) => {
     if (url === "/api/accounting/organizations") return Promise.resolve({ ok: true, json: async () => [{ id: 7, name: "Компания A", unp: "111" }] });
     if (url.includes("/reports?")) return Promise.resolve({ ok: true, json: async () => report });
-    if (url.endsWith("/entries/11")) return Promise.resolve({ ok: true, json: async () => ({ id: 11, source: "sale; one", operation: "sale", explanation: "Синтетическая операция", posting_date: "2026-09-04", lines: [] }) });
+    if (url.endsWith("/entries/11")) return Promise.resolve({ ok: true, json: async () => ({
+      id: 11, organization_id: 7, source: "sale; one", operation: "sale", explanation: "Синтетическая операция", posting_date: "2026-09-04",
+      lines: [
+        { id: 21, account_code: "90.1", account_title: "Доход", side: "credit", amount: "20.00", currency: "USD" },
+        { id: 22, account_code: "90.4", account_title: "Расход", side: "debit", amount: "3.33", currency: "BYN" },
+      ],
+    }) });
     throw new Error(url);
   });
   vi.stubGlobal("fetch", fetchMock);
@@ -32,12 +38,17 @@ it("requires explicit organization and displays only the applied accounting repo
   fireEvent.change(screen.getByLabelText("Конец периода P&L"), { target: { value: "2026-09-30" } });
   fireEvent.click(screen.getByRole("button", { name: "Применить" }));
   await screen.findByText("16.67 BYN");
-  expect(screen.getByText("sale; one · №11")).toBeInTheDocument();
+  expect(screen.getAllByText("sale; one · №11")).toHaveLength(2);
   fireEvent.click(screen.getAllByRole("button", { name: "Открыть" })[0]);
   expect(await screen.findByText("Синтетическая операция")).toBeInTheDocument();
   expect(screen.getByText("20.00 BYN · валюта строки: USD")).toBeInTheDocument();
   expect(screen.queryByText("20.00 USD")).not.toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledWith("/api/accounting/organizations/7/entries/11", { cache: "no-store" });
+  expect(screen.getByRole("listitem", { current: true })).toHaveTextContent("Строка отчёта № 21");
+  fireEvent.click(screen.getAllByRole("button", { name: "Открыть" })[1]);
+  const selected = await screen.findByRole("listitem", { current: true });
+  expect(selected).toHaveTextContent("Строка отчёта № 22 · 90.4 · Расход: Дебет 3.33 BYN");
+  expect(selected).toHaveFocus();
 });
 
 it("keeps the latest organization and date response when requests resolve out of order", async () => {

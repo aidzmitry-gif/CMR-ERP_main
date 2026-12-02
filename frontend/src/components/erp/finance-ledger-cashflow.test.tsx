@@ -14,7 +14,7 @@ it("uses an explicit applied snapshot, entry API, and review", async () => {
   const fetchMock = vi.fn().mockImplementation((url: string) => {
     if (url === "/api/accounting/organizations") return Promise.resolve({ ok: true, json: async () => [{ id: 7, name: "A", unp: "1" }] });
     if (url.includes("/reports?")) return Promise.resolve({ ok: true, json: async () => report });
-    if (url.endsWith("/entries/9")) return Promise.resolve({ ok: true, json: async () => ({ id: 9, source: "bank; line", operation: "bank_settlement", posting_date: "2026-09-04", explanation: "Синтетическая выписка", lines: [{ id: 10, account_code: "51", account_title: "Банк", side: "debit", amount: "100.00", currency: "BYN" }] }) });
+    if (url.endsWith("/entries/9")) return Promise.resolve({ ok: true, json: async () => ({ id: 9, organization_id: 7, source: "bank; line", operation: "bank_settlement", posting_date: "2026-09-04", explanation: "Синтетическая выписка", lines: [{ id: 10, account_code: "51", account_title: "Банк", side: "debit", amount: "100.00", currency: "BYN" }] }) });
     throw new Error(url);
   });
   vi.stubGlobal("fetch", fetchMock); render(<FinanceLedgerCashflow />);
@@ -25,6 +25,9 @@ it("uses an explicit applied snapshot, entry API, and review", async () => {
   expect(screen.getByText("100.00 BYN · валюта позиции: USD (переоценка; валюта строки: BYN)")).toBeInTheDocument();
   expect(screen.queryByText("100.00 USD")).not.toBeInTheDocument();
   expect(fetchMock).toHaveBeenCalledWith("/api/accounting/organizations/7/entries/9", { cache: "no-store" });
+  const selected = screen.getByRole("listitem", { current: true });
+  expect(selected).toHaveTextContent("Строка отчёта № 10 · 51 · Банк: Дебет 100.00 BYN");
+  expect(selected).toHaveFocus();
 });
 
 it("keeps the latest response and exports escaped snapshot", async () => {
