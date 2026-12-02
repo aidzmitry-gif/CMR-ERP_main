@@ -3,10 +3,12 @@ from copy import deepcopy
 from datetime import date
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
 
 from modules.accounting import (
+    onec_historical_chart,
     onec_ledger_intake,
     onec_ledger_replay,
     opening_import,
@@ -24,6 +26,8 @@ from modules.accounting.models import (
     Policy,
 )
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
+from modules.accounting.schemas import AccountInput, LineInput
+from scripts.verify_onec_ledger_import import register_cutover_chart
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
 
@@ -44,7 +48,8 @@ def workbook():
     book = {
         "ledger": [extra, closing],
         "accountMetaByRef": {
-            "source-inventory": {"Code": "41.ДР ", "Ref_Key": "source-inventory", "OffBalance": False},
+            "source-inventory": {"Code": "41.ДР ", "Ref_Key": "source-inventory", "OffBalance": False,
+                                 "Валютный": False, "Количественный": False},
             "source-cost": {"Code": "90.04.1", "Ref_Key": "source-cost", "OffBalance": False},
         },
         "monthDrCr": [["2026-07", side, "onBalance", 286] for side in ("Dr", "Cr")],
@@ -135,7 +140,7 @@ async def seed_destination_chart(session, org_id, start):
         normative_reference="Training", normative_verified=True, approved_by="tester",
     )
     session.add(policy)
-    for code, category in (("41.ДР ", "asset"), ("90.04.1", "expense"), ("84", "equity")):
+    for code, category in (("90.04.1", "expense"), ("84", "equity")):
         session.add(Account(
             organization_id=org_id, code=code, valid_from=start, title=code, category=category,
             cash=False, currency_tracking=False, quantity_tracking=False,
@@ -143,6 +148,15 @@ async def seed_destination_chart(session, org_id, start):
         ))
     await session.flush()
     return policy.id
+
+
+def historical_chart(package):
+    return {"source_digest": checksum(package), "accounts": [{
+        "source_ref": "source-inventory", "code": "41.ДР ", "title": "Synthetic historical inventory",
+        "category": "asset", "valid_from": package["opening"]["cutover"], "cash": False,
+        "currency_tracking": False, "quantity_tracking": False, "required_dimensions": [],
+        "normative_ref": "Reviewed source chart for the test",
+    }]}
 
 
 async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, ledger_package):  # noqa: F811
@@ -182,6 +196,7 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, le
     start = date.fromisoformat(first["cutover"])
     async with pg_factory.begin() as session:
         await seed_destination_chart(session, org_id, start)
+        await onec_historical_chart.register(session, org_id, package, digest, historical_chart(package))
     async with pg_factory.begin() as session:
         session.info["accounting_read_only_snapshot"] = True
         with pytest.raises(service.AccountingError, match="requires repeatable read"):
@@ -227,6 +242,36 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
         await session.flush()
         org_id = org.id
         policy_id = await seed_destination_chart(session, org_id, start)
+
+    chart = historical_chart(package)
+    version, = chart["accounts"]
+    with pytest.raises(ValidationError, match="code"):
+        AccountInput.model_validate({key: value for key, value in version.items() if key != "source_ref"})
+    with pytest.raises(ValidationError, match="account"):
+        LineInput(account=version["code"], side="debit", amount="1.00")
+    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", pg_factory.kw["bind"].url.render_as_string(hide_password=False))
+    with pytest.raises(service.AccountingError, match="другого пакета"):
+        await register_cutover_chart(org_id, package, {**chart, "source_digest": "0" * 64})
+    trimmed = {**chart, "accounts": [{**version, "code": version["code"].rstrip()}]}
+    with pytest.raises(service.AccountingError, match="отличается от проверенного источника"):
+        await register_cutover_chart(org_id, package, trimmed)
+    ordinary = {**chart, "accounts": [{**version, "code": "90.04.1", "source_ref": "source-cost"}]}
+    with pytest.raises(service.AccountingError, match="Цифровые счета"):
+        await register_cutover_chart(org_id, package, ordinary)
+    ordinary["accounts"][0]["code"] += " "
+    with pytest.raises(service.AccountingError, match="Цифровые счета"):
+        await register_cutover_chart(org_id, package, ordinary)
+    wrong_tracking = {**chart, "accounts": [{**version, "quantity_tracking": True}]}
+    with pytest.raises(service.AccountingError, match="количественный учёт"):
+        await register_cutover_chart(org_id, package, wrong_tracking)
+    registered, chart_retry = await asyncio.gather(
+        register_cutover_chart(org_id, package, chart), register_cutover_chart(org_id, package, chart),
+    )
+    assert registered == chart_retry
+    version_id = registered["account_ids"][version["source_ref"]]
+    changed = {**chart, "accounts": [{**version, "title": "Changed account title"}]}
+    with pytest.raises(service.AccountingError, match="Действующая версия"):
+        await register_cutover_chart(org_id, package, changed)
 
     async def preview():
         async with pg_factory.begin() as session:
@@ -276,6 +321,7 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
     assert first == retry
     assert first["opening_receipt_id"] == opening["receipt_id"]
     assert (first["entries"], first["lines"], first["opening_lines"]) == (2, 4, 2)
+    assert await register_cutover_chart(org_id, package, chart) == registered
 
     revised = deepcopy(package)
     revised["book"]["scope"]["source_revision"] = "re-exported"
@@ -289,6 +335,14 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
         assert await session.scalar(select(func.count()).select_from(Entry)) == 3
         assert await session.scalar(select(func.count()).select_from(Line)) == 6
         assert await session.scalar(select(func.count()).select_from(OpeningImportReceipt)) == 1
+        account = await session.get(Account, version_id)
+        assert account is not None and account.code == version["code"]
+        historical_lines = (await session.scalars(select(Line).where(Line.account_id == version_id))).all()
+        assert len(historical_lines) == 2 and all(
+            item.account_code == version["code"] and item.dimensions["onec_account"] == version["source_ref"]
+            for item in historical_lines
+        )
+        assert await session.scalar(select(func.count(Audit.id)).where(Audit.action == onec_historical_chart.ACTION)) == 1
         receipts = (await session.execute(select(Audit.action, func.count()).where(Audit.action.in_(actions))
                                           .group_by(Audit.action))).all()
         assert dict(receipts) == dict.fromkeys(actions, 1)

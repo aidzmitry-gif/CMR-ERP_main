@@ -35,7 +35,8 @@ def exact(value):
 Money = Annotated[Decimal, BeforeValidator(exact), Field(ge=0, max_digits=20, decimal_places=2)]
 StatutoryRate = Annotated[Decimal, BeforeValidator(exact), Field(ge=0, max_digits=24, decimal_places=12)]
 Quantity = Annotated[Decimal, BeforeValidator(exact), Field(gt=0, max_digits=24, decimal_places=6)]
-Code = Annotated[str, Field(min_length=1, max_length=32, pattern=r"^[0-9]+(?:\.[0-9]+)*$")]
+ACCOUNT_CODE_PATTERN = r"^[0-9]+(?:\.[0-9]+)*$"
+Code = Annotated[str, Field(min_length=1, max_length=32, pattern=ACCOUNT_CODE_PATTERN)]
 
 
 class Input(BaseModel):

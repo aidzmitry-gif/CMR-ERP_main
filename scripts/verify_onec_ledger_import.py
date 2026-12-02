@@ -107,6 +107,23 @@ async def apply_cutover(organization, package, currencies, plan_sha256):
         await engine.dispose()
 
 
+async def register_cutover_chart(organization, package, chart):
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from modules.accounting.closing_commands import checksum
+    from modules.accounting.onec_historical_chart import register
+
+    engine = create_async_engine(_postgres_target("ONEC_CUTOVER_DB_URL"), hide_parameters=True)
+    try:
+        async with async_sessionmaker(engine).begin() as session:
+            return await register(session, organization, package, checksum(package), chart)
+    except SQLAlchemyError as error:
+        raise ValueError("Historical chart registration was not confirmed") from error
+    finally:
+        await engine.dispose()
+
+
 async def close_cutover(organization, package, quarter, receipt_id, plan_sha256, *, vat, cash, trial):
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -145,8 +162,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stage-org", type=int, help="Record the verified source in the marked rehearsal database")
     mode.add_argument("--preview-org", type=int, help="Check the book in ONEC_PREFLIGHT_DB_URL without updating it")
+    mode.add_argument("--register-chart-org", type=int, help="Register reviewed source account versions before cutover")
     mode.add_argument("--apply-org", type=int, help="Book a reviewed cutover in ONEC_CUTOVER_DB_URL")
     mode.add_argument("--finalize-org", type=int, help="Reconcile and close an already booked cutover in ONEC_CUTOVER_DB_URL")
+    parser.add_argument("--historical-chart", type=Path, help="Reviewed account versions bound to the exact source digest")
+    parser.add_argument("--historical-chart-sha256")
     parser.add_argument("--source-receipt-id", type=int, help="Receipt of the booked cutover")
     parser.add_argument("--plan-sha256", help="Exact plan_sha256 from the read-only preview after opening balances")
     parser.add_argument("--rehearsal-currencies", "--currencies", type=Path, help="Verified 1C reference-to-ISO map")
@@ -163,13 +183,17 @@ def main():
         parser.error("--replay and --replay-sha256 are required together")
     if bool(args.opening) != bool(args.opening_sha256):
         parser.error("--opening and --opening-sha256 are required together")
-    organization = next((value for value in (args.preview_org, args.apply_org, args.finalize_org, args.stage_org)
-                         if value is not None), None)
+    organization = next((value for value in (
+        args.preview_org, args.apply_org, args.finalize_org, args.stage_org, args.register_chart_org,
+    ) if value is not None), None)
     if organization is not None and (organization < 1 or args.opening is None or args.replay is not None):
         parser.error("The destination modes require a positive organization ID and --opening")
+    registering_chart = args.register_chart_org is not None
+    if bool(args.historical_chart) != registering_chart or bool(args.historical_chart_sha256) != registering_chart:
+        parser.error("--register-chart-org requires --historical-chart and its SHA-256")
     if (bool(args.rehearsal_currencies) != bool(args.rehearsal_currencies_sha256)
-            or (args.rehearsal_currencies is not None and organization is None)):
-        parser.error("--currencies requires its SHA-256 and an organization")
+            or (args.rehearsal_currencies is not None and (organization is None or registering_chart))):
+        parser.error("--currencies requires its SHA-256 and an organization using a ledger mode")
     if (args.preview_org is not None or args.apply_org is not None) and args.rehearsal_currencies is None:
         parser.error("--preview-org and --apply-org require --currencies")
     if bool(args.plan_sha256) != (args.apply_org is not None or args.finalize_org is not None):
@@ -201,6 +225,14 @@ def main():
             raise ValueError("Opening balances and ledger represent different organizations")
         if organization is None:
             result = review(book["source"], certificate, replay, opening=opening)
+        elif registering_chart:
+            if sys.platform == "win32":
+                asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+            chart = load_verified(args.historical_chart, args.historical_chart_sha256)
+            result = asyncio.run(register_cutover_chart(
+                organization, {"book": book, "closing": certificate, "opening": opening}, chart,
+            ))
+            result["accounts"] = len(result.pop("account_ids"))
         elif args.preview_org is not None or args.apply_org is not None:
             if sys.platform == "win32":
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
