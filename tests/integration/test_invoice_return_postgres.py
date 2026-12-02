@@ -71,7 +71,7 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
 
     _actor(api, world, "wms")
     endpoint, issue = await _one_native_partial(api, world)
-    response = await api.post(endpoint, json={**issue, "operation_date": today})
+    response = await api.post(endpoint, json=issue)
     assert response.status_code == 201, response.text
     act = response.json()
     await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE])
@@ -244,7 +244,7 @@ async def _r998_prepare(api, factory):
     acts = []
     for _ in range(2):
         endpoint, issue = await _one_native_partial(api, world)
-        issued = await api.post(endpoint, json={**issue, "operation_date": today.isoformat()})
+        issued = await api.post(endpoint, json=issue)
         assert issued.status_code == 201, issued.text
         acts.append(issued.json())
         await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE])
