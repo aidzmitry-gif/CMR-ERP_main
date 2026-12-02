@@ -16,9 +16,12 @@ from modules.accounting.onec_ledger_source import review  # noqa: E402
 
 
 def load_verified(path, expected_digest):
-    contents = path.read_bytes()
+    return parse_verified_json(path.read_bytes(), expected_digest, source=path.name)
+
+
+def parse_verified_json(contents, expected_digest, *, source):
     if hashlib.sha256(contents).hexdigest() != expected_digest:
-        raise ValueError(f"Incorrect SHA-256 for {path.name}")
+        raise ValueError(f"Incorrect SHA-256 for {source}")
     return json.loads(contents)
 
 

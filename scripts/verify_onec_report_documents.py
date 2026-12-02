@@ -16,7 +16,11 @@ if str(ROOT) not in sys.path:
 
 from modules.accounting import onec_report_documents, service  # noqa: E402
 from modules.accounting.closing_commands import checksum  # noqa: E402
-from scripts.verify_onec_ledger_import import _postgres_target, load_verified  # noqa: E402
+from scripts.verify_onec_ledger_import import (  # noqa: E402
+    _postgres_target,
+    load_verified,
+    parse_verified_json,
+)
 
 
 async def verify_target(org, quarter, receipt_id, digest, headers, *, record=False):
@@ -38,14 +42,17 @@ def main():
     parser.add_argument("--receipt", type=int, required=True)
     parser.add_argument("--report-digest", required=True)
     parser.add_argument("--headers", type=Path, required=True,
-                        help="Reviewed JSON envelope containing book_digest, organization_ref and 1C headers")
+                        help="Reviewed JSON envelope, or - to read the exact bytes from standard input")
     parser.add_argument("--headers-sha256", required=True)
     parser.add_argument("--record", action="store_true", help="Record the complete verification on the selected copy")
     args = parser.parse_args()
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     try:
-        headers = load_verified(args.headers, args.headers_sha256)
+        if args.headers == Path("-"):
+            headers = parse_verified_json(sys.stdin.buffer.read(), args.headers_sha256, source="standard input")
+        else:
+            headers = load_verified(args.headers, args.headers_sha256)
         result = asyncio.run(verify_target(args.org, args.quarter, args.receipt, args.report_digest, headers, record=args.record))
     except (OSError, KeyError, TypeError, ValueError, SQLAlchemyError, service.AccountingError) as error:
         parser.exit(1, f"Report-to-archive verification rejected: {type(error).__name__}\n")
