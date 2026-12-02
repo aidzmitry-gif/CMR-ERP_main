@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import date, datetime
 from hashlib import sha256
@@ -13,6 +14,7 @@ from modules.accounting import (
     onec_ledger_close,
     onec_ledger_intake,
     onec_ledger_replay,
+    onec_report_documents,
     onec_vat_rehearsal,
     service,
 )
@@ -30,7 +32,6 @@ from modules.accounting.models import (
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS
-from scripts.verify_onec_report_documents import verify_document_revisions
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
@@ -254,6 +255,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert sources.json()["total"] == 1
         row, = sources.json()["rows"]
         assert row["group"] == group and row["cents"] == 100
+        assert row["has_archived_document"] is False
         posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
         assert posting.status_code == 200 and row["posting_source"] == posting.json()["source"]
         assert row["line_id"] in {line["id"] for line in posting.json()["lines"]}
@@ -273,7 +275,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                     "source_sha256": sha256(raw.encode()).hexdigest(), "source_scope": BOUND,
                     "status": "HELD_SOURCE_ONLY", "holds": sorted(REQUIRED_HOLDS)}
 
-        first_revision = revision(header)
+        first_revision = revision({**header, "Number": "Archived document", "PrivateField": "never expose"})
         archive_scope = {"actor": "historical-reviewer", "entity_scopes": {entity: BOUND},
                          "organization_sha256": sha256(org_ref.encode()).hexdigest(),
                          "period_start": datetime(2026, 7, 1), "period_end": datetime(2026, 10, 1)}
@@ -288,19 +290,55 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             updated = revision({**header, "DataVersion": "current-v2", "Number": "Changed after cutover"})
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [updated], **archive_scope,
                                    expected_previous={(entity, guid): first_revision["source_sha256"]}))
-            found = await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence)
-            assert found["complete"] and found["summary"] == {kind: {"matched": 1}}
-            binding, = found["bindings"]
-            assert binding["entry_id"] == row["entry_id"] and binding["line_id"] == row["line_id"]
-            assert binding["edition"] == {"namespace": "cutover-archive", "revision_no": 1,
-                                          "source_sha256": first_revision["source_sha256"], "data_version": "cutover-v1"}
+
+        async def record():
+            async with factory.begin() as session:
+                return await onec_report_documents.record_document_revisions(
+                    session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence,
+                )
+
+        found, repeated = await asyncio.gather(record(), record())
+        assert found == repeated and found["complete"] and found["summary"] == {kind: {"matched": 1}}
+        binding, = found["bindings"]
+        assert binding["entry_id"] == row["entry_id"] and binding["line_id"] == row["line_id"]
+        assert binding["edition"] == {"namespace": "cutover-archive", "revision_no": 1,
+                                      "source_sha256": first_revision["source_sha256"], "data_version": "cutover-v1"}
+        async with factory.begin() as session:
             with pytest.raises(service.AccountingError, match="другому пакету"):
-                await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"],
-                                                {**evidence, "book_digest": "0" * 64})
+                await onec_report_documents.verify_document_revisions(
+                    session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], {**evidence, "book_digest": "0" * 64},
+                )
+            with pytest.raises(service.AccountingError, match="другому пакету"):
+                await onec_report_documents.record_document_revisions(
+                    session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], {**evidence, "book_digest": "0" * 64},
+                )
             await session.run_sync(lambda sync: stage_documents(sync, "second-archive", [first_revision], **archive_scope))
-            ambiguous = await verify_document_revisions(session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence)
+            ambiguous = await onec_report_documents.verify_document_revisions(
+                session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence,
+            )
             assert not ambiguous["complete"] and ambiguous["summary"] == {kind: {"ambiguous_edition": 1}}
             assert not ambiguous["bindings"]
+            assert await onec_report_documents.record_document_revisions(
+                session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence,
+            ) == found
+            assert await session.scalar(select(func.count(Audit.id)).where(
+                Audit.organization_id == org_id, Audit.action == onec_report_documents.ACTION,
+            )) == 1
+            session.add(User(username="historical-observer", full_name="Report observer", role="director"))
+            session.add(AccessGrant(organization_id=org_id, subject="historical-observer", role="reader"))
+        frozen_lines = await api.get(path, params=params)
+        assert frozen_lines.json()["rows"][0]["has_archived_document"] is True
+        document_url = f"{path}/{kind}/{row['line_id']}/document"
+        query = {"digest": closed["digest"]}
+        document = await api.get(document_url, params=query)
+        assert document.status_code == 200 and document.headers["Cache-Control"] == "private, no-store"
+        assert document.json()["number"] == "Archived document" and document.json()["revision"] == 1
+        assert document.json()["source_sha256"] == first_revision["source_sha256"]
+        assert "PrivateField" not in document.text and "never expose" not in document.text
+        assert (await api.get(document_url, params={"digest": "0" * 64})).status_code == 409
+        assert (await api.get(f"{path}/{kind}/0/document", params=query)).status_code == 404
+        assert (await api.get(document_url, params=query, headers={"X-User": "unrelated-user"})).status_code in {401, 403}
+        assert (await api.get(document_url, params=query, headers={"X-User": "historical-observer"})).status_code == 403
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     async with factory.begin() as session:

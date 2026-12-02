@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { businessDate } from "@/lib/business-date";
+import { kindTitle } from "@/lib/global-document-register";
 import type { AccountMovement } from "./accounting-account-activity";
 import { downloadTrialBalance, type ExportReport } from "./accounting-export";
 
@@ -373,9 +374,46 @@ function ReportAmounts({ rows }: { rows: readonly (readonly [string, number])[] 
 
 type HistoricalSourceRow = {
   entry_id: number; line_id: number; date: string; direction: "Dr" | "Cr"; cents: number; posting_source: string;
+  has_archived_document?: boolean;
 };
 type PostingLine = { id: number; account_code: string; account_title: string; side: string; amount: string };
+type ArchivedDocument = Pick<Saved, "organization_id" | "receipt_id"> & {
+  report_digest: string; line_id: number; kind: string; revision: number; source_sha256: string;
+  number: string | null; date: string | null; amount: string | null; currency: string | null;
+};
+type HistoricalReportKind = "cashflow" | "vat";
 const sourcePageSize = 25;
+
+function reportSourcesPath(saved: Saved) {
+  return `/api/accounting/organizations/${saved.organization_id}/quarters/${saved.quarter}/historical-onec-report/${saved.receipt_id}/sources`;
+}
+
+function ArchivedReportDocument({ saved, kind, line }: { saved: Saved; kind: HistoricalReportKind; line: number }) {
+  const [document, setDocument] = useState<ArchivedDocument>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<ArchivedDocument>(
+      `${reportSourcesPath(saved)}/${kind}/${line}/document?digest=${saved.digest}`, { signal: controller.signal },
+    ).then(result => {
+      if (result.organization_id !== saved.organization_id || result.receipt_id !== saved.receipt_id
+          || result.report_digest !== saved.digest || result.line_id !== line || !digestPattern.test(result.source_sha256)) {
+        throw new Error("Архивная редакция не относится к этой строке отчёта.");
+      }
+      if (!controller.signal.aborted) setDocument(result);
+    }).catch(cause => {
+      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Документ 1С недоступен.");
+    });
+    return () => controller.abort();
+  }, [saved, kind, line]);
+  if (error) return <p role="alert" className="text-sm">{error}</p>;
+  if (!document) return <p role="status" className="text-sm text-muted">Открываем архивную редакцию…</p>;
+  return <div className="mt-1 break-words border-l-2 border-line py-1 pl-2 text-sm">
+    <p className="font-medium">{kindTitle(document.kind)}{document.number && ` № ${document.number}`}</p>
+    <p className="text-muted">{document.date && `${reportDate(document.date.slice(0, 10))} · `}Редакция {document.revision}
+      {document.amount && ` · ${money(document.amount)}${document.currency ? ` ${document.currency}` : ""}`}</p>
+  </div>;
+}
 
 function HistoricalPosting({ org, row }: { org: number; row: HistoricalSourceRow }) {
   const [line, setLine] = useState<PostingLine>();
@@ -401,12 +439,12 @@ function HistoricalPosting({ org, row }: { org: number; row: HistoricalSourceRow
     {line.account_title && ` · ${line.account_title}`} · {money(line.amount)} BYN</p>;
 }
 
-function HistoricalSourcePage({ org, path, page, onPage }: {
-  org: number; path: string; page: number; onPage: (page: number) => void;
+function HistoricalSourcePage({ saved, kind, path, page, onPage }: {
+  saved: Saved; kind: HistoricalReportKind; path: string; page: number; onPage: (page: number) => void;
 }) {
   const [data, setData] = useState<{ rows: HistoricalSourceRow[]; total: number }>();
   const [error, setError] = useState("");
-  const [selected, setSelected] = useState<number>();
+  const [selected, setSelected] = useState<{ line: number; detail: "posting" | "document" }>();
   useEffect(() => {
     const controller = new AbortController();
     void request<NonNullable<typeof data>>(`${path}&page=${page}&limit=${sourcePageSize}`, { signal: controller.signal })
@@ -420,15 +458,28 @@ function HistoricalSourcePage({ org, path, page, onPage }: {
   if (!data) return <p role="status" className="text-sm text-muted">Загружаем строки…</p>;
   if (!data.total) return <p className="text-sm text-muted">По этой сумме нет строк.</p>;
   return <>
-    <ul className="my-2 divide-y divide-line">{data.rows.map(row => <li key={row.line_id} className="py-2">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
-        <button type="button" className="min-h-8 text-accent underline" aria-expanded={selected === row.line_id}
-          aria-label={`Проводка № ${row.entry_id}, строка № ${row.line_id}`}
-          onClick={() => setSelected(selected === row.line_id ? undefined : row.line_id)}>Проводка № {row.entry_id}</button>
-        <span className="tabular-nums">{reportDate(row.date)} · {row.direction === "Dr" ? "Дт" : "Кт"} · {money(fromCents(row.cents))} BYN</span>
-      </div>
-      {selected === row.line_id && <HistoricalPosting org={org} row={row} />}
-    </li>)}</ul>
+    <ul className="my-2 divide-y divide-line">{data.rows.map(row => {
+      const detail = selected?.line === row.line_id ? selected.detail : undefined;
+      return <li key={row.line_id} className="py-2">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
+          <div className="flex flex-wrap gap-x-3">
+            <button type="button" className="min-h-8 text-accent underline" aria-expanded={detail === "posting"}
+              aria-label={`Проводка № ${row.entry_id}, строка № ${row.line_id}`}
+              onClick={() => setSelected(detail === "posting" ? undefined : { line: row.line_id, detail: "posting" })}>
+              Проводка № {row.entry_id}
+            </button>
+            {row.has_archived_document && <button type="button" className="min-h-8 text-accent underline" aria-expanded={detail === "document"}
+              aria-label={`Документ 1С по строке № ${row.line_id}`}
+              onClick={() => setSelected(detail === "document" ? undefined : { line: row.line_id, detail: "document" })}>
+              Документ 1С
+            </button>}
+          </div>
+          <span className="tabular-nums">{reportDate(row.date)} · {row.direction === "Dr" ? "Дт" : "Кт"} · {money(fromCents(row.cents))} BYN</span>
+        </div>
+        {detail === "posting" && <HistoricalPosting org={saved.organization_id} row={row} />}
+        {detail === "document" && <ArchivedReportDocument saved={saved} kind={kind} line={row.line_id} />}
+      </li>;
+    })}</ul>
     {data.total > sourcePageSize && <nav className="flex flex-wrap items-center gap-2" aria-label="Страницы расшифровки">
       <Button variant="secondary" disabled={page === 1} onClick={() => onPage(page - 1)}>Назад</Button>
       <span className="text-sm">{page} из {Math.ceil(data.total / sourcePageSize)}</span>
@@ -438,16 +489,15 @@ function HistoricalSourcePage({ org, path, page, onPage }: {
 }
 
 function HistoricalSources({ saved, kind, group, title }: {
-  saved: Saved; kind: "cashflow" | "vat"; group: string; title: string;
+  saved: Saved; kind: HistoricalReportKind; group: string; title: string;
 }) {
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState(false);
-  const org = saved.organization_id;
-  const url = `/api/accounting/organizations/${org}/quarters/${saved.quarter}/historical-onec-report/${saved.receipt_id}/sources`;
+  const url = reportSourcesPath(saved);
   const params = new URLSearchParams({ kind, digest: saved.digest, group });
   return <details onToggle={event => setOpen(event.currentTarget.open)} className="mb-2">
     <summary className="cursor-pointer py-1 text-sm text-accent" aria-label={`Проводки. ${title}`}>Проводки</summary>
-    {open && <HistoricalSourcePage key={page} org={org} path={`${url}?${params}`} page={page} onPage={setPage} />}
+    {open && <HistoricalSourcePage key={page} saved={saved} kind={kind} path={`${url}?${params}`} page={page} onPage={setPage} />}
   </details>;
 }
 

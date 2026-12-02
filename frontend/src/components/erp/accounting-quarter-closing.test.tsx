@@ -286,7 +286,13 @@ it("opens all five reports from the verified cutover without sending a close com
       const cash = params.get("kind") === "cashflow";
       expect(params.get("group")).toBe(cash ? "operating" : "output_return");
       return response({ total: 1, rows: [{ entry_id: 35, line_id: cash ? 45 : 46,
-        date: "2026-07-14", direction: cash ? "Dr" : "Cr", cents: cash ? 8500 : -37, posting_source: postingSource }] });
+        date: "2026-07-14", direction: cash ? "Dr" : "Cr", cents: cash ? 8500 : -37, posting_source: postingSource,
+        has_archived_document: !cash }] });
+    }
+    if (url === `${reportPath}/sources/vat/46/document?digest=${digest}`) {
+      return response({ ...cutover, organization_id: 9, line_id: 46, report_digest: digest, revision: 1,
+        kind: "Document_РеализацияТоваровУслуг", source_sha256: "c".repeat(64), number: "УЧ-28",
+        date: "2026-07-14T00:00:00", amount: "85.00", currency: "BYN" });
     }
     if (url === "/api/accounting/organizations/9/entries/35") {
       return response({ id: 35, source: voucherMatches ? postingSource : "other", lines: [
@@ -324,6 +330,7 @@ it("opens all five reports from the verified cutover without sending a close com
   showPostings("Текущая деятельность");
   fireEvent.click(await view.findByRole("button", { name: "Проводка № 35, строка № 45" }));
   expect(await view.findByText(/Строка № 45/)).toHaveTextContent("Дт 51 · Расчётный счёт · 85,00 BYN");
+  expect(view.queryByText("Документ 1С")).not.toBeInTheDocument();
   fireEvent.click(view.getByRole("button", { name: "ОСВ" }));
   expect(view.getByRole("button", { name: "Скачать ОСВ с аналитикой" })).toBeVisible();
   fireEvent.click(view.getByRole("button", { name: "НДС" }));
@@ -337,6 +344,10 @@ it("opens all five reports from the verified cutover without sending a close com
   fireEvent.click(vatPosting);
   fireEvent.click(vatPosting);
   expect(await view.findByText(/Строка № 46/)).toHaveTextContent("Кт 68 · НДС · 0,37 BYN");
+  expect(fetcher.mock.calls.some(([url]) => url.includes("/document?"))).toBe(false);
+  fireEvent.click(view.getByRole("button", { name: "Документ 1С по строке № 46" }));
+  expect(await view.findByText("Реализация товаров и услуг № УЧ-28")).toBeVisible();
+  expect(view.getByText(/Редакция 1/)).toHaveTextContent("14.07.2026 · Редакция 1 · 85,00 BYN");
 });
 
 it("refreshes readiness after a conflict without retrying the write", async () => {

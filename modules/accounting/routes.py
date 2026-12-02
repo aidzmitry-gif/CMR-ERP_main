@@ -19,6 +19,7 @@ from core.runtime.deps import get_core, get_session
 from core.services.auth import (
     EffectiveIdentityLookupError,
     get_current_user,
+    require_permission,
     resolve_effective_dev_user,
     resolve_effective_oidc_user,
 )
@@ -230,6 +231,7 @@ from modules.accounting.shipment_preview import (
     ShipmentConfirmInput,
     ShipmentPlanInput,
 )
+from modules.sales.access import get_deal_access
 from modules.sales.accounting_ownership import invoice_receipt_context
 from modules.wms.models import WarehouseDirectory
 
@@ -2640,18 +2642,57 @@ async def historical_onec_saved_report_sources(
     ctx=Depends(member),
 ):
     from modules.accounting.onec_ledger_close import saved_report_sources
+    from modules.accounting.onec_report_documents import archived_line_ids
 
     chief(ctx)
     headers = {"Cache-Control": "private, no-store"}
     try:
         rows = await saved_report_sources(ctx[0], org_id, quarter, receipt_id, digest, kind, group)
+        archived = await archived_line_ids(ctx[0], org_id, quarter, receipt_id, digest, kind) if rows else set()
     except service.AccountingError as exc:
         raise HTTPException(409, str(exc), headers=headers) from exc
     if rows is None:
         raise HTTPException(404, "Строки сохранённого отчёта не найдены.", headers=headers)
     response.headers.update(headers)
     start = (page - 1) * limit
-    return {"rows": rows[start:start + limit], "total": len(rows)}
+    return {"rows": [{**row, "has_archived_document": row["line_id"] in archived} for row in rows[start:start + limit]],
+            "total": len(rows)}
+
+
+@router.get("/organizations/{org_id}/quarters/{quarter}/historical-onec-report/{receipt_id}/sources/{kind}/{line_id}/document")
+async def historical_onec_saved_report_document(
+    org_id: int, quarter: str, receipt_id: int, kind: Literal["cashflow", "vat"], line_id: int, response: Response,
+    digest: Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")],
+    ctx=Depends(member), user=Depends(require_permission("sales.deal.read")), access=Depends(get_deal_access),
+):
+    from config.access import is_super
+    from modules.accounting.onec_report_documents import archived_report_document
+    from modules.sales.document_registry import (
+        ACCOUNTING_OPERATIONS,
+        SALES_ENTITIES,
+        parsed_source,
+        scalar,
+        source_binding,
+    )
+
+    chief(ctx)
+    session = ctx[0]
+    headers = {"Cache-Control": "private, no-store"}
+    try:
+        guid = await source_binding(session, org_id, access)
+        row = await archived_report_document(session, org_id, quarter, receipt_id, digest, kind, line_id, guid)
+        if row is None or row.entity in ACCOUNTING_OPERATIONS or (not is_super(user.roles) and row.entity not in SALES_ENTITIES):
+            raise HTTPException(404, "Документ для этой строки отчёта не найден.")
+        value = parsed_source(row, guid)
+    except service.AccountingError as exc:
+        raise HTTPException(409, str(exc), headers=headers) from exc
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, exc.detail, headers={**(exc.headers or {}), **headers}) from exc
+    response.headers.update(headers)
+    return {"organization_id": org_id, "receipt_id": receipt_id, "report_digest": digest, "line_id": line_id,
+            "kind": row.entity, "revision": row.revision_no, "source_guid": row.source_guid,
+            "source_sha256": row.source_sha, "number": scalar(value.get("Number")), "date": scalar(value.get("Date")),
+            "amount": scalar(value.get("СуммаДокумента")), "currency": scalar(value.get("Валюта"))}
 
 
 @router.get("/organizations/{org_id}/onec-sale-cost/{document}/source/{month}/{version}")
