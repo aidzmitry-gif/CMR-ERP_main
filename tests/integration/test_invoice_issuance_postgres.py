@@ -80,7 +80,7 @@ async def test_pg_legacy_contract_package_requires_exact_invoice(issuance_pg):
 async def test_pg_physical_profile_patch_stale_issue_and_frozen_replay(issuance_pg):
     client, factory = issuance_pg
     async with factory() as session:
-        ids, base = await seed(client, session, qty="3", suffix=uuid4().hex[:8])
+        ids, base = await seed(client, session, qty="3", suffix=uuid4().hex[:8], reserve_access=True)
     path = f"/system/sku/{ids['code']}"
     first = await client.patch(path, json={"attributes": {"unit_physical": physical_profile()}})
     assert first.status_code == 200, first.text
@@ -327,7 +327,7 @@ async def test_pg_concurrent_expiry_ticks_emit_one_reminder(issuance_pg, monkeyp
     client, factory = issuance_pg
     legacy_deal_id = None
     async with factory() as setup:
-        ids, base = await seed(client, setup, suffix=uuid4().hex[:8])
+        ids, base = await seed(client, setup, suffix=uuid4().hex[:8], reserve_access=True)
         if mixed_legacy:
             legacy = Deal(number=uuid4().hex, title="Synthetic legacy", counterparty="Synthetic")
             setup.add(legacy)
@@ -402,5 +402,5 @@ async def test_pg_concurrent_cancelled_replacement_replay_uses_current_original(
 
     api, factory = issuance_pg
     async with factory() as session:
-        ids, base = await seed(api, session)
+        ids, base = await seed(api, session, reserve_access=True)
     await test_concurrent_revision_and_issue_cannot_duplicate((api, factory, ids, base), monkeypatch)

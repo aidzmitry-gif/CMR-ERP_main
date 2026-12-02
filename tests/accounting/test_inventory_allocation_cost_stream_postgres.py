@@ -67,6 +67,7 @@ async def accepted_production_outputs(api, factory, book, *, same_lot, order_ids
     from modules.production.models import ProductionOrder
     from modules.production.output_documents import OutputCommand, confirm_output, prepare_output
     from modules.wms.models import Location, Receipt, ReceiptLine, WarehouseDirectory
+    from tests.test_wms_organization import grant_warehouse_access
 
     api.headers["X-User"] = "tester"
     core = api._transport.app.state.core
@@ -121,6 +122,7 @@ async def accepted_production_outputs(api, factory, book, *, same_lot, order_ids
     assert await core.event_bus.relay_pending(
         factory, core.services, event_types=("production.output.confirmed",)) == len(order_ids)
     async with factory() as session:
+        await grant_warehouse_access(session, book[0], "Main", username=user.username, receive=True)
         arrivals = (await session.execute(select(Receipt.id, ReceiptLine.id, ReceiptLine.expected_qty).join(
             ReceiptLine, ReceiptLine.receipt_id == Receipt.id).where(
                 Receipt.organization_id == book[0], Receipt.warehouse == "Main"))).all()
