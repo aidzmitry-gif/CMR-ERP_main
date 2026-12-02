@@ -14,6 +14,7 @@ export type InputVatRegisterRow = {
   currency: string;
   source: string;
   source_version: number;
+  source_invoice_reference?: string | null;
   registered?: boolean;
   register_id?: number | null;
   register_tax_period?: string | null;
@@ -30,7 +31,7 @@ const requestKey = () => typeof crypto !== "undefined" && typeof crypto.randomUU
 export function AccountingInputVatRegister({ org, start, row, onRegistered }: Props) {
   const [open, setOpen] = useState(false), [busy, setBusy] = useState(false);
   const [error, setError] = useState(""), [notice, setNotice] = useState("");
-  const [invoice, setInvoice] = useState(""), [taxPeriod, setTaxPeriod] = useState(row.register_tax_period || start.slice(0, 7));
+  const [invoice, setInvoice] = useState(row.source_invoice_reference ?? ""), [taxPeriod, setTaxPeriod] = useState(row.register_tax_period || start.slice(0, 7));
   const [eschfStatus, setEschfStatus] = useState("pending"), [eschf, setEschf] = useState("");
   const [deduction, setDeduction] = useState("not_assessed"), [basis, setBasis] = useState(""), [evidence, setEvidence] = useState("");
   const [key, setKey] = useState(requestKey), [preview, setPreview] = useState<Preview | null>(null);

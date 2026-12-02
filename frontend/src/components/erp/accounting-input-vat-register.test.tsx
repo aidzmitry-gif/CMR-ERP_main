@@ -15,8 +15,9 @@ describe("AccountingInputVatRegister", () => {
       .mockImplementationOnce(() => ok({ organization_id: 7, entry_id: 4, line_id: 9, digest: "b".repeat(64), statutory_certified: false, deduction_assessed: false }));
     vi.stubGlobal("fetch", fetcher);
     const onRegistered = vi.fn();
-    render(<AccountingInputVatRegister org="7" start="2026-09-01" row={row} onRegistered={onRegistered} />);
+    render(<AccountingInputVatRegister org="7" start="2026-09-01" row={{ ...row, source_invoice_reference: "ACT-18" }} onRegistered={onRegistered} />);
     fireEvent.click(screen.getByRole("button", { name: "Записать в реестр НДС" }));
+    expect(screen.getByLabelText("Документ входного НДС")).toHaveValue("ACT-18");
     fireEvent.change(screen.getByLabelText("Документ входного НДС"), { target: { value: "INV-18" } });
     fireEvent.change(screen.getByLabelText("Статус ЭСЧФ"), { target: { value: "provided" } });
     fireEvent.change(screen.getByLabelText("Идентификатор ЭСЧФ"), { target: { value: "ЭСЧФ-18" } });
@@ -27,6 +28,7 @@ describe("AccountingInputVatRegister", () => {
     fireEvent.click(screen.getByRole("button", { name: "Сохранить запись реестра" }));
     await waitFor(() => expect(onRegistered).toHaveBeenCalledOnce());
     expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).invoice_reference).toBe("INV-18");
     expect(fetcher.mock.calls[2][1].headers["X-Expected-Principal"]).toBe("chief");
   });
 

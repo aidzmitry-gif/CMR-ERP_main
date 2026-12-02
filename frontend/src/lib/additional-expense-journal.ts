@@ -2,6 +2,20 @@
 export type ExpenseCommand = { path: string; method: "POST" | "PUT"; body: string; principal: string };
 type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 const key = (org: string, principal: string) => `additional-expense-command:${JSON.stringify([org, principal])}`;
+const record = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const positiveId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+const editFields = ["registration", "late_recognition", "expense_scope", "expense_lines"];
+const lineFields = ["line_number", "description", "evidence", "net_amount", "input_vat", "supplier_service_id", "inventory_allocation"];
+
+function validExpenseLines(lines: unknown) {
+  return Array.isArray(lines) && lines.length > 0 && lines.length <= 100
+    && lines.every((line: unknown, index) => record(line) && line.line_number === index + 1
+      && Object.keys(line).every(field => lineFields.includes(field))
+      && ["description", "evidence", "net_amount", "input_vat"].every(field => typeof line[field] === "string")
+      && (!Object.hasOwn(line, "supplier_service_id") || positiveId(line.supplier_service_id))
+      && (!Object.hasOwn(line, "inventory_allocation") || record(line.inventory_allocation)));
+}
 
 function checked(value: unknown, org: string, principal: string): ExpenseCommand {
   if (!value || typeof value !== "object") throw new Error("Повреждён сохранённый запрос расхода.");
@@ -20,11 +34,32 @@ function checked(value: unknown, org: string, principal: string): ExpenseCommand
     throw new Error("Повреждено содержимое сохранённого запроса.");
   }
   const fields = ["invoice_reference", "supplier", "contract", "document_date", "operation_date", "currency", "amount", "explanation"];
-  if (fields.some(field => typeof body.document[field] !== "string")
-    || Object.keys(body.document).some(field => ![...fields, "receipt_lines"].includes(field))
-    || body.document.receipt_lines.length > 300
-    || body.document.receipt_lines.some((line: Record<string, unknown>) => !line || typeof line !== "object"
-      || Object.keys(line).length !== 3 || ["receipt_id", "version", "line_number"].some(field => !Number.isSafeInteger(line[field]) || (line[field] as number) < 1))) {
+  const document = body.document;
+  const registeredItemizedCreate = item.method === "POST" && document.expense_scope === "itemized_inventory";
+  const allowed = [...fields, "receipt_lines", ...(item.method === "PUT" ? editFields
+    : registeredItemizedCreate ? ["registration", "expense_scope", "expense_lines"] : [])];
+  const registration = record(document.registration) ? document.registration : null;
+  const registrationFields = ["supplier_id", "supplier_unp", "contract_id", "input_vat", "expense_article_id", "expense_articles_by_line", "period_allocations_by_line"];
+  const registrationInvalid = Object.hasOwn(document, "registration") && (!registration
+    || Object.keys(registration).some(field => !registrationFields.includes(field))
+    || (Object.hasOwn(registration, "supplier_id") && !positiveId(registration.supplier_id))
+    || (Object.hasOwn(registration, "contract_id") && !positiveId(registration.contract_id))
+    || (Object.hasOwn(registration, "supplier_unp") && (typeof registration.supplier_unp !== "string" || !registration.supplier_unp))
+    || (Object.hasOwn(registration, "expense_articles_by_line") && !record(registration.expense_articles_by_line))
+    || (Object.hasOwn(registration, "period_allocations_by_line") && !record(registration.period_allocations_by_line)));
+  if (fields.some(field => typeof document[field] !== "string")
+    || Object.keys(document).some(field => !allowed.includes(field))
+    || document.receipt_lines.length > 300
+    || document.receipt_lines.some((line: unknown) => !record(line) || Object.keys(line).length !== 3
+      || ["receipt_id", "version", "line_number"].some(field => !positiveId(line[field])))
+    || (Object.hasOwn(document, "registration") && !record(document.registration))
+    || registrationInvalid
+    || (registeredItemizedCreate && (!registration || !positiveId(registration.supplier_id)
+      || !positiveId(registration.contract_id) || typeof registration.supplier_unp !== "string" || !registration.supplier_unp))
+    || (Object.hasOwn(document, "late_recognition") && !record(document.late_recognition))
+    || (Object.hasOwn(document, "expense_scope") && document.expense_scope !== "itemized_inventory")
+    || ((document.expense_scope === "itemized_inventory" || Object.hasOwn(document, "expense_lines"))
+      && (document.expense_scope !== "itemized_inventory" || !validExpenseLines(document.expense_lines)))) {
     throw new Error("Повреждены реквизиты или строки сохранённого запроса.");
   }
   return item;

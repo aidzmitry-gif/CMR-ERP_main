@@ -13,11 +13,11 @@ type Result = { organization_id: number; expense_id: number; source_version: num
   shares: Share[]; normative_verified: boolean; totals_byn: Record<string, string> };
 const labels = { remaining: "Остаток", disposed: "Выбытие", production: "Производство" };
 
-export function AccountingLateCostPreview({ org, expenseId, version, initialDate, disabled, currency, onPrepared }: {
-  org: string; expenseId: number; version: number; initialDate: string; disabled: boolean; currency?: string; onPrepared?: (command: LateCostPending | null) => void;
+export function AccountingLateCostPreview({ org, expenseId, version, initialDate, initialRateDate, disabled, currency, onPrepared }: {
+  org: string; expenseId: number; version: number; initialDate: string; initialRateDate?: string; disabled: boolean; currency?: string; onPrepared?: (command: LateCostPending | null) => void;
 }) {
   const [date, setDate] = useState(initialDate), [amount, setAmount] = useState(""), [excluded, setExcluded] = useState("");
-  const [rate, setRate] = useState(""), [rateScale, setRateScale] = useState("1"), [rateDate, setRateDate] = useState(initialDate), [rateSource, setRateSource] = useState("");
+  const [rate, setRate] = useState(""), [rateScale, setRateScale] = useState("1"), [rateDate, setRateDate] = useState(initialRateDate ?? initialDate), [rateSource, setRateSource] = useState("");
   const [evidence, setEvidence] = useState(""), [policies, setPolicies] = useState<Policy[]>([]), [error, setError] = useState("");
   const [busy, setBusy] = useState(false), [result, setResult] = useState<{ key: string; data: Result } | null>(null);
   const request = useRef<AbortController | null>(null), running = useRef(false);
