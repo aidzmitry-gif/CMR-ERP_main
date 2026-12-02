@@ -234,9 +234,9 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
             session.info["accounting_read_only_snapshot"] = True
             return await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
 
-    async def apply(plan):
+    async def apply(plan, payload=package):
         async with pg_factory.begin() as session:
-            return await onec_ledger_replay.book_cutover(session, org_id, package, digest, {}, plan)
+            return await onec_ledger_replay.book_cutover(session, org_id, payload, checksum(payload), {}, plan)
 
     initial = await preview()
     assert initial["status"] == "compatible" and not initial["opening_already_confirmed"]
@@ -276,6 +276,15 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
     assert first == retry
     assert first["opening_receipt_id"] == opening["receipt_id"]
     assert (first["entries"], first["lines"], first["opening_lines"]) == (2, 4, 2)
+
+    revised = deepcopy(package)
+    revised["book"]["scope"]["source_revision"] = "re-exported"
+    assert checksum(revised) != digest
+    with pytest.raises(service.AccountingError, match="уже зарегистрирован другой перенос 1С"):
+        await apply(plan, revised)
+    with pytest.raises(service.AccountingError, match="уже зарегистрирован другой перенос 1С"):
+        await apply(initial["plan_sha256"])
+
     async with pg_factory() as session:
         assert await session.scalar(select(func.count()).select_from(Entry)) == 3
         assert await session.scalar(select(func.count()).select_from(Line)) == 6

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from datetime import date, datetime
 from hashlib import sha256
 from uuid import uuid4
@@ -341,6 +342,12 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert (await api.get(document_url, params=query, headers={"X-User": "historical-observer"})).status_code == 403
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
+    if case == "bank-cashflow":
+        revised_cash = deepcopy(cash)
+        revised_cash["directory"]["articles"][0]["name"] = "Оплата заказа клиента"
+        with pytest.raises(service.AccountingError, match="другому пакету движения денег 1С"):
+            async with factory.begin() as session:
+                await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=revised_cash)
     async with factory.begin() as session:
         assert await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=cash) == closed
         assert await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org_id)) == booked["entries"] + 1
