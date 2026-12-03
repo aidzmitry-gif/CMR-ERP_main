@@ -3312,7 +3312,7 @@ _BITRIX_TIMELINE_ATTACHMENT_SOURCE_RE = re.compile(
     r"^bitrix:timeline-file:deal:([1-9][0-9]*):([1-9][0-9]*):([1-9][0-9]*)$"
 )
 _BITRIX_CATEGORY_SEVEN_STAGES = frozenset(
-    {"WON", "LOSE", "INVOICE", "NEW", "PREPARATION", "EXECUTING"}
+    {"WON", "LOSE", "INVOICE", "FINAL_INVOICE", "NEW", "PREPARATION", "EXECUTING"}
     | set(LOST_TITLES)
 )
 

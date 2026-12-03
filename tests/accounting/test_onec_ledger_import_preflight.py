@@ -30,6 +30,8 @@ from modules.accounting.schemas import AccountInput, LineInput
 from scripts.verify_onec_ledger_import import register_cutover_chart
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
+SOURCE_DEPARTMENT = "00000000-0000-0000-0000-000000000033"
+
 
 @pytest.fixture
 def workbook():
@@ -37,6 +39,7 @@ def workbook():
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": [["product", "SKU", "A"]]}
     for side in (dr, cr):
         side.update(foreignAmount=None, quantity=None, currencyRef=None, departmentRef=None, activityRef=None)
+    dr["departmentRef"] = SOURCE_DEPARTMENT
     closing = {
         "recorderType": "Document_Costing", "recorder": "f281c809-7913-4a05-87cf-2b9781d9e556",
         "line": 2, "period": "2026-07-31T23:59:59", "bynCents": -714,
@@ -157,6 +160,39 @@ def historical_chart(package):
         "currency_tracking": False, "quantity_tracking": False, "required_dimensions": [],
         "normative_ref": "Reviewed source chart for the test",
     }]}
+
+
+async def test_cutover_rejects_missing_analytics_on_historical_movement(pg_factory, ledger_package):  # noqa: F811
+    package = ledger_package
+    digest = checksum(package)
+    start = date.fromisoformat(package["opening"]["cutover"])
+    chart = historical_chart(package)
+    version, = chart["accounts"]
+    version["required_dimensions"] = ["department"]
+    async with pg_factory.begin() as session:
+        org = Organization(name="Operator cutover", unp=package["opening"]["organizationUNP"])
+        session.add(org)
+        await session.flush()
+        org_id = org.id
+        policy_id = await seed_destination_chart(session, org_id, start)
+        await onec_historical_chart.register(session, org_id, package, digest, chart)
+        command = onec_ledger_replay._opening_command(package["opening"], policy_id, {})
+        await opening_import.confirm(session, org_id, command, "tester")
+
+    async with pg_factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        session.info["accounting_read_only_snapshot"] = True
+        with pytest.raises(service.MissingPostingAnalytics) as error:
+            await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+    assert (error.value.code, error.value.missing) == (version["code"], ["department"])
+    assert "onec_department" in error.value.available_dimensions
+
+    with pytest.raises(service.MissingPostingAnalytics):
+        async with pg_factory.begin() as session:
+            await onec_ledger_replay.book_cutover(session, org_id, package, digest, {}, "0" * 64)
+    async with pg_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry)) == 1
+        assert await session.scalar(select(func.count()).select_from(Line)) == 2
 
 
 async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, ledger_package):  # noqa: F811
@@ -339,7 +375,10 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
         assert account is not None and account.code == version["code"]
         historical_lines = (await session.scalars(select(Line).where(Line.account_id == version_id))).all()
         assert len(historical_lines) == 2 and all(
-            item.account_code == version["code"] and item.dimensions["onec_account"] == version["source_ref"]
+            item.account_code == version["code"]
+            and item.dimensions["onec_account"] == version["source_ref"]
+            and item.dimensions["onec_department"] == SOURCE_DEPARTMENT
+            and "department" not in item.dimensions
             for item in historical_lines
         )
         assert await session.scalar(select(func.count(Audit.id)).where(Audit.action == onec_historical_chart.ACTION)) == 1

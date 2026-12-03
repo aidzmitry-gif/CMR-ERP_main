@@ -1447,23 +1447,26 @@ def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
     assert by_id["702"]["source_category_id"] == "7"
 
 
+@pytest.mark.parametrize("repeat_stage", ["C7:PREPARATION", "C7:FINAL_INVOICE"])
 @pytest.mark.asyncio
 async def test_bitrix_stage_history_loads_two_events_and_replays_idempotently(
-    monkeypatch, tmp_path, capsys
+    monkeypatch, tmp_path, capsys, repeat_stage
 ):
     from sqlalchemy import func, select
 
-    from modules.sales.models import DealStageEvent
+    from modules.sales.models import Deal, DealStageEvent
 
     module = _module()
     cache = (tmp_path / "cache").resolve()
     cache.mkdir()
     _make_cache(cache)
     source_deal = _load_source_deal(cache)
-    _write_jsonl(cache, "bx_deals", [{**source_deal, "CATEGORY_ID": "7"}])
+    _write_jsonl(cache, "bx_deals", [{
+        **source_deal, "CATEGORY_ID": "7", "STAGE_ID": repeat_stage,
+    }])
     _write_bitrix_stage_history(cache, [
         _stage_history_row(
-            "102", stage="C7:PREPARATION", semantic="P", category="7",
+            "102", stage=repeat_stage, semantic="P", category="7",
             created="2024-11-02T08:30:00+00:00",
         ),
         _stage_history_row(
@@ -1482,6 +1485,8 @@ async def test_bitrix_stage_history_loads_two_events_and_replays_idempotently(
     db = module._isolated_database()
     await db.connect()
     async with db.session_factory() as session:
+        deal = (await session.scalars(select(Deal).where(Deal.number == "BX-30"))).one()
+        assert (deal.funnel, deal.stage) == ("repeat_clients", "rp_invoice")
         events = (await session.execute(
             select(DealStageEvent).order_by(DealStageEvent.id)
         )).scalars().all()
@@ -1492,7 +1497,7 @@ async def test_bitrix_stage_history_loads_two_events_and_replays_idempotently(
             (None, "won"), ("won", "rp_invoice"),
         ]
         assert [(row.source_stage_id, row.source_type_id, row.source_semantic_id) for row in events] == [
-            ("C0:WON", 5, "F"), ("C7:PREPARATION", 2, "P"),
+            ("C0:WON", 5, "F"), (repeat_stage, 2, "P"),
         ]
         assert [row.source_category_id for row in events] == ["0", "7"]
         assert all(row.changed_by == "" for row in events)

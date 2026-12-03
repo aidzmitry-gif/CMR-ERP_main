@@ -263,6 +263,10 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
             source_account = book["accountMetaByRef"][item["dimensions"]["onec_account"]]
             if account is None or (account.category == "off_balance") != source_account["OffBalance"]:
                 raise service.AccountingError(f"В книге репетиции отсутствует исходный счёт {item['account_code']}.")
+            available = set(item["dimensions"])
+            missing = set(account.required_dimensions) - available
+            if missing:
+                raise service.MissingPostingAnalytics(account, missing, available)
             lines.append({**item, "account_id": account.id, "account_title": account.title,
                           "category": account.category, "cash": account.cash})
         entry = Entry(organization_id=org_id, source=source, source_version=1, operation=OPERATION,
