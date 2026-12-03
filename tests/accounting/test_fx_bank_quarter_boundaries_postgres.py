@@ -62,6 +62,7 @@ async def configured_book(
     *,
     customer_advance=False,
     financial_closing=None,
+    document_posting=None,
     seed_foreign_position=True,
 ):
     initial = await _policy(db, book[0], monetary_accounts=("51", "62", "60"))
@@ -92,6 +93,7 @@ async def configured_book(
         normative_verified=True,
         approved_by="tester",
         financial_closing=financial_closing,
+        document_posting=document_posting,
         currency_revaluation={
             **old.currency_revaluation,
             "settlement_allocation": "proportional_carrying",
