@@ -295,6 +295,15 @@ async def test_usd_service_act_applies_advance_and_posts_once_before_exact_recei
     advance_replay = await api.post(receipt_path + "/confirm", json=advance_confirmation)
     assert advance_replay.status_code == 201 and advance_replay.json() == posted_advance.json()
 
+    payment_summary_path = f"/sales/organizations/{ids['org']}/invoices/{invoice['id']}/payment-summary"
+    advance_summary = await api.get(payment_summary_path)
+    assert advance_summary.status_code == 200, advance_summary.text
+    assert advance_summary.headers["cache-control"] == "private, no-store"
+    initial_cash = advance_summary.json()
+    assert (initial_cash["status"], initial_cash["currency"], initial_cash["received"]) == (
+        "confirmed", "USD", "40.00",
+    )
+
     act = {
         "expected_version": invoice["version"], "expected_content_sha256": invoice["content_sha256"],
         "request_key": str(uuid4()), "act_number": f"USD-SVC-ACT-{suffix}", "performed_on": "2026-09-04",
@@ -321,6 +330,10 @@ async def test_usd_service_act_applies_advance_and_posts_once_before_exact_recei
     assert posted_act["replayed"] is False
     assert replayed_act == {**posted_act, "replayed": True}
     assert posted_act["valuation_totals"] == totals
+
+    performed_summary = await api.get(payment_summary_path)
+    assert performed_summary.status_code == 200, performed_summary.text
+    assert performed_summary.json()["received"] == "40.00"
 
     async with factory() as session:
         debt = await invoice_receivables(
@@ -358,6 +371,13 @@ async def test_usd_service_act_applies_advance_and_posts_once_before_exact_recei
         **payment_command, "basis_digest": payment_details["basis_digest"], "digest": payment_details["digest"],
     })
     assert payment_posted.status_code == 201, payment_posted.text
+
+    paid_summary = await api.get(payment_summary_path)
+    assert paid_summary.status_code == 200, paid_summary.text
+    final_cash = paid_summary.json()
+    assert (final_cash["status"], final_cash["received"], final_cash["net_received"]) == (
+        "confirmed", "100.00", "100.00",
+    )
 
     async with factory() as session:
         debt = await invoice_receivables(
