@@ -4,7 +4,7 @@ import asyncio
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from core.runtime.app import create_app
@@ -36,6 +36,68 @@ async def physical_pg(pg_factory):  # noqa: F811
         async with factory() as session:
             org, facts = await prepared(api, session)
         yield api, factory, org, facts
+
+
+async def test_pg_user_permission_revoke_waits_until_shipment_commit(physical_pg, monkeypatch):
+    from core.domain.models import User
+    from modules.wms import invoice_shipments
+
+    api, factory, org, facts = physical_pg
+    body = await request(api, org, facts)
+    original_act_result = invoice_shipments.act_result
+    loop = asyncio.get_running_loop()
+    shipment_pid = loop.create_future()
+    revoker_pid = loop.create_future()
+    finish_shipment = asyncio.Event()
+
+    async def hold_act_result(session, act):
+        result = await original_act_result(session, act)
+        if not shipment_pid.done():
+            shipment_pid.set_result(await session.scalar(text("SELECT pg_backend_pid()")))
+            await finish_shipment.wait()
+        return result
+
+    async def revoke_role():
+        async with factory.begin() as revoker:
+            revoker_pid.set_result(await revoker.scalar(text("SELECT pg_backend_pid()")))
+            allocator = await revoker.scalar(select(User).where(User.username == "allocator").with_for_update())
+            assert allocator is not None and allocator.role == "director"
+            allocator.role = "sales"
+
+    async def wait_for_revoke_lock(holder, waiter):
+        async with factory() as observer:
+            check = text("SELECT CAST(:holder AS INTEGER) = ANY(pg_blocking_pids(:waiter))")
+            while not await observer.scalar(check, {"holder": holder, "waiter": waiter}):
+                await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(invoice_shipments, "act_result", hold_act_result)
+    shipment = asyncio.create_task(api.post(endpoint(org), json=body))
+    revocation = None
+    try:
+        holder = await asyncio.wait_for(shipment_pid, timeout=10)
+        revocation = asyncio.create_task(revoke_role())
+        waiter = await asyncio.wait_for(revoker_pid, timeout=10)
+        await asyncio.wait_for(wait_for_revoke_lock(holder, waiter), timeout=10)
+        finish_shipment.set()
+        issued = await asyncio.wait_for(shipment, timeout=10)
+        assert issued.status_code == 201, issued.text
+        await asyncio.wait_for(revocation, timeout=10)
+    finally:
+        finish_shipment.set()
+        running = [task for task in (shipment, revocation) if task is not None]
+        for task in running:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+    monkeypatch.setattr(invoice_shipments, "act_result", original_act_result)
+    async with factory() as session:
+        after_issue = await counts(session)
+    assert after_issue[0] == 1
+    replay = await api.post(endpoint(org), json=body)
+    assert replay.status_code == 403, replay.text
+    async with factory() as session:
+        assert await counts(session) == after_issue
 
 
 async def test_pg_partial_replay_concurrent_and_sql_guards(physical_pg):
