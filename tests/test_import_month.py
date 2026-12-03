@@ -1563,6 +1563,106 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
     assert added.message == "bitrix://lead/41" and added.product == "New synthetic lead"
 
 
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (None, None),
+        ("mid-run-reseal", None),
+        ("closed-card", "CARDS_MISMATCH"),
+        ("duplicate-deal", "CARDS_MISMATCH"),
+        ("unmapped-lead", "DESTINATION_STAGE"),
+        ("terminal-route", "DESTINATION_STAGE"),
+        ("card-only-approval", "CACHE_MISMATCH"),
+        ("related-data-reseal", "CACHE_MISMATCH"),
+    ],
+)
+def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch, tmp_path, capsys, change, error):
+    import sqlite3
+    from contextlib import closing
+
+    module = _module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _make_cache(cache)
+    db_path = (tmp_path / "reviewed-open.sqlite3").resolve()
+    _set_load_environment(monkeypatch, cache, db_path)
+    is_terminal = change == "terminal-route"
+    source_stage = "WON" if is_terminal else "NEW"
+    lead, = _load_jsonl_for_test(cache, "bx_leads")
+    lead = {**lead, "STATUS_ID": "UNMAPPED" if change == "unmapped-lead" else "NEW",
+            "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}
+    deal = {**_load_source_deal(cache), "STAGE_ID": source_stage,
+            "STAGE_SEMANTIC_ID": "S" if change == "closed-card" else "P", "OPENED": "Y"}
+    _write_jsonl(cache, "bx_leads", [lead])
+    _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
+    _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
+    _seal_private_cache_for_test(cache)
+    manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
+    digests = {name: entry["sha256"] for name, entry in manifest.items()}
+    _set_reviewed_route_approval(monkeypatch, tmp_path, {
+        "format": "CRM-FIN-Q3-001-deal-routes-v1", "deal_source_sha256": digests["bx_deals"],
+        "routes": [{"category": "0", "source_stage": source_stage,
+                    "target_funnel": "new_clients", "target_stage": "won" if is_terminal else "invoice"}],
+    })
+    if change == "card-only-approval":
+        digests = {name: digests[name] for name in ("bx_leads", "bx_deals")}
+    at = "2026-11-30T12:00:00+00:00"
+    scope_file = (tmp_path / "verified-open.json").resolve()
+    source = {
+        "format": 1, "capturedAt": at,
+        "cards": [
+            {"entityType": 1, "source": {"id": 40, "stageId": lead["STATUS_ID"],
+                                          "stageSemanticId": "P", "assignedById": 1, "opened": "N"}},
+            {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "categoryId": 0,
+                                          "stageSemanticId": "P", "assignedById": 1, "opened": "Y"}},
+        ],
+    }
+    scope = json.dumps({
+        "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests, "source": source,
+    }).encode()
+    scope_file.write_bytes(scope)
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE", str(scope_file))
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", hashlib.sha256(scope).hexdigest())
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", at)
+    monkeypatch.setattr(sys, "argv", ["import_month.py", "load-reviewed-open-bitrix"])
+    monkeypatch.setattr(module, "extract", lambda: pytest.fail("called source"))
+
+    if change == "related-data-reseal":
+        _write_jsonl(cache, "bx_users", [{"ID": "1", "NAME": "Different seller"}])
+        _seal_private_cache_for_test(cache)
+    if error:
+        monkeypatch.setattr(module, "_isolated_database", lambda: pytest.fail("opened database"))
+        with pytest.raises(SystemExit) as failure:
+            module._run_cli()
+        assert failure.value.code == 2
+        assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
+        assert not db_path.exists()
+        return
+
+    if change == "mid-run-reseal":
+        verify_scope = module._verify_bitrix_open_scope
+
+        def verify_then_replace_cache(*args, **kwargs):
+            result = verify_scope(*args, **kwargs)
+            _write_jsonl(cache, "bx_leads", [{**lead, "TITLE": "Replacement title"}])
+            _write_jsonl(cache, "bx_deals", [{**deal, "TITLE": "Replacement deal"}])
+            _seal_private_cache_for_test(cache)
+            return result
+
+        monkeypatch.setattr(module, "_verify_bitrix_open_scope", verify_then_replace_cache)
+
+    module._run_cli()
+    if change is None:
+        module._run_cli()
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+        assert db.execute("SELECT message, name, status FROM lead").fetchall() == [
+            ("bitrix://lead/40", "Test Lead", "new"),
+        ]
+        assert db.execute("SELECT number, title, funnel, stage FROM deal").fetchall() == [
+            ("BX-30", "Test Deal", "new_clients", "invoice"),
+        ]
+
+
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
     from datetime import datetime
 
