@@ -364,3 +364,64 @@ async def test_open_task_replay_validates_nullable_crm_links_on_postgres(pg_fact
         await _validate_existing_bitrix_tasks(session, prepared)
         await _import_bitrix_tasks(session, prepared, {deal.number: deal}, stats)
         assert stats == {"task": 1, "task_existing": 1, "task_link": 2}
+
+
+@pytest.mark.parametrize("accounting_pg_revision", ["0386"], indirect=True)
+async def test_task_lead_link_migration_preserves_legacy_and_protects_resolved_links(pg_factory):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError, IntegrityError
+
+    from modules.leads.models import Lead
+    from modules.sales.models import DealTask, DealTaskCrmLink
+
+    migration = import_module("migrations.versions.0387_bitrix_task_lead_link")
+
+    def apply(connection, action):
+        with Operations.context(MigrationContext.configure(connection)):
+            action()
+
+    insert_link = text("""
+        INSERT INTO sales.deal_task_crm_link (task_id, ordinal, raw_binding, entity_type, source_id, lead_id)
+        VALUES (:task_id, 1, 'L_20', :entity_type, '20', :lead_id)
+    """)
+    read_links = text("""
+        SELECT ordinal, raw_binding, lead_id FROM sales.deal_task_crm_link
+        WHERE task_id = :task_id ORDER BY ordinal
+    """)
+    async with pg_factory() as session:
+        lead = Lead(name="Synthetic resolved lead", message="bitrix://lead/20")
+        task = DealTask(title="Synthetic lead task", source_ref="bitrix:task:42")
+        session.add_all((lead, task))
+        await session.flush()
+        # This row comes from the earlier raw-binding importer.
+        session.add(DealTaskCrmLink(task_id=task.id, ordinal=0, raw_binding="L_10", entity_type="L", source_id="10"))
+        await session.flush()
+        connection = await session.connection()
+        await connection.run_sync(apply, migration.upgrade)
+        assert (await session.execute(read_links, {"task_id": task.id})).all() == [(0, "L_10", None)]
+
+        for entity_type, lead_id, sqlstate in [("L", -1, "23503"), ("D", lead.id, "23514"), (None, lead.id, "23514")]:
+            with pytest.raises(IntegrityError) as failure:
+                async with session.begin_nested():
+                    await session.execute(insert_link, {"task_id": task.id, "entity_type": entity_type, "lead_id": lead_id})
+            assert failure.value.orig.sqlstate == sqlstate
+
+        await session.execute(insert_link, {"task_id": task.id, "entity_type": "L", "lead_id": lead.id})
+        with pytest.raises(DBAPIError, match="resolved task lead links would be lost"):
+            async with session.begin_nested():
+                nested_connection = await session.connection()
+                await nested_connection.run_sync(apply, migration.downgrade)
+        assert (await session.execute(read_links, {"task_id": task.id})).all() == [
+            (0, "L_10", None), (1, "L_20", lead.id),
+        ]
+
+        await session.execute(text("DELETE FROM sales.deal_task_crm_link WHERE task_id = :task_id AND ordinal = 1"),
+                              {"task_id": task.id})
+        await connection.run_sync(apply, migration.downgrade)
+        assert await session.scalar(text("""
+            SELECT raw_binding FROM sales.deal_task_crm_link WHERE task_id = :task_id
+        """), {"task_id": task.id}) == "L_10"

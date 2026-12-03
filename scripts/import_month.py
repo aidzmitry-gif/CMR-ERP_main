@@ -3555,6 +3555,7 @@ def _prepare_bitrix_tasks(
     task_rows: list[dict], deal_rows: list[dict], *,
     admitted_deal_numbers: dict[str, str] | None = None,
     employee_by_portal: Mapping[str, int] | None = None,
+    admitted_lead_ids: set[str] | None = None,
 ) -> dict[str, object]:
     """Validate task identity and source links before opening the destination DB."""
     invalid = ValueError("BITRIX_TASK_INVALID")
@@ -3699,6 +3700,8 @@ def _prepare_bitrix_tasks(
             entity_type, source_id = match.groups()
             if len(source_id) > 64:
                 raise invalid
+            if entity_type == "L" and admitted_lead_ids is not None and source_id not in admitted_lead_ids:
+                raise ValueError("BITRIX_TASK_LEAD_UNRESOLVED")
             deal_number = None
             if entity_type == "D":
                 deal_number = supported_deal_numbers.get(source_id)
@@ -4903,6 +4906,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             if task_source_rows is not None:
                 prepared_bitrix_tasks = _prepare_bitrix_tasks(
                     task_source_rows, raw_deal_source_rows, employee_by_portal=reviewed_employees,
+                    admitted_lead_ids={str(row["ID"]) for row in lead_source_rows},
                 )
         for numbers in _chunks(list(reviewed_routes), n=500):
             stored_routes = await s.execute(
@@ -5606,7 +5610,10 @@ async def _destination_reconciliation(
                     row["owner_id"] = owners_by_identity[row["identity"]]
                 source_semantic[group] = _semantic_summary(source_semantic_rows[group])
             if bitrix_task_expected_semantics is not None:
-                reviewed_tasks = _prepare_bitrix_tasks(tasks, deals, employee_by_portal=employees)
+                reviewed_tasks = _prepare_bitrix_tasks(
+                    tasks, deals, employee_by_portal=employees,
+                    admitted_lead_ids={str(row["ID"]) for row in leads},
+                )
                 bitrix_task_expected_semantics = reviewed_tasks["expected_semantics"]
                 source_semantic_rows["bitrix_tasks"] = reviewed_tasks["source_semantic_rows"]
                 source_semantic["bitrix_tasks"] = _semantic_summary(source_semantic_rows["bitrix_tasks"])
@@ -7363,6 +7370,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
+        "BITRIX_TASK_LEAD_UNRESOLVED",
     }:
         code = str(exc)
     else:

@@ -1576,6 +1576,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("related-data-reseal", "CACHE_MISMATCH"),
         ("missing-employee", None),
         ("ineligible-employee", None),
+        ("lead-outside-scope", None),
         ("manual-assignee", None),
     ],
 )
@@ -1600,7 +1601,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     _write_jsonl(cache, "bx_leads", [lead])
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
-    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "L_40"])])
+    linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
+    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", linked_lead])])
     _seal_private_cache_for_test(cache, include_tasks=True)
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
@@ -1662,11 +1664,12 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             module, username="bitrix:7001", employee_id=902,
             status="disabled" if change == "ineligible-employee" else "active",
         ))
-    if change in {"missing-employee", "ineligible-employee"}:
+    if change in {"missing-employee", "ineligible-employee", "lead-outside-scope"}:
         with pytest.raises(SystemExit) as failure:
             module._run_cli()
         assert failure.value.code == 2
-        assert capsys.readouterr().err == "import: failed; code=BITRIX_OPEN_OWNER_UNRESOLVED\n"
+        code = "BITRIX_TASK_LEAD_UNRESOLVED" if change == "lead-outside-scope" else "BITRIX_OPEN_OWNER_UNRESOLVED"
+        assert capsys.readouterr().err == f"import: failed; code={code}\n"
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("SELECT count(*) FROM deal").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM lead").fetchone() == (0,)
