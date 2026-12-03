@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import and_, func, select, text, tuple_
+from sqlalchemy import and_, column, func, select, text, tuple_, values
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, aliased
 
@@ -303,12 +303,15 @@ def stage_documents(
             ).first()
             if policy is not None and not _same_context(policy, context):
                 raise DocumentStageConflict("NAMESPACE_CONTEXT_CHANGED")
+            incoming = values(
+                column("entity", model.entity.type),
+                column("source_guid", model.source_guid.type),
+            ).data(list(parsed)).cte("incoming_archive_keys")
             heads = (
                 select(model.entity, model.source_guid, func.max(model.revision_no).label("n"))
-                .where(
-                    model.namespace == namespace,
-                    tuple_(model.entity, model.source_guid).in_(list(parsed)),
-                )
+                .select_from(model)
+                .join(incoming, and_(model.entity == incoming.c.entity, model.source_guid == incoming.c.source_guid))
+                .where(model.namespace == namespace)
                 .group_by(model.entity, model.source_guid)
                 .subquery()
             )
@@ -328,17 +331,22 @@ def stage_documents(
                     .execution_options(populate_existing=True)
                 )
             }
-            versions = {
-                tuple(v)
-                for v in session.execute(
-                    select(model.entity, model.source_guid, model.data_version).where(
-                        model.namespace == namespace,
-                        tuple_(model.entity, model.source_guid, model.data_version).in_(
-                            [(k[0], k[1], v["data_version"]) for k, v in parsed.items()]
-                        ),
+            changed_versions = [
+                (entity, source_guid, parsed[(entity, source_guid)]["data_version"])
+                for (entity, source_guid), old in current.items()
+                if old.source_sha != parsed[(entity, source_guid)]["source_sha"]
+            ]
+            versions = set()
+            if changed_versions:
+                versions = {
+                    tuple(v)
+                    for v in session.execute(
+                        select(model.entity, model.source_guid, model.data_version).where(
+                            model.namespace == namespace,
+                            tuple_(model.entity, model.source_guid, model.data_version).in_(changed_versions),
+                        )
                     )
-                )
-            }
+                }
             for key, value in sorted(parsed.items()):
                 old = current.get(key)
                 if old is not None:
