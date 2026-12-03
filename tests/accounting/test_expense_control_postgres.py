@@ -206,10 +206,12 @@ async def test_pg_budget_line_bounds_bypass_input_validation(issuance_pg, line_c
         assert await session.scalar(text("SELECT count(*) FROM accounting.expense_command_receipt WHERE kind='budget'")) == 0
 
 
-async def test_pg_limit_handoff_partial_payment_calendar_and_bdds_are_one_journey(issuance_pg, pg_book):  # noqa: F811
+async def test_pg_limit_handoff_partial_payment_calendar_and_bdds_are_one_journey(
+    issuance_pg, pg_book, posting, monkeypatch,  # noqa: F811
+):
     from datetime import date, timedelta
 
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     from core.domain.models import User
     from modules.accounting import bank_import, service, supplier_expense_calendar
@@ -252,6 +254,19 @@ async def test_pg_limit_handoff_partial_payment_calendar_and_bdds_are_one_journe
         ])
         await session.flush()
         mapping_id = mapping.id
+
+    opening_on = date(2026, 1, 1)
+    async with factory.begin() as session:
+        opening_entry = await service.post(session, org, posting(
+            "r543-r951-bank-opening", "51", "80", "100.00", opening=True,
+            document_date=opening_on, operation_date=opening_on, posting_date=opening_on,
+        ), "tester")
+        assert opening_entry.opening is True
+        assert opening_entry.posting_date == opening_on
+        cash_available = await session.scalar(text("""
+            SELECT accounting.supplier_plan_cash_minimum(:org, :mapping, :actual, :posted, NULL)
+        """), {"org": org, "mapping": mapping_id, "actual": today, "posted": planned_on})
+        assert cash_available == 100
 
     catalog = await api.post(root + "/expense-catalog/commands",
                              json=catalog_command().model_dump(mode="json"))
@@ -478,8 +493,141 @@ async def test_pg_limit_handoff_partial_payment_calendar_and_bdds_are_one_journe
         assert bdds.status_code == 200, bdds.text
         cashflow = bdds.json()["cashflow"]
         assert cashflow["actual"]["outflow"] == actual
+        assert cashflow["actual"]["inflow"] == "0.00"
+        assert cashflow["actual"]["net"] == actual
         assert cashflow["approved_supplier_outflow"] == planned
         assert cashflow["forecast"]["outflow"] == forecast
         assert cashflow["registered_future"]["outflow"] == "0.00"
         assert [row["entry_id"] for row in cashflow["actual_sources"]] == entries
         assert [row["plan_id"] for row in cashflow["approved_supplier_sources"]] == plans
+
+    monkeypatch.setattr(supplier_expense_calendar, "today", lambda: planned_on)
+    planned_payment_line = {
+        "provider": "r543-r951-bank", "account_code": "synthetic", "external_id": "r543-r951-plan-paid-40",
+        "direction": "payment", "operation_date": planned_on.isoformat(), "amount": "40.00", "currency": "BYN",
+        "counterparty_name": "supplier1", "counterparty_identifier": "190000001",
+        "purpose": "Synthetic approved payment for R543-R951-SYNTH", "source_kind": "file",
+        "source_reference": "Synthetic approved supplier payment statement",
+    }
+    planned_payment_source = await api.post(root + "/bank-statement/sources", json={
+        "line": planned_payment_line, "evidence": "Synthetic approved supplier payment statement",
+    })
+    assert planned_payment_source.status_code == 201, planned_payment_source.text
+    planned_payment_command = {
+        "request_key": str(uuid4()), "source_transaction_id": planned_payment_source.json()["source_transaction_id"],
+        "source_digest": planned_payment_source.json()["source_digest"], "policy_id": policy_id,
+        "bank_account": "51", "settlement_account": "60", "settlement_dimensions": {
+            "counterparty": "supplier1", "contract": "carrier-contract", "settlement_document": "R543-R951-SYNTH",
+        }, "posting_date": planned_on.isoformat(), "cash_activity": "operating",
+        "explanation": "Synthetic fulfilment of approved supplier payment plan",
+        "supplier_payment_plan": {"plan_id": str(exact_id), "approval_revision": approved.json()["revision"]},
+    }
+    planned_payment_preview = await api.post(root + "/bank-import/preview", json=planned_payment_command)
+    assert planned_payment_preview.status_code == 200, planned_payment_preview.text
+    assert planned_payment_preview.json()["confirmation_available"] is True
+    planned_payment_confirm = {**planned_payment_command,
+                               "basis_digest": planned_payment_preview.json()["basis_digest"],
+                               "digest": planned_payment_preview.json()["digest"]}
+    planned_payment_posted = await api.post(root + "/bank-import/confirm", json=planned_payment_confirm)
+    assert planned_payment_posted.status_code == 201, planned_payment_posted.text
+    planned_payment_entry_id = planned_payment_posted.json()["entry_id"]
+
+    payment_return_line = {
+        "provider": "r543-r951-bank", "account_code": "synthetic", "external_id": "r543-r951-plan-return-40",
+        "direction": "receipt", "operation_date": planned_on.isoformat(), "amount": "40.00", "currency": "BYN",
+        "counterparty_name": "supplier1", "counterparty_identifier": "190000001",
+        "purpose": "Synthetic return for payment r543-r951-plan-paid-40", "source_kind": "file",
+        "source_reference": "Synthetic supplier payment return statement",
+    }
+    payment_return_source = await api.post(root + "/bank-statement/sources", json={
+        "line": payment_return_line, "evidence": "Synthetic supplier payment return statement",
+    })
+    assert payment_return_source.status_code == 201, payment_return_source.text
+    payment_return_command = {
+        "request_key": str(uuid4()), "source_transaction_id": payment_return_source.json()["source_transaction_id"],
+        "source_digest": payment_return_source.json()["source_digest"], "policy_id": policy_id,
+        "bank_account": "51", "settlement_account": "60", "settlement_dimensions": {
+            "counterparty": "supplier1", "contract": "carrier-contract", "settlement_document": "R543-R951-SYNTH",
+        }, "posting_date": planned_on.isoformat(), "cash_activity": "operating",
+        "explanation": "Synthetic return of the fulfilled supplier payment",
+        "supplier_payment_return": {"original_entry_id": planned_payment_entry_id},
+    }
+    payment_return_preview = await api.post(root + "/bank-import/preview", json=payment_return_command)
+    assert payment_return_preview.status_code == 200, payment_return_preview.text
+    return_basis = payment_return_preview.json()["supplier_payment_return"]
+    assert (return_basis["original_entry_id"], return_basis["plan_id"], return_basis["amount"],
+            return_basis["payable_before"], return_basis["payable_after"], return_basis["cash_inflow"]) == (
+        planned_payment_entry_id, str(exact_id), "40.00", "0.00", "40.00", "40.00",
+    )
+    payment_return_confirm = {**payment_return_command,
+                              "basis_digest": payment_return_preview.json()["basis_digest"],
+                              "digest": payment_return_preview.json()["digest"]}
+    payment_return_posted = await api.post(root + "/bank-import/confirm", json=payment_return_confirm)
+    assert payment_return_posted.status_code == 201, payment_return_posted.text
+    payment_return_entry_id = payment_return_posted.json()["entry_id"]
+
+    return_replay_preview = await api.post(root + "/bank-import/preview", json=payment_return_command)
+    assert return_replay_preview.status_code == 200, return_replay_preview.text
+    assert return_replay_preview.json()["posted"] is True
+    assert return_replay_preview.json()["confirmation_available"] is False
+    return_replay = await api.post(root + "/bank-import/confirm", json=payment_return_confirm)
+    assert return_replay.status_code == 201, return_replay.text
+    assert return_replay.json()["entry_id"] == payment_return_entry_id
+
+    duplicate_return_line = {**payment_return_line, "external_id": "r543-r951-plan-return-40-duplicate"}
+    duplicate_return_source = await api.post(root + "/bank-statement/sources", json={
+        "line": duplicate_return_line, "evidence": "Synthetic duplicate supplier payment return statement",
+    })
+    assert duplicate_return_source.status_code == 201, duplicate_return_source.text
+    duplicate_return_command = {**payment_return_command,
+                                "request_key": str(uuid4()),
+                                "source_transaction_id": duplicate_return_source.json()["source_transaction_id"],
+                                "source_digest": duplicate_return_source.json()["source_digest"]}
+    duplicate_return_preview = await api.post(root + "/bank-import/preview", json=duplicate_return_command)
+    assert duplicate_return_preview.status_code == 422, duplicate_return_preview.text
+
+    from modules.accounting.models import BankImportReceipt, Entry
+    from modules.accounting.supplier_plan_bank import payment_returns
+
+    async with factory() as session:
+        return_rows = await payment_returns(session, org)
+        [returned_payment] = [row for row in return_rows.values()
+                              if row["original_entry_id"] == planned_payment_entry_id]
+        assert returned_payment["entry_id"] == payment_return_entry_id
+        assert returned_payment["amount"] == "40.00"
+        assert await session.scalar(select(func.count(BankImportReceipt.entry_id)).where(
+            BankImportReceipt.organization_id == org,
+            BankImportReceipt.command["supplier_payment_return"]["original_entry_id"].as_integer() ==
+            planned_payment_entry_id,
+        )) == 1
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.id == payment_return_entry_id,
+            Entry.operation == "bank_settlement",
+        )) == 1
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.id == planned_payment_entry_id,
+            Entry.operation == "bank_settlement",
+        )) == 1
+
+    returned_calendar = await api.get(root + "/supplier-expense-calendar/payment-plans", params={
+        "as_of": planned_on.isoformat(),
+    })
+    assert returned_calendar.status_code == 200, returned_calendar.text
+    [returned_payable] = [row for row in returned_calendar.json()["payables"]
+                          if row["source"] and row["source"]["entry_id"] == entry_id]
+    assert returned_payable["outstanding"] == "40.00"
+
+    for year, month in sorted({actual_period, planned_period}):
+        bdds = await api.get(root + "/expense-budgets/analysis", params={
+            "year": year, "month": month, "currency": "BYN", "basis": "bdds",
+        })
+        assert bdds.status_code == 200, bdds.text
+        actual = bdds.json()["cashflow"]["actual"]
+        if (year, month) == actual_period:
+            assert actual["net"] == "-60.00"
+            if actual_period == planned_period:
+                assert actual == {"inflow": "40.00", "outflow": "-100.00", "net": "-60.00"}
+            else:
+                assert actual == {"inflow": "0.00", "outflow": "-60.00", "net": "-60.00"}
+        else:
+            assert actual == {"inflow": "40.00", "outflow": "-40.00", "net": "0.00"}
