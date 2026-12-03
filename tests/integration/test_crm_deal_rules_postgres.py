@@ -16,6 +16,7 @@ from modules.sales.models import (
     Deal,
     DealNextStepBinding,
     DealNextStepTaskReceipt,
+    DealStageEvent,
     DealTask,
     Stage,
 )
@@ -332,3 +333,107 @@ async def test_pg_card_step_recovers_legacy_identity_and_binds_exactly_once(issu
         assert audits[0].detail["changes"]["next_step_at"] == {
             "before": receipt["before"]["next_step_at"], "after": receipt["after"]["next_step_at"],
         }
+
+
+@pytest.mark.asyncio
+async def test_pg_stage_observations_respects_organization_and_seller_scope(issuance_pg):
+    api, factory = issuance_pg
+    installation = await _seed_0220_rows(factory)
+    organization_id = installation["organization_id"]
+    director_name = installation["director_name"]
+    suffix = uuid4().hex[:10]
+    unp = f"{int(uuid4().hex[:8], 16) % 999_999_998 + 1:09d}"
+    entered = datetime(2026, 8, 31, 22, 15)
+    reached = entered + timedelta(days=7)
+    async with factory.begin() as session:
+        foreign_organization = Organization(
+            name=f"Synthetic foreign CRM organization {suffix}", unp=unp, generation=0,
+        )
+        owner_employee = Employee(full_name=f"R9.4 owner {suffix}", department="Продажи", status="active")
+        teammate_employee = Employee(full_name=f"R9.4 teammate {suffix}", department="Продажи", status="active")
+        session.add_all([foreign_organization, owner_employee, teammate_employee])
+        await session.flush()
+
+        owner_name = f"r94-owner-{suffix}"
+        teammate_name = f"r94-teammate-{suffix}"
+        session.add_all([
+            User(
+                username=owner_name, full_name=owner_employee.full_name, employee_id=owner_employee.id,
+                department="Продажи", role="sales", status="active", deal_visibility="own",
+            ),
+            User(
+                username=teammate_name, full_name=teammate_employee.full_name,
+                employee_id=teammate_employee.id, department="Продажи", role="sales",
+                status="active", deal_visibility="own",
+            ),
+            AccessGrant(organization_id=organization_id, subject=owner_name, role="reader"),
+            AccessGrant(organization_id=organization_id, subject=teammate_name, role="reader"),
+        ])
+        await session.flush()
+
+        deals = {}
+        for key, owner_id, scope_id in (
+            ("owner", owner_employee.id, organization_id),
+            ("teammate", teammate_employee.id, organization_id),
+            ("foreign_org", owner_employee.id, foreign_organization.id),
+        ):
+            deal = Deal(
+                number=f"R94-{key}-{suffix}", title=f"Synthetic {key} stage observation",
+                counterparty="Synthetic buyer", owner_id=owner_id, funnel="new_clients", stage="qual",
+                created_at=entered - timedelta(days=1), stage_changed_at=reached,
+            )
+            session.add(deal)
+            await session.flush()
+            deals[key] = deal.id
+            session.add_all([
+                DealOwnership(
+                    deal_id=deal.id, organization_id=scope_id, snapshot={},
+                    evidence="Synthetic R9.4 owner-scope fixture", actor=director_name,
+                ),
+                DealStageEvent(
+                    deal_id=deal.id, from_stage=None, to_stage="new", changed_at=entered,
+                    changed_by=director_name,
+                ),
+                DealStageEvent(
+                    deal_id=deal.id, from_stage="new", to_stage="qual", changed_at=reached,
+                    changed_by=director_name,
+                ),
+            ])
+
+    director = {
+        "X-User": director_name, "X-User-Roles": "director", "X-Expected-Principal": director_name,
+    }
+    seller = {"X-User": owner_name, "X-User-Roles": "sales", "X-Expected-Principal": owner_name}
+    params = {
+        "funnel": "new_clients", "date_from": "2026-09-01", "date_to": "2026-09-30",
+        "as_of": "2026-09-30", "window_days": 14,
+    }
+
+    async def report(headers, **filters):
+        response = await api.get("/sales/pipeline/stage-observations", headers=headers,
+                                 params={**params, **filters})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def completed_ids(result):
+        return {
+            row["deal_id"] for transition in result["transitions"] for row in transition["completed"]
+        }
+
+    director_report = await report(director)
+    assert {row["id"] for row in director_report["deal_sources"]} == {deals["owner"], deals["teammate"]}
+    assert {row["employee_id"] for row in director_report["owners"]} == {
+        owner_employee.id, teammate_employee.id,
+    }
+    assert completed_ids(director_report) == {deals["owner"], deals["teammate"]}
+
+    seller_report = await report(seller)
+    assert {row["id"] for row in seller_report["deal_sources"]} == {deals["owner"]}
+    assert {row["employee_id"] for row in seller_report["owners"]} == {owner_employee.id}
+    assert completed_ids(seller_report) == {deals["owner"]}
+
+    filtered_other_owner = await report(seller, owner_id=teammate_employee.id)
+    assert filtered_other_owner["deal_sources"] == []
+    assert {row["employee_id"] for row in filtered_other_owner["owners"]} == {owner_employee.id}
+    assert completed_ids(filtered_other_owner) == set()
+    assert (await api.get(f"/sales/deals/{deals['teammate']}", headers=seller)).status_code == 404
