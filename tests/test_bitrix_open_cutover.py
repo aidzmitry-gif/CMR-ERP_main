@@ -376,7 +376,7 @@ async def test_task_lead_link_migration_preserves_legacy_and_protects_resolved_l
     from sqlalchemy.exc import DBAPIError, IntegrityError
 
     from modules.leads.models import Lead
-    from modules.sales.models import DealTask, DealTaskCrmLink
+    from modules.sales.models import DealTask
 
     migration = import_module("migrations.versions.0387_bitrix_task_lead_link")
 
@@ -397,9 +397,11 @@ async def test_task_lead_link_migration_preserves_legacy_and_protects_resolved_l
         task = DealTask(title="Synthetic lead task", source_ref="bitrix:task:42")
         session.add_all((lead, task))
         await session.flush()
-        # This row comes from the earlier raw-binding importer.
-        session.add(DealTaskCrmLink(task_id=task.id, ordinal=0, raw_binding="L_10", entity_type="L", source_id="10"))
-        await session.flush()
+        # Insert a legacy binding while the pinned schema still has no lead_id.
+        await session.execute(text("""
+            INSERT INTO sales.deal_task_crm_link (task_id, ordinal, raw_binding, entity_type, source_id)
+            VALUES (:task_id, 0, 'L_10', 'L', '10')
+        """), {"task_id": task.id})
         connection = await session.connection()
         await connection.run_sync(apply, migration.upgrade)
         assert (await session.execute(read_links, {"task_id": task.id})).all() == [(0, "L_10", None)]

@@ -44,6 +44,20 @@ async function invoiceRoute(method: "GET" | "POST" | "PATCH", path: string[]) {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
+it("keeps tasks from a lead private and does not expose upstream failures", async () => {
+  const path = ["sales", "leads", "17", "tasks"];
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response("[]", { headers: {
+    "content-type": "application/json", "cache-control": "public, max-age=600",
+  } })).mockRejectedValueOnce(new Error("Internal upstream details")));
+  const response = await get(path);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
+  const failure = await get(path);
+  expect(failure.status).toBe(500);
+  expect(failure.headers.get("cache-control")).toBe("private, no-store");
+  expect(await failure.text()).not.toContain("Internal upstream details");
+});
+
 it("does not proxy a role from an incomplete development session", async () => {
   vi.stubEnv("NEXT_PUBLIC_AUTH_MODE", "dev");
   vi.mocked(cookies).mockResolvedValueOnce({

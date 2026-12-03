@@ -3,28 +3,31 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Card, CardBody, CardHeader } from "@/components/ui/card";
+import { serverStepInstant } from "@/lib/board";
 import {
-  type ActivityResult, readActivityMessages, readActivityTasks, validActivityId,
+  type ActivityResult, type LeadActivityTask,
+  readActivityMessages, readActivityTasks, readLeadActivityTasks, validActivityId,
 } from "@/lib/lead-activity";
 
-type Props = { dealId?: number; nextStepAt: string | null; nextStepNote: string };
+type Props = { leadId: number; dealId?: number; nextStepAt: string | null; nextStepNote: string };
 
 function dateLabel(value: string | null) {
   if (!value) return "Срок не указан";
-  const date = new Date(/(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`);
-  return Number.isNaN(date.getTime()) ? "Некорректная дата"
-    : `${date.toLocaleString("ru-RU", { timeZone: "Europe/Minsk" })} (Минск)`;
+  const instant = serverStepInstant(value);
+  return instant === null ? "Некорректная дата"
+    : `${new Date(instant).toLocaleString("ru-RU", { timeZone: "Europe/Minsk" })} (Минск)`;
 }
 
-function useFeed<T>(dealId: number, read: (id: number, signal?: AbortSignal) => Promise<ActivityResult<T>>) {
+function useFeed<T>(id: number | undefined, read: (id: number, signal?: AbortSignal) => Promise<ActivityResult<T>>) {
   const [result, setResult] = useState<ActivityResult<T> | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    if (!id) return;
     const controller = new AbortController();
     let active = true;
-    void read(dealId, controller.signal).then((value) => { if (active) setResult(value); });
+    void read(id, controller.signal).then((value) => { if (active) setResult(value); });
     return () => { active = false; controller.abort(); };
-  }, [dealId, read, attempt]);
+  }, [id, read, attempt]);
   return { result, retry: () => { setResult(null); setAttempt((value) => value + 1); } };
 }
 
@@ -41,27 +44,82 @@ function FeedState({ result, retry, empty }: {
   return result.rows.length === 0 ? <p className="text-sm text-muted">{empty}</p> : null;
 }
 
+function TaskFeedProblem({ result, retry, owner }: {
+  result: ActivityResult<unknown> | null; retry: () => void; owner: "lead" | "deal";
+}) {
+  if (result?.status !== "error") return null;
+  const source = owner === "lead" ? "заявки" : "сделки";
+  const message = result.reason === "access" ? `Недостаточно прав для просмотра задач ${source}.`
+    : result.reason === "missing" ? owner === "lead" ? "Заявка недоступна." : "Связанная сделка недоступна."
+      : `Не удалось загрузить задачи ${source}.`;
+  return <div role="alert" className="text-sm text-muted">{message}{" "}
+    <button type="button" onClick={retry} aria-label={`Повторить загрузку задач ${source}`}
+      className="font-semibold text-accent-ink">Повторить</button>
+  </div>;
+}
+
+function taskStatusLabel(status: LeadActivityTask["status"]) {
+  switch (status) {
+    case "in_progress": return "В работе";
+    case "awaiting_control": return "На контроле";
+    case "postponed": return "Отложена";
+    case "done": return "Выполнена";
+    case "canceled": return "Отменена";
+    default: return "Открыта";
+  }
+}
+
+function taskOrder(a: LeadActivityTask, b: LeadActivityTask) {
+  const closed = (task: LeadActivityTask) => Number(task.status === "done" || task.status === "canceled");
+  const deadline = (task: LeadActivityTask) => serverStepInstant(task.due_at ?? "") ?? Number.MAX_SAFE_INTEGER;
+  return closed(a) - closed(b) || deadline(a) - deadline(b) || a.id - b.id;
+}
+
+function LeadActivityTasks({ leadId, dealId }: { leadId: number; dealId?: number }) {
+  const leadTasks = useFeed(leadId, readLeadActivityTasks);
+  const linkedDealId = validActivityId(dealId) ? dealId : undefined;
+  const dealTasks = useFeed(linkedDealId, readActivityTasks);
+  const linkedDealTasks = linkedDealId ? dealTasks.result : null;
+  const rows = new Map<number, LeadActivityTask>();
+  if (leadTasks.result?.status === "ok") {
+    leadTasks.result.rows.forEach((task) => rows.set(task.id, task));
+  }
+  if (linkedDealTasks?.status === "ok") {
+    linkedDealTasks.rows.forEach((task) => {
+      if (!rows.has(task.id)) rows.set(task.id, task);
+    });
+  }
+  const visibleTasks = [...rows.values()].sort(taskOrder);
+  const loading = !leadTasks.result || (linkedDealId && !linkedDealTasks);
+  const allFeedsLoaded = leadTasks.result?.status === "ok"
+    && (!linkedDealId || linkedDealTasks?.status === "ok");
+
+  return <Card>
+    <CardHeader>{linkedDealId ? "Задачи заявки и связанной сделки" : "Задачи заявки"}</CardHeader>
+    <CardBody className="space-y-3">
+      {loading && <p role="status" className="text-sm text-muted">Загрузка задач…</p>}
+      <TaskFeedProblem {...leadTasks} owner="lead" />
+      {linkedDealId && <TaskFeedProblem {...dealTasks} owner="deal" />}
+      {allFeedsLoaded && visibleTasks.length === 0 && (
+        <p className="text-sm text-muted">Задач пока нет.</p>
+      )}
+      {visibleTasks.length > 0 && <ul className="space-y-2">
+        {visibleTasks.map((task) => <li key={task.id} className="rounded-lg bg-sunken p-3 text-sm">
+          <div className="font-semibold text-ink">{task.title}</div>
+          <div className="text-muted">{taskStatusLabel(task.status)} · {dateLabel(task.due_at)}
+            {task.overdue ? " · просрочена" : ""}</div>
+        </li>)}
+      </ul>}
+      {linkedDealId && <Link href={`/crm/deals/${linkedDealId}`} className="text-sm font-semibold text-accent-ink">
+        Открыть сделку CRM-{linkedDealId} для работы с задачами
+      </Link>}
+    </CardBody>
+  </Card>;
+}
+
 function LinkedActivity({ dealId }: { dealId: number }) {
-  const tasks = useFeed(dealId, readActivityTasks);
   const messages = useFeed(dealId, readActivityMessages);
   return <>
-    <Card>
-      <CardHeader>Задачи связанной сделки</CardHeader>
-      <CardBody className="space-y-3">
-        <FeedState {...tasks} empty="В связанной сделке задач пока нет." />
-        {tasks.result?.status === "ok" && <ul className="space-y-2">
-          {tasks.result.rows.map((task) => <li key={task.id} className="rounded-lg bg-sunken p-3 text-sm">
-            <div className="font-semibold text-ink">{task.title}</div>
-            <div className="text-muted">{task.status === "done" ? "Выполнена"
-              : task.status === "canceled" ? "Отменена" : "Открыта"} · {dateLabel(task.due_at)}
-              {task.overdue && task.status === "open" ? " · просрочена" : ""}</div>
-          </li>)}
-        </ul>}
-        <Link href={`/crm/deals/${dealId}`} className="text-sm font-semibold text-accent-ink">
-          Открыть сделку CRM-{dealId} для работы с задачами
-        </Link>
-      </CardBody>
-    </Card>
     <Card>
       <CardHeader>История общения связанной сделки</CardHeader>
       <CardBody className="space-y-3">
@@ -78,7 +136,8 @@ function LinkedActivity({ dealId }: { dealId: number }) {
   </>;
 }
 
-export function LeadActivity({ dealId, nextStepAt, nextStepNote }: Props) {
+export function LeadActivity({ leadId, dealId, nextStepAt, nextStepNote }: Props) {
+  const linkedDealId = validActivityId(dealId) ? dealId : undefined;
   return <>
     <Card>
       <CardHeader>Следующий шаг по лиду</CardHeader>
@@ -89,11 +148,7 @@ export function LeadActivity({ dealId, nextStepAt, nextStepNote }: Props) {
         </> : <p>Следующий шаг по лиду не задан.</p>}
       </CardBody>
     </Card>
-    {validActivityId(dealId) ? <LinkedActivity key={dealId} dealId={dealId} /> : <Card>
-      <CardHeader>Задачи и история общения</CardHeader>
-      <CardBody className="text-sm text-muted">
-        Связанная сделка не указана. Её задачи и история общения пока недоступны.
-      </CardBody>
-    </Card>}
+    <LeadActivityTasks key={`${leadId}:${linkedDealId ?? ""}`} leadId={leadId} dealId={linkedDealId} />
+    {linkedDealId && <LinkedActivity key={linkedDealId} dealId={linkedDealId} />}
   </>;
 }

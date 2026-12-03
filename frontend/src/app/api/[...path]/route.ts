@@ -164,13 +164,16 @@ function isPrivateResponse(method: string, segments: string[]): boolean {
     (method === "GET" && path.length === 3 && (path[2] === "queue" || path[2] === "history"))
     || (method === "POST" && path.length === 4 && path[2] === "queue" && path[3] === "continuation")
   );
+  const leadTasks = method === "GET" && path.length === 4 && path[0] === "sales" && path[1] === "leads"
+    && path[2].length > 0 && path[3] === "tasks";
   const documentBranding = path.length === 4 && path[0] === "sales" && path[1] === "organizations"
     && path[3] === "document-branding";
   const privateChat = path[0] === "sales" && (
     (path[1] === "organizations" && path[3] === "staff-chats")
     || (method === "GET" && path[1] === "chats" && path[2] === "search")
   );
-  return privateChat || documentBranding || salesWorkRead || isTenderResponse(method, segments) || isPrivateInvoiceResponse(method, segments)
+  return privateChat || documentBranding || salesWorkRead || leadTasks
+    || isTenderResponse(method, segments) || isPrivateInvoiceResponse(method, segments)
     || isForeignInvoiceReceipt(method, segments)
     || isSalesWorkCommand(method, segments)
     || isOwnedNextStepTaskV3(method, segments)

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readActivityMessages, readActivityTasks } from "./lead-activity";
+import { readActivityMessages, readActivityTasks, readLeadActivityTasks } from "./lead-activity";
 
 const task = { id: 1, deal_id: 4, title: "Позвонить", kind: "call", due_at: null, status: "open", overdue: false };
 const message = { id: 2, channel: "email", direction: "out", author: "Менеджер", text: "Запись", created_at: "2026-09-13T10:00:00" };
@@ -39,8 +39,28 @@ describe("linked deal activity transport", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => rows }));
     expect(await readActivityTasks(4)).toEqual({ status: "error", reason: "malformed" });
   });
+  it("keeps tasks with a verified secondary binding to the requested deal", async () => {
+    const rows = [
+      { ...task, deal_id: null, crm_links: [{ deal_id: 4 }] },
+      { ...task, id: 2, deal_id: 5, crm_links: [{ deal_id: 5 }, { deal_id: 4 }] },
+    ];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => rows }));
+    expect(await readActivityTasks(4)).toEqual({ status: "ok", rows });
+    expect(await readActivityTasks(6)).toEqual({ status: "error", reason: "malformed" });
+  });
   it.each([[{ ...message, id: -2 }], [{ ...message, text: null }], [message, message]])("rejects malformed messages %j", async (rows) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => rows }));
     expect(await readActivityMessages(4)).toEqual({ status: "error", reason: "malformed" });
   });
+});
+
+it("reads native lead tasks without a deal id and recognises imported active statuses", async () => {
+  const rows = ["in_progress", "awaiting_control", "postponed"].map((status, index) => ({
+    id: index + 1, title: "Позвонить", kind: "call", due_at: null, status, overdue: false,
+  }));
+  const fetcher = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => rows });
+  vi.stubGlobal("fetch", fetcher);
+  const signal = new AbortController().signal;
+  expect(await readLeadActivityTasks(7, signal)).toEqual({ status: "ok", rows });
+  expect(fetcher).toHaveBeenCalledWith("/api/sales/leads/7/tasks", { cache: "no-store", signal });
 });

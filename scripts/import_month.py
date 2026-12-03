@@ -3897,8 +3897,11 @@ def _prepare_bitrix_tasks(
     }
 
 
-async def _validate_existing_bitrix_tasks(s, prepared: dict[str, object]) -> None:
-    """Reject stale, orphaned, or semantically changed imported task rows."""
+async def _validate_existing_bitrix_tasks(
+    s, prepared: dict[str, object], *, reviewed_open_scope: bool = False,
+) -> list:
+    """Validate locked task rows and return exact legacy lead links eligible for completion."""
+    from modules.leads.models import Lead
     from modules.sales.models import Deal, DealTask, DealTaskCrmLink
 
     expected = prepared["expected_semantics"]
@@ -3908,6 +3911,7 @@ async def _validate_existing_bitrix_tasks(s, prepared: dict[str, object]) -> Non
         .with_for_update()
     )).scalars().all()
     seen_refs: set[str] = set()
+    legacy_lead_links = []
     for task in existing:
         source_ref = task.source_ref or ""
         if _BITRIX_TASK_SOURCE_RE.fullmatch(source_ref) is None:
@@ -3923,25 +3927,24 @@ async def _validate_existing_bitrix_tasks(s, prepared: dict[str, object]) -> Non
             if task_deal_number is None:
                 task_deal_number = "__orphan__"
         link_rows = (await s.execute(
-            select(
-                DealTaskCrmLink.ordinal,
-                DealTaskCrmLink.raw_binding,
-                DealTaskCrmLink.entity_type,
-                DealTaskCrmLink.source_id,
-                DealTaskCrmLink.deal_id,
-                Deal.number,
-            )
+            select(DealTaskCrmLink, Deal.number, Lead.message)
             .outerjoin(Deal, Deal.id == DealTaskCrmLink.deal_id)
+            .outerjoin(Lead, Lead.id == DealTaskCrmLink.lead_id)
             .where(DealTaskCrmLink.task_id == task.id)
             .order_by(DealTaskCrmLink.ordinal, DealTaskCrmLink.id)
             .with_for_update(of=DealTaskCrmLink)
         )).all()
         link_semantics = []
-        for ordinal, raw_binding, entity_type, source_id, deal_id, deal_number in link_rows:
-            if deal_id is not None and deal_number is None:
+        for link, deal_number, lead_marker in link_rows:
+            if link.deal_id is not None and deal_number is None:
                 deal_number = "__orphan__"
+            if reviewed_open_scope and link.entity_type == "L":
+                if link.lead_id is None:
+                    legacy_lead_links.append(link)
+                elif lead_marker != f"{LEAD_IMPORT_MARKER}{link.source_id}":
+                    raise ValueError("BITRIX_TASK_CONFLICT")
             link_semantics.append(
-                (ordinal, raw_binding, entity_type, source_id, deal_number)
+                (link.ordinal, link.raw_binding, link.entity_type, link.source_id, deal_number)
             )
         actual = (
             task.title,
@@ -3957,6 +3960,7 @@ async def _validate_existing_bitrix_tasks(s, prepared: dict[str, object]) -> Non
         )
         if actual != expected[source_ref]:
             raise ValueError("BITRIX_TASK_CONFLICT")
+    return legacy_lead_links
 
 
 async def _import_bitrix_tasks(
@@ -3964,6 +3968,8 @@ async def _import_bitrix_tasks(
     prepared: dict[str, object],
     deal_by_number: dict[str, object],
     stats: dict[str, int],
+    *,
+    lead_by_source_id: Mapping[str, int] | None = None,
 ) -> None:
     """Insert source-keyed tasks and their ordered CRM bindings idempotently."""
     from modules.sales.models import DealTask, DealTaskCrmLink
@@ -4002,6 +4008,11 @@ async def _import_bitrix_tasks(
             linked_deal = deal_by_number.get(link["deal_number"])
             if link["deal_number"] is not None and linked_deal is None:
                 raise ValueError("BITRIX_TASK_DEAL_UNRESOLVED")
+            lead_id = None
+            if lead_by_source_id is not None and link["entity_type"] == "L":
+                lead_id = lead_by_source_id.get(link["source_id"])
+                if lead_id is None:
+                    raise ValueError("BITRIX_TASK_LEAD_UNRESOLVED")
             s.add(DealTaskCrmLink(
                 task_id=task.id,
                 ordinal=link["ordinal"],
@@ -4009,6 +4020,7 @@ async def _import_bitrix_tasks(
                 entity_type=link["entity_type"],
                 source_id=link["source_id"],
                 deal_id=linked_deal.id if linked_deal is not None else None,
+                lead_id=lead_id,
             ))
             stats["task_link"] += 1
         stats["task"] += 1
@@ -5077,8 +5089,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             s, onec_sku_catalog
         )
         await _validate_existing_bitrix_deal_item_rows(s, prepared_bitrix_items)
+        legacy_task_lead_links = []
         if prepared_bitrix_tasks is not None:
-            await _validate_existing_bitrix_tasks(s, prepared_bitrix_tasks)
+            legacy_task_lead_links = await _validate_existing_bitrix_tasks(
+                s, prepared_bitrix_tasks, reviewed_open_scope=reviewed_open_scope,
+            )
         if prepared_bitrix_stage_history is not None:
             await _validate_existing_bitrix_stage_events(s, prepared_bitrix_stage_history)
         if prepared_bitrix_timeline_comments is not None:
@@ -5508,6 +5523,20 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             elif link["client_status"] != "matched":
                 stats["crm_directory_unmatched"] += 1
 
+        # --- лиды Bitrix ---
+        existing_leads = set(
+            (await s.execute(select(Lead.message).where(Lead.message.like(f"{LEAD_IMPORT_MARKER}%")))).scalars()
+        )
+        for ld in lead_source_rows:
+            ext = f"{LEAD_IMPORT_MARKER}{ld['ID']}"
+            if ext in existing_leads:
+                continue
+            s.add(Lead(**_bitrix_lead_values(
+                ld, users, _dt_or_nov1(ld.get("DATE_CREATE")), employee_by_portal=reviewed_employees,
+            )))
+            existing_leads.add(ext)
+            stats["lead"] += 1
+
         # --- задачи Bitrix: source ID и упорядоченные CRM bindings ---
         if prepared_bitrix_tasks is not None:
             await s.flush()
@@ -5528,23 +5557,32 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             } if task_deal_numbers else {}
             if task_deal_numbers - set(task_deals_by_number):
                 raise ValueError("BITRIX_TASK_DEAL_UNRESOLVED")
+            task_leads_by_source_id = None
+            if reviewed_open_scope:
+                lead_ids_by_marker = {
+                    f"{LEAD_IMPORT_MARKER}{link['source_id']}": link["source_id"]
+                    for task in prepared_bitrix_tasks["tasks"]
+                    for link in task["links"]
+                    if link["entity_type"] == "L"
+                }
+                task_leads_by_source_id = {}
+                for markers in _chunks(list(lead_ids_by_marker), n=500):
+                    persisted_leads = await s.execute(
+                        select(Lead.message, Lead.id).where(Lead.message.in_(markers))
+                    )
+                    for marker, lead_id in persisted_leads:
+                        source_id = lead_ids_by_marker[marker]
+                        if source_id in task_leads_by_source_id:
+                            raise ValueError("BITRIX_LEAD_CONFLICT")
+                        task_leads_by_source_id[source_id] = lead_id
+                if len(task_leads_by_source_id) != len(lead_ids_by_marker):
+                    raise ValueError("BITRIX_TASK_LEAD_UNRESOLVED")
+                for link in legacy_task_lead_links:
+                    link.lead_id = task_leads_by_source_id[link.source_id]
             await _import_bitrix_tasks(
-                s, prepared_bitrix_tasks, task_deals_by_number, stats
+                s, prepared_bitrix_tasks, task_deals_by_number, stats,
+                lead_by_source_id=task_leads_by_source_id,
             )
-
-        # --- лиды Bitrix ---
-        existing_leads = set(
-            (await s.execute(select(Lead.message).where(Lead.message.like(f"{LEAD_IMPORT_MARKER}%")))).scalars()
-        )
-        for ld in lead_source_rows:
-            ext = f"{LEAD_IMPORT_MARKER}{ld['ID']}"
-            if ext in existing_leads:
-                continue
-            s.add(Lead(**_bitrix_lead_values(
-                ld, users, _dt_or_nov1(ld.get("DATE_CREATE")), employee_by_portal=reviewed_employees,
-            )))
-            existing_leads.add(ext)
-            stats["lead"] += 1
 
         # --- звонки Bitrix ---
         call_deal_numbers = {
@@ -5932,6 +5970,7 @@ async def _destination_reconciliation(
                 task_id: [] for task_id in imported_task_ids
             }
             orphan_link_rows = 0
+            lead_link_mismatches = 0
             if imported_task_ids:
                 destination_task_links = (await session.execute(
                     select(
@@ -5942,8 +5981,10 @@ async def _destination_reconciliation(
                         DealTaskCrmLink.source_id,
                         DealTaskCrmLink.deal_id,
                         Deal.number,
+                        Lead.message,
                     )
                     .outerjoin(Deal, Deal.id == DealTaskCrmLink.deal_id)
+                    .outerjoin(Lead, Lead.id == DealTaskCrmLink.lead_id)
                     .where(DealTaskCrmLink.task_id.in_(imported_task_ids))
                     .order_by(
                         DealTaskCrmLink.task_id,
@@ -5951,10 +5992,14 @@ async def _destination_reconciliation(
                         DealTaskCrmLink.id,
                     )
                 )).all()
-                for task_id, ordinal, raw_binding, entity_type, source_id, deal_id, deal_number in destination_task_links:
+                for (
+                    task_id, ordinal, raw_binding, entity_type, source_id, deal_id, deal_number, lead_marker,
+                ) in destination_task_links:
                     if deal_id is not None and deal_number is None:
                         deal_number = "__orphan__"
                         orphan_link_rows += 1
+                    if reviewed_open_scope and entity_type == "L" and lead_marker != f"{LEAD_IMPORT_MARKER}{source_id}":
+                        lead_link_mismatches += 1
                     links_by_task.setdefault(task_id, []).append(
                         (ordinal, raw_binding, entity_type, source_id, deal_number)
                     )
@@ -5986,7 +6031,7 @@ async def _destination_reconciliation(
                 for source_ref, semantics in expected_task_semantics.items()
             )
             task_mismatches += len(destination_task_refs - expected_task_refs)
-            task_mismatches += duplicate_task_keys + orphan_task_rows + orphan_link_rows
+            task_mismatches += duplicate_task_keys + orphan_task_rows + orphan_link_rows + lead_link_mismatches
             bitrix_task_source_ref_audit = {
                 "expected_keys": len(expected_task_refs),
                 "destination_keys": len(destination_task_refs),
@@ -5995,6 +6040,7 @@ async def _destination_reconciliation(
                 "semantic_match": task_mismatches == 0,
                 "semantic_mismatches": task_mismatches,
                 "orphan_destination_rows": orphan_task_rows + orphan_link_rows,
+                "lead_link_mismatches": lead_link_mismatches,
             }
             destination_task_semantic_rows = [
                 {
@@ -6791,12 +6837,15 @@ async def _destination_reconciliation(
     source_semantic_rows = source_semantic_rows or {}
     for name, expected in source_semantic.items():
         actual = destination_semantic[name]
+        match = expected == actual
+        if reviewed_open_scope and name == "bitrix_tasks" and bitrix_task_source_ref_audit is not None:
+            match = match and bitrix_task_source_ref_audit["semantic_match"]
         fidelity[name] = {
             "expected_rows": expected["rows"],
             "destination_rows": actual["rows"],
             "expected_digest": expected["digest"],
             "destination_digest": actual["digest"],
-            "match": expected == actual,
+            "match": match,
             "classification": _semantic_classification(
                 name,
                 source_semantic_rows.get(name, []),

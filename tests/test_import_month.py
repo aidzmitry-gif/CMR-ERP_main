@@ -1577,6 +1577,8 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("missing-employee", None),
         ("ineligible-employee", None),
         ("lead-outside-scope", None),
+        ("legacy-lead-link", None),
+        ("wrong-native-lead", None),
         ("manual-assignee", None),
         ("explicit-funnel", None),
         ("explicit-missing-history", None),
@@ -1760,6 +1762,9 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     module._run_cli()
     if change is None or explicit:
         module._run_cli()
+    lead_binding_sql = """
+        SELECT id, task_id, ordinal, lead_id FROM deal_task_crm_link WHERE raw_binding = 'L_40'
+    """
     with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
         assert db.execute("SELECT message, name, status, owner_id FROM lead").fetchall() == [
             ("bitrix://lead/40", "Test Lead", "new", 901),
@@ -1768,6 +1773,9 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             ("BX-30", "Test Deal", target_funnel, target_stage, 901),
         ]
         assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 902)]
+        native_lead_id, = db.execute("SELECT id FROM lead WHERE message = 'bitrix://lead/40'").fetchone()
+        lead_binding, = db.execute(lead_binding_sql).fetchall()
+        assert lead_binding[2:] == (1, native_lead_id)
         if explicit:
             deal_id, crm_client_id, crm_contact_id = db.execute(
                 "SELECT id, crm_client_id, crm_contact_id FROM deal"
@@ -1790,6 +1798,49 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                 JOIN crm_timeline_attachment a ON a.comment_id = c.id
             """).fetchall() == [(deal_id, hashlib.sha256(attachment).hexdigest())]
 
+    def reconcile_task_links():
+        capsys.readouterr()
+        with monkeypatch.context() as replay:
+            replay.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
+            module._run_cli()
+        report = json.loads(capsys.readouterr().out)
+        fidelity = report["destination"]["fidelity"]
+        assert fidelity["bitrix_deals"]["match"] and fidelity["bitrix_leads"]["match"]
+        return report
+
+    if change == "legacy-lead-link":
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("UPDATE deal_task_crm_link SET lead_id = NULL WHERE id = ?", (lead_binding[0],))
+            db.commit()
+        report = reconcile_task_links()
+        assert not report["destination"]["fidelity"]["bitrix_tasks"]["match"]
+        audit = report["destination"]["load_counts"]["bitrix_task_source_refs"]
+        assert audit["lead_link_mismatches"] == 1 and not audit["semantic_match"]
+        task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
+        assert task_gap["blocker"] and task_gap["source_ref_semantic_match"] is False
+        module._run_cli()
+        module._run_cli()
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute(lead_binding_sql).fetchall() == [lead_binding]
+        assert reconcile_task_links()["destination"]["fidelity"]["bitrix_tasks"]["match"]
+    if change == "wrong-native-lead":
+        with closing(sqlite3.connect(db_path)) as db:
+            wrong_id = db.execute("INSERT INTO lead (name, message) VALUES ('Other lead', '')").lastrowid
+            db.execute("UPDATE deal_task_crm_link SET lead_id = ? WHERE id = ?", (wrong_id, lead_binding[0]))
+            db.commit()
+        report = reconcile_task_links()
+        assert not report["destination"]["fidelity"]["bitrix_tasks"]["match"]
+        audit = report["destination"]["load_counts"]["bitrix_task_source_refs"]
+        assert audit["lead_link_mismatches"] == 1 and not audit["semantic_match"]
+        task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
+        assert task_gap["blocker"] and task_gap["source_ref_semantic_match"] is False
+        with pytest.raises(SystemExit) as failure:
+            module._run_cli()
+        assert failure.value.code == 2
+        assert capsys.readouterr().err == "import: failed; code=BITRIX_TASK_CONFLICT\n"
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute(lead_binding_sql).fetchall() == [(*lead_binding[:3], wrong_id)]
+
     if change == "manual-assignee":
         with closing(sqlite3.connect(db_path)) as db:
             db.execute("UPDATE deal_task SET assignee_id = 901")
@@ -1802,12 +1853,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 901)]
 
     if change in {None, "manual-assignee", "explicit-funnel"}:
-        capsys.readouterr()
-        monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
-        module._run_cli()
-        report = json.loads(capsys.readouterr().out)
+        report = reconcile_task_links()
         fidelity = report["destination"]["fidelity"]
-        assert fidelity["bitrix_deals"]["match"] and fidelity["bitrix_leads"]["match"]
         assert fidelity["bitrix_tasks"]["match"] is (change != "manual-assignee")
         if explicit:
             stages = report["source"]["stages"]

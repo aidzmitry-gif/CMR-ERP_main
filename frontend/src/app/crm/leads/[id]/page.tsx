@@ -11,8 +11,7 @@ import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-
 
 /**
  * Полная страница лида (открывается двойным кликом по карточке на канбане).
- * Заявка, вложения и следующий шаг лида; активность связанной сделки
- * загружается отдельно с проверкой доступа к сделке.
+ * Задачи заявки и активность связанной сделки загружаются с проверкой доступа к каждой записи.
  */
 export default async function LeadDetailPage({
   params,
@@ -124,7 +123,8 @@ export default async function LeadDetailPage({
                     </CardBody>
                   </Card>
 
-                  <LeadActivity dealId={lead.dealId} nextStepAt={lead.nextStepAt} nextStepNote={lead.nextStepNote} />
+                  <LeadActivity leadId={lead.id} dealId={lead.dealId}
+                    nextStepAt={lead.nextStepAt} nextStepNote={lead.nextStepNote} />
                 </div>
 
                 {/* RIGHT — контактные данные + AI + распределение */}
