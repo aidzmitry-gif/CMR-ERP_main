@@ -5,11 +5,13 @@ from decimal import Decimal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from httpx import AsyncClient, MockTransport, Response
 from sqlalchemy import func, select
 
 from core.domain.models import Sku
 from core.domain.reference import Currency
-from modules.accounting import bank_import
+from core.services import nbrb
+from modules.accounting import bank_import, shipment_auto_post
 from modules.accounting.models import (
     Account,
     BankImportReceipt,
@@ -291,10 +293,9 @@ async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_ref
                 "settlement_allocation": "proportional_carrying",
                 "settlement_rate_date": "posting_date",
             },
-            document_posting={"purchase": {}, "sales": dict(ACCOUNTS)},
+            document_posting={"purchase": {}, "sales": dict(ACCOUNTS), "auto_post_shipments": True},
         )
         session.add(policy)
-        await save_synthetic_rate(session, shipment_day, "300.00")
         await session.commit()
         policy_id = policy.id
     await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=arrival)
@@ -315,16 +316,55 @@ async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_ref
     assert shipment.status_code == 201, shipment.text
     act = shipment.json()
     shipment_path = f"/accounting/organizations/{org}/shipments/{act['source_key']}"
+    source = f"wms:physical-shipment:{org}:{act['source_key']}"
+    shipment_accounting = select(ShipmentAccountingReceipt).where(
+        ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+    )
+    shipment_entries = select(Entry.id).where(
+        Entry.organization_id == org,
+        (Entry.source == source) | Entry.source.startswith(f"{source}:part:"),
+    )
+    bus = core.event_bus
+    assert await bus.relay_pending(factory, core.services, event_types={shipment_auto_post.EVENT_TYPE}) == 1
+    async with factory() as session:
+        assert await shipment_auto_post.automation_for_closing(session, org, act["source_key"]) == {
+            "state": "awaiting_quote", "currency": "USD", "rate_date": shipment_day,
+        }
+        assert await nbrb.quotes_requested(session, ["USD"], shipment_day)
+        assert await session.scalar(shipment_accounting) is None
+        assert (await session.scalars(shipment_entries)).all() == []
+
+    def fake_nbrb(request):
+        assert request.url.params["ondate"] == shipment_day.isoformat()
+        assert request.url.path.endswith("/USD")
+        return Response(200, json={
+            "Cur_Abbreviation": "USD", "Date": shipment_day.isoformat(),
+            "Cur_OfficialRate": "300.00", "Cur_Scale": 100,
+        })
+
+    async with AsyncClient(transport=MockTransport(fake_nbrb)) as provider, factory.begin() as session:
+        await nbrb.quote(session, "USD", shipment_day, client=provider)
+        quote = await nbrb.cached_quote(session, "USD", shipment_day)
+        assert quote is not None
+        bus.emit(session, nbrb.QUOTE_AVAILABLE, {
+            "currency": "USD", "rate_date": shipment_day.isoformat(), "audit_id": quote["audit_id"],
+        })
+    assert await bus.relay_pending(factory, core.services, event_types={nbrb.QUOTE_AVAILABLE}) == 2
+    async with factory() as session:
+        assert await shipment_auto_post.automation_for_closing(session, org, act["source_key"]) == {"state": "queued"}
     posting_preview = await api.get(shipment_path + "/fx-posting-preview")
     assert posting_preview.status_code == 200, posting_preview.text
     assert posting_preview.json()["valuation"]["totals"]["gross_byn"] == "300.00"
-    posted = await api.post(shipment_path + "/fx-confirm", json={
-        "expected_basis_digest": posting_preview.json()["basis_digest"],
-    })
-    assert posted.status_code == 201, posted.text
+    assert await bus.relay_pending(factory, core.services, event_types={shipment_auto_post.RETRY_EVENT}) == 1
+    assert await bus.relay_pending(factory, core.services, event_types={shipment_auto_post.RETRY_EVENT}) == 0
 
     document_ref = f"sales:document:{world['document_id']}"
     async with factory() as session:
+        posted = (await session.scalars(shipment_accounting)).one()
+        assert (posted.act_digest, posted.actor) == (act["digest"], shipment_auto_post.ACTOR)
+        entry_ids = {row["entry_id"] for row in posted.snapshot["pages"]}
+        assert posted.anchor_entry_id in entry_ids
+        assert set((await session.scalars(shipment_entries)).all()) == entry_ids
         receivable = await session.scalar(select(Line).join(Entry, Line.entry_id == Entry.id).where(
             Entry.organization_id == org, Line.account_code == "62", Line.currency == "USD",
             Line.dimensions["settlement_document"].as_string() == document_ref,
