@@ -1417,6 +1417,79 @@ def test_category_seven_substrings_are_not_treated_as_known_stages(stage):
         )
 
 
+@pytest.mark.parametrize(
+    ("category", "stage", "approval_change", "error"),
+    [
+        ("7", "C7:FINAL_INVOICE", None, None),
+        ("7", "C7:NOINVOICE", None, "UNSUPPORTED"),
+        ("7", "C0:FINAL_INVOICE", None, "UNSUPPORTED"),
+        ("4", "C4:NEW", None, "UNSUPPORTED"),
+        ("7", "C7:FINAL_INVOICE", "stale", "APPROVAL_INVALID"),
+        ("7", "C7:FINAL_INVOICE", "missing", "APPROVAL_MISMATCH"),
+        ("7", "C7:FINAL_INVOICE", "target", "APPROVAL_MISMATCH"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_reviewed_deal_routes_require_exact_scope_before_database(
+    monkeypatch, tmp_path, category, stage, approval_change, error,
+):
+    from sqlalchemy import select
+
+    from modules.sales.models import Deal
+
+    module = _module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _make_cache(cache)
+    deal = {**_load_source_deal(cache), "CATEGORY_ID": category, "STAGE_ID": stage}
+    _write_jsonl(cache, "bx_deals", [deal])
+    _write_jsonl(cache, "bx_product_rows", [{"deal_id": deal["ID"], "rows": []}])
+    _seal_private_cache_for_test(cache)
+    db_path = (tmp_path / "reviewed.sqlite3").resolve()
+    _set_load_environment(monkeypatch, cache, db_path)
+    routes = {
+        "format": "CRM-FIN-Q3-001-deal-routes-v1",
+        "deal_source_sha256": hashlib.sha256((cache / "bx_deals.jsonl").read_bytes()).hexdigest(),
+        "routes": [{"category": category, "source_stage": stage,
+                    "target_funnel": "repeat_clients", "target_stage": "rp_invoice"}],
+    }
+    if approval_change == "stale":
+        routes["deal_source_sha256"] = "0" * 64
+    elif approval_change == "missing":
+        routes["routes"].clear()
+    elif approval_change == "target":
+        routes["routes"][0]["target_stage"] = "rp_request"
+    approval_file = (tmp_path / "reviewed-routes.json").resolve()
+    content = json.dumps(routes).encode()
+    approval_file.write_bytes(content)
+    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES", str(approval_file))
+    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES_SHA256", hashlib.sha256(content).hexdigest())
+
+    if error is not None:
+        with pytest.raises(ValueError, match=f"^BITRIX_DEAL_ROUTES_{error}$"):
+            await module.load(reviewed_deals=True)
+        assert not db_path.exists()
+        if error == "UNSUPPORTED":
+            report = module._source_reconciliation()["stages"]
+            assert report["unmapped_supported_stage_rows"] + report["skipped_category_rows"] == 1
+        return
+
+    await module.load(reviewed_deals=True)
+    await module.load(reviewed_deals=True)
+    db = module._isolated_database()
+    try:
+        await db.connect()
+        async with db.session_factory() as session:
+            row, = (await session.scalars(select(Deal))).all()
+            assert (row.number, row.funnel, row.stage) == ("BX-30", "repeat_clients", "rp_invoice")
+            row.stage = "rp_request"
+            await session.commit()
+    finally:
+        await db.disconnect()
+    with pytest.raises(ValueError, match="^BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH$"):
+        await module.load(reviewed_deals=True)
+
+
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
     from datetime import datetime
 

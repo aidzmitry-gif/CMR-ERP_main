@@ -12,6 +12,7 @@
   # IMPORT_ONEC_PURCHASE_MAPPING — абсолютный путь к JSON; импортёр только готовит payload существующей накладной закупки.
   python scripts/import_month.py load-onec    # Sku + StockItem.price из кэша 1С
   python scripts/import_month.py load-prices  # цены SKU из строк реализаций (кэш)
+  python scripts/import_month.py load-reviewed-deals # локальная загрузка с проверкой утверждённых этапов сделок
   python scripts/import_month.py verify       # счётчики по таблицам
   python scripts/import_month.py reconcile    # агрегированная сверка кэша и БД
   python scripts/import_month.py all
@@ -22,6 +23,10 @@ Load-only требует явных переменных ``IMPORT_CACHE_DIR`` (�
 как агрегированный JSON без исходных значений.
 При ``IMPORT_RECONCILE_DETAIL_REPORT`` дополнительно сохраняется приватный
 JSON с деталями расхождений; путь должен быть абсолютным.
+Для load-reviewed-deals задайте абсолютный IMPORT_BITRIX_DEAL_ROUTES и
+IMPORT_BITRIX_DEAL_ROUTES_SHA256. JSON формата CRM-FIN-Q3-001-deal-routes-v1
+содержит deal_source_sha256 (bx_deals из манифеста) и routes с полями
+category, source_stage, target_funnel, target_stage для всех пар в срезе.
 
 Идемпотентность load: контрагент — CounterpartyAlias(source, external_ref) + склейка по УНП;
 сделка — Deal.number = "BX-<id>"; звонок — CallLog.call_id; лид — служебный marker в message;
@@ -43,6 +48,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -2529,26 +2535,10 @@ def _source_reconciliation(
     supported_deals = [
         row for row in deals if str(row.get("CATEGORY_ID") or "0") in ("0", "7")
     ]
-    unmapped_supported = 0
-    for row in supported_deals:
-        category = str(row.get("CATEGORY_ID") or "0")
-        stage = str(row.get("STAGE_ID") or "").split(":", 1)[-1]
-        mapped_stage, _, _ = _map_deal_stage(stage, category)
-        if category == "7":
-            mapped = (
-                mapped_stage in ("rp_won", "rp_lost", "rp_invoice")
-                and (
-                    "WON" in stage
-                    or stage == "LOSE"
-                    or stage in LOST_TITLES
-                    or stage in ("NEW", "PREPARATION", "EXECUTING")
-                    or "INVOICE" in stage
-                )
-            )
-        else:
-            mapped = stage in STAGE_MAP
-        if not mapped:
-            unmapped_supported += 1
+    unmapped_supported = sum(
+        _exact_bitrix_stage(row.get("STAGE_ID"), str(row.get("CATEGORY_ID") or "0")) is None
+        for row in supported_deals
+    )
 
     item_refs = {
         str(item["Номенклатура_Key"])
@@ -3317,6 +3307,72 @@ _BITRIX_CATEGORY_SEVEN_STAGES = frozenset(
 )
 
 
+def _exact_bitrix_stage(stage_id: object, category: str) -> tuple[str, str, str | None] | None:
+    if not isinstance(stage_id, str) or not stage_id or len(stage_id) > 128:
+        return None
+    prefix, separator, suffix = stage_id.partition(":")
+    if separator and prefix != f"C{category}":
+        return None
+    source_stage = suffix if separator else prefix
+    allowed = {"0": STAGE_MAP, "7": _BITRIX_CATEGORY_SEVEN_STAGES}
+    if source_stage not in allowed.get(category, ()):
+        return None
+    return _map_deal_stage(source_stage, category)
+
+
+def _require_reviewed_deal_routes(
+    snapshot: _PrivateCacheSnapshot | None, deals: list[dict],
+) -> dict[str, tuple[str, str]]:
+    if snapshot is None:
+        raise ValueError("BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED")
+    expected = {}
+    by_deal = {}
+    for row in deals:
+        category = str(row.get("CATEGORY_ID"))
+        raw_stage = row.get("STAGE_ID")
+        route = _exact_bitrix_stage(raw_stage, category)
+        if route is None:
+            raise ValueError("BITRIX_DEAL_ROUTES_UNSUPPORTED")
+        stage, funnel, _ = route
+        expected[category, raw_stage] = (funnel, stage)
+        by_deal[f"BX-{row['ID']}"] = (funnel, stage)
+
+    path = Path(os.getenv("IMPORT_BITRIX_DEAL_ROUTES", ""))
+    expected_sha = os.getenv("IMPORT_BITRIX_DEAL_ROUTES_SHA256", "")
+    if not path.is_absolute() or not _SHA256_HEX_RE.fullmatch(expected_sha):
+        raise ValueError("BITRIX_DEAL_ROUTES_APPROVAL_REQUIRED")
+    try:
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected_sha:
+            raise ValueError("approval checksum")
+        approval = json.loads(content, object_pairs_hook=_json_object_without_duplicate_keys)
+        if (
+            not isinstance(approval, dict)
+            or set(approval) != {"format", "deal_source_sha256", "routes"}
+            or approval["format"] != "CRM-FIN-Q3-001-deal-routes-v1"
+            or approval["deal_source_sha256"] != snapshot.entries["bx_deals"][2]
+            or not isinstance(approval["routes"], list)
+        ):
+            raise ValueError("approval scope")
+        approved = {}
+        for row in approval["routes"]:
+            if (
+                not isinstance(row, dict)
+                or set(row) != {"category", "source_stage", "target_funnel", "target_stage"}
+                or not all(isinstance(value, str) for value in row.values())
+            ):
+                raise ValueError("approval route")
+            key = row["category"], row["source_stage"]
+            if key in approved:
+                raise ValueError("duplicate approval route")
+            approved[key] = row["target_funnel"], row["target_stage"]
+    except (OSError, ValueError):
+        raise ValueError("BITRIX_DEAL_ROUTES_APPROVAL_INVALID") from None
+    if approved != expected:
+        raise ValueError("BITRIX_DEAL_ROUTES_APPROVAL_MISMATCH")
+    return by_deal
+
+
 def _bitrix_stage_datetime(value: object) -> datetime | None:
     """Parse stage-history time and normalize aware values to UTC-naive storage."""
     if not isinstance(value, str) or not value:
@@ -3744,28 +3800,10 @@ def _prepare_bitrix_stage_history(
             raise invalid
 
         raw_stage = row.get("STAGE_ID")
-        if (
-            not isinstance(raw_stage, str)
-            or not raw_stage
-            or raw_stage != raw_stage.strip()
-            or len(raw_stage) > 128
-        ):
+        route = _exact_bitrix_stage(raw_stage, category)
+        if route is None:
             raise invalid
-        if ":" in raw_stage:
-            prefix = re.fullmatch(r"C([0-9]+):([^:]+)", raw_stage)
-            if prefix is None or prefix.group(1) != category:
-                raise invalid
-            stage_suffix = prefix.group(2)
-        else:
-            stage_suffix = raw_stage
-        if not stage_suffix or stage_suffix != stage_suffix.strip():
-            raise invalid
-        if category == "0":
-            if stage_suffix not in STAGE_MAP:
-                raise invalid
-        elif stage_suffix not in _BITRIX_CATEGORY_SEVEN_STAGES:
-            raise invalid
-        to_stage, _, _ = _map_deal_stage(raw_stage, category)
+        to_stage, _, _ = route
 
         changed_at = _bitrix_stage_datetime(row.get("CREATED_TIME"))
         if changed_at is None:
@@ -4540,7 +4578,7 @@ async def _eligible_bitrix_employee_ids(session, portal_ids: Iterable[str], *, l
     return eligible
 
 
-async def load() -> None:
+async def load(*, reviewed_deals: bool = False) -> None:
     cache_snapshot = _require_isolated_cache_snapshot()
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
 
@@ -4567,6 +4605,11 @@ async def load() -> None:
     deal_source_rows, duplicate_source_deals, conflicting_source_deals, missing_deal_ids = (
         _deduplicate_source_deals(raw_deal_source_rows)
     )
+    reviewed_routes = {}
+    if reviewed_deals:
+        if conflicting_source_deals or missing_deal_ids:
+            raise ValueError("BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED")
+        reviewed_routes = _require_reviewed_deal_routes(cache_snapshot, deal_source_rows)
     call_source_rows = read_cache("bx_calls")
     prepared_call_deal_links = _prepare_bitrix_call_deal_links(
         call_source_rows, deal_source_rows
@@ -4649,11 +4692,12 @@ async def load() -> None:
     )
 
     db = _isolated_database()
-    if db.is_sqlite:
-        await db.connect()  # dev-режим: создаст таблицы
-    assert db.session_factory is not None
-
-    async with db.session_factory() as s:
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(db.disconnect)
+        if db.is_sqlite:
+            await db.connect()  # dev-режим: создаст таблицы
+        assert db.session_factory is not None
+        s = await stack.enter_async_context(db.session_factory())
         if db.is_sqlite:
             # sqlite3's legacy transaction control does not begin a database
             # transaction for SELECT.  Without a real outer transaction, a
@@ -4663,6 +4707,12 @@ async def load() -> None:
             raw_connection = await connection.get_raw_connection()
             if not raw_connection.driver_connection.in_transaction:
                 await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        for numbers in _chunks(list(reviewed_routes), n=500):
+            stored_routes = await s.execute(
+                select(Deal.number, Deal.funnel, Deal.stage).where(Deal.number.in_(numbers))
+            )
+            if any(reviewed_routes[number] != (funnel, stage) for number, funnel, stage in stored_routes):
+                raise ValueError("BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH")
         onec_sku_existing = await _validate_existing_onec_sku_identities(
             s, onec_sku_catalog
         )
@@ -5245,7 +5295,6 @@ async def load() -> None:
 
         await s.commit()
 
-    await db.disconnect()
     if skipped_categories:
         print("load: пропущены сделки не-продажных воронок Bitrix:", skipped_categories)
     print("load: добавлено —", ", ".join(f"{k}: {v}" for k, v in stats.items()))
@@ -7081,6 +7130,12 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "Задайте IMPORT_ONEC_PURCHASE_ENTITY явным OData-типом Document_* из метаданных 1С"
     ):
         code = "CONFIG_IMPORT_ONEC_PURCHASE_ENTITY_REQUIRED"
+    elif isinstance(exc, ValueError) and str(exc) in {
+        "BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED", "BITRIX_DEAL_ROUTES_UNSUPPORTED",
+        "BITRIX_DEAL_ROUTES_APPROVAL_REQUIRED", "BITRIX_DEAL_ROUTES_APPROVAL_INVALID",
+        "BITRIX_DEAL_ROUTES_APPROVAL_MISMATCH", "BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH",
+    }:
+        code = str(exc)
     else:
         code = "IMPORT_FAILED"
     return f"import: failed; code={code}"
@@ -7092,7 +7147,7 @@ def _run_cli() -> None:
         os.chdir(PROJECT_ROOT)
         # ``all`` contains extraction: reject an unsafe load configuration before any
         # Bitrix/1C request can be made, while keeping extraction-only CLI available.
-        if phase in ("all", "load", "load-onec", "load-prices", "verify", "reconcile"):
+        if phase in ("all", "load", "load-reviewed-deals", "load-onec", "load-prices", "verify", "reconcile"):
             _require_isolated_load()
         if phase in ("extract", "all"):
             extract()
@@ -7104,6 +7159,8 @@ def _run_cli() -> None:
             map_onec_purchases()
         if phase in ("load", "all"):
             asyncio.run(load())
+        if phase == "load-reviewed-deals":
+            asyncio.run(load(reviewed_deals=True))
         if phase == "load-onec":
             asyncio.run(load_onec())
         if phase == "load-prices":
