@@ -208,24 +208,80 @@ async def test_two_orders_and_two_lots_are_pinned_to_the_posted_expense_revision
             ]},
         },
     )
-    created = await api.post(procurement, json={"key": "same-row-lots-and-orders", "document": document})
+    unavailable_article = 99_999
+    held_document = deepcopy(document)
+    held_document["registration"]["period_allocations_by_line"]["1"][1]["article_id"] = unavailable_article
+    created = await api.post(procurement, json={"key": "same-row-lots-and-orders", "document": held_document})
     assert created.status_code == 201, created.text
     expense_id = created.json()["id"]
     detail = f"{procurement}/{expense_id}"
     assert created.json()["automation"]["state"] == "queued"
-    revision = deepcopy(document)
-    revision["registration"]["period_allocations_by_line"]["1"] = orders
-    revised_orders = await api.put(detail, json={"expected_version": 1, "document": revision})
-    assert revised_orders.status_code == 200 and revised_orders.json()["version"] == 2, revised_orders.text
+    revision = deepcopy(held_document)
+    revised_orders = deepcopy(orders)
+    revised_orders[1]["article_id"] = unavailable_article
+    revision["registration"]["period_allocations_by_line"]["1"] = revised_orders
+    order_command = {"expected_version": 1, "document": revision}
+    amount_edit = await api.put(detail, json=order_command)
+    assert amount_edit.status_code == 200 and amount_edit.json()["version"] == 2, amount_edit.text
+    assert amount_edit.json()["automation"]["state"] == "queued"
+    assert [part["amount"] for part in revised_orders] == ["11.00", "9.01"]
+    assert revised_orders[1]["article_id"] == unavailable_article
     revision["expense_lines"][0]["inventory_allocation"]["targets"] = [
         {**lot, "amount": amount} for lot, amount in zip(lots, ("30.00", "20.00"), strict=True)
     ]
-    command = {"expected_version": 2, "document": revision}
-    revised_lots = await api.put(detail, json=command)
+    lot_command = {"expected_version": 2, "document": revision}
+    revised_lots = await api.put(detail, json=lot_command)
     assert revised_lots.status_code == 200 and revised_lots.json()["version"] == 3, revised_lots.text
     assert revised_lots.json()["automation"]["state"] == "queued"
+    lot_replay = await api.put(detail, json=lot_command)
+    assert lot_replay.status_code == 200 and lot_replay.json() == revised_lots.json(), lot_replay.text
 
     services = api._transport.app.state.core.services
+    worker = asyncio.create_task(_background_loop(services))
+    try:
+        async with asyncio.timeout(15):
+            while True:
+                status = await api.get(detail)
+                assert status.status_code == 200, status.text
+                state = status.json()["automation"]["state"]
+                if state == "held":
+                    break
+                assert state == "queued", status.text
+                await asyncio.sleep(0.2)
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+    assert status.json()["version"] == 3 and status.json()["posting"] is None
+    assert status.json()["automation"] == {
+        "state": "held", "reason": f"Строка 1: статья расходов №{unavailable_article} недоступна.",
+    }
+    revisions = status.json()["revisions"]
+    assert [row["version"] for row in revisions] == [1, 2, 3]
+    assert [
+        [(part["amount"], part["article_id"]) for part in row["document"]["registration"]
+         ["period_allocations_by_line"]["1"]]
+        for row in revisions
+    ] == [
+        [("9.00", orders[0]["article_id"]), ("11.01", unavailable_article)],
+        [("11.00", orders[0]["article_id"]), ("9.01", unavailable_article)],
+        [("11.00", orders[0]["article_id"]), ("9.01", unavailable_article)],
+    ]
+    assert [
+        [target["amount"] for target in row["document"]["expense_lines"][0]
+         ["inventory_allocation"]["targets"]]
+        for row in revisions
+    ] == [["28.00", "22.00"], ["28.00", "22.00"], ["30.00", "20.00"]]
+    async with factory() as session:
+        assert await session.scalar(select(Entry.id).where(
+            Entry.organization_id == org, Entry.source == f"procurement:additional-expense:{expense_id}",
+        )) is None
+
+    revision["registration"]["period_allocations_by_line"]["1"][1]["article_id"] = orders[1]["article_id"]
+    correction_command = {"expected_version": 3, "document": revision}
+    corrected = await api.put(detail, json=correction_command)
+    assert corrected.status_code == 200 and corrected.json()["version"] == 4, corrected.text
+    assert corrected.json()["automation"]["state"] == "queued"
     worker = asyncio.create_task(_background_loop(services))
     try:
         async with asyncio.timeout(15):
@@ -242,15 +298,19 @@ async def test_two_orders_and_two_lots_are_pinned_to_the_posted_expense_revision
         with suppress(asyncio.CancelledError):
             await worker
     posting = status.json()["posting"]
-    assert posting["version"] == 3
-    repeat = await api.put(detail, json=command)
+    assert posting["version"] == 4
+    before_repair = deepcopy(status.json()["revisions"][2]["document"])
+    after_repair = status.json()["revisions"][3]["document"]
+    before_repair["registration"]["period_allocations_by_line"]["1"][1]["article_id"] = orders[1]["article_id"]
+    assert before_repair == after_repair
+    repeat = await api.put(detail, json=correction_command)
     assert repeat.status_code == 200 and repeat.json() == status.json(), repeat.text
 
     async with factory() as session:
         [entry] = (await session.scalars(select(Entry).where(
             Entry.organization_id == org, Entry.source == f"procurement:additional-expense:{expense_id}",
         ))).all()
-        assert (entry.id, entry.source_version, entry.actor) == (posting["entry_id"], 3, ACTOR)
+        assert (entry.id, entry.source_version, entry.actor) == (posting["entry_id"], 4, ACTOR)
         lines = (await session.scalars(select(Line).where(Line.entry_id == entry.id))).all()
         assert sorted((line.account_code, line.side, line.amount) for line in lines) == sorted(
             (account, side, Decimal(amount)) for account, side, amount in (
@@ -263,11 +323,11 @@ async def test_two_orders_and_two_lots_are_pinned_to_the_posted_expense_revision
     archive = await _archive_quarter(api, accounting, entry, vat_line)
     assert archive["report"]["pnl"]["profit"] == "167.99"
     [archived_entry] = archive["late_cost_reviews"]["2026-09"]["entries"]
-    assert (archived_entry["entry_id"], archived_entry["source_version"]) == (entry.id, 3)
+    assert (archived_entry["entry_id"], archived_entry["source_version"]) == (entry.id, 4)
     assert {(line["dimensions"]["lot"], line["amount"]) for line in archived_entry["lines"]
             if line["account"] == "41.2"} == {("LOT-A", "18.00"), ("LOT-B", "20.00")}
     source_rows = archive["expense_plan_fact"]["accrual"]["months"]["2026-09"]["sources"]
-    assert all(row["entry_id"] == entry.id and row["period_expense_source"]["source_version"] == 3
+    assert all(row["entry_id"] == entry.id and row["period_expense_source"]["source_version"] == 4
                for row in source_rows)
     assert sorted((
         row["period_expense_source"]["line_number"], row["article_id"], row["amount"],

@@ -929,3 +929,62 @@ async def test_pg_seller_task_command_retries_once_and_reconciles(issuance_pg):
         assert reconciled["result"]["created_task"] == task
         assert reconciled["result"]["current_task"] == task
         assert await ordinary_task_counts(session, world["deal_id"], body["request_key"]) == expected_counts
+
+
+@pytest.mark.asyncio
+async def test_pg_seller_meeting_transition_binds_existing_task_after_refresh(issuance_pg):
+    api, factory = issuance_pg
+    async with factory() as session:
+        world = await _make_next_step_world(session, api)
+
+    deal_id = world["deal_id"]
+    path = f"/sales/deals/{deal_id}"
+    headers = {"X-User": world["owner_username"], "X-User-Roles": "sales"}
+    snapshot_fields = ("funnel", "stage", "next_step", "next_step_at")
+    initial = await api.get(path, headers=headers)
+    assert initial.status_code == 200, initial.text
+    initial_deal = initial.json()
+    command = {"stage": "meeting", "expected_transition": {
+        "version": 1, **{key: initial_deal[key] for key in snapshot_fields},
+    }}
+    missing = await api.patch(path, headers=headers, json=command)
+    assert missing.status_code == 422, missing.text
+    assert missing.json()["detail"] == {"code": "crm_stage_fields_required", "missing": ["meeting_task"]}
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    scheduled = now + timedelta(days=2)
+    meeting = await api.post(f"{path}/tasks", headers=headers, json={
+        "title": "Встреча с покупателем", "kind": "meeting", "due_at": scheduled.isoformat(),
+    })
+    assert meeting.status_code == 201, meeting.text
+    task_id = meeting.json()["id"]
+    async with factory() as session:
+        before_counts = await counts(session, deal_id)
+        assert before_counts["tasks"] == 1
+
+    edited = await api.patch(path, headers=headers, json={
+        "next_step": "Уточнить состав заказа", "next_step_at": (now - timedelta(days=1)).isoformat(),
+    })
+    assert edited.status_code == 200, edited.text
+    conflict = await api.patch(path, headers=headers, json=command)
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["detail"] == "Deal transition changed; refresh before saving"
+
+    cleared = await api.patch(path, headers=headers, json={"next_step": None, "next_step_at": None})
+    assert cleared.status_code == 200, cleared.text
+    current = (await api.get(path, headers=headers)).json()
+    fresh_command = {"stage": "meeting", "expected_transition": {
+        "version": 1, **{key: current[key] for key in snapshot_fields},
+    }}
+    moved = await api.patch(path, headers=headers, json=fresh_command)
+    assert moved.status_code == 200, moved.text
+    updated = moved.json()
+    assert updated["stage"] == "meeting" and updated["meeting_step_task_id"] == task_id
+    assert updated["next_step"] == "Встреча с покупателем"
+    assert datetime.fromisoformat(updated["next_step_at"]) == scheduled.replace(tzinfo=None)
+    replay = await api.patch(path, headers=headers, json=fresh_command)
+    assert replay.status_code == 409, replay.text
+    async with factory() as session:
+        binding = await session.get(DealMeetingStep, deal_id)
+        assert binding.task_id == task_id
+        assert await counts(session, deal_id) == before_counts
