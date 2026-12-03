@@ -1459,11 +1459,7 @@ async def test_reviewed_deal_routes_require_exact_scope_before_database(
         routes["routes"].clear()
     elif approval_change == "target":
         routes["routes"][0]["target_stage"] = "rp_request"
-    approval_file = (tmp_path / "reviewed-routes.json").resolve()
-    content = json.dumps(routes).encode()
-    approval_file.write_bytes(content)
-    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES", str(approval_file))
-    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES_SHA256", hashlib.sha256(content).hexdigest())
+    _set_reviewed_route_approval(monkeypatch, tmp_path, routes)
 
     if error is not None:
         with pytest.raises(ValueError, match=f"^BITRIX_DEAL_ROUTES_{error}$"):
@@ -1488,6 +1484,83 @@ async def test_reviewed_deal_routes_require_exact_scope_before_database(
         await db.disconnect()
     with pytest.raises(ValueError, match="^BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH$"):
         await module.load(reviewed_deals=True)
+
+
+def _set_reviewed_route_approval(monkeypatch, tmp_path, routes):
+    approval_file = (tmp_path / "reviewed-routes.json").resolve()
+    content = json.dumps(routes).encode()
+    approval_file.write_bytes(content)
+    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES", str(approval_file))
+    monkeypatch.setenv("IMPORT_BITRIX_DEAL_ROUTES_SHA256", hashlib.sha256(content).hexdigest())
+
+
+@pytest.mark.parametrize("drift", ["source", "seller", "duplicate-source"])
+@pytest.mark.asyncio
+async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tmp_path, drift):
+    from sqlalchemy import select
+
+    from modules.leads.models import Lead
+
+    module = _module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _make_cache(cache)
+    lead, = _load_jsonl_for_test(cache, "bx_leads")
+    _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
+    _seal_private_cache_for_test(cache)
+    _set_load_environment(monkeypatch, cache, (tmp_path / "reviewed.sqlite3").resolve())
+    _set_reviewed_route_approval(monkeypatch, tmp_path, {
+        "format": "CRM-FIN-Q3-001-deal-routes-v1",
+        "deal_source_sha256": hashlib.sha256((cache / "bx_deals.jsonl").read_bytes()).hexdigest(),
+        "routes": [{"category": "0", "source_stage": "WON",
+                    "target_funnel": "new_clients", "target_stage": "won"}],
+    })
+    await module.load(reviewed_deals=True)
+    await module.load(reviewed_deals=True)
+
+    async def current_leads():
+        db = module._isolated_database()
+        try:
+            await db.connect()
+            async with db.session_factory() as session:
+                result = await session.execute(select(Lead.id, Lead.message, Lead.name, Lead.product).order_by(Lead.id))
+                return result.all()
+        finally:
+            await db.disconnect()
+
+    initial, = await current_leads()
+    assert initial.message == "bitrix://lead/40" and initial.name == initial.product == "Test Lead"
+    leads = [lead, {**lead, "ID": "41", "TITLE": "New synthetic lead"}]
+    expected_name = initial.name
+    if drift == "source":
+        leads[0] = {**lead, "TITLE": "Changed in source"}
+    elif drift == "duplicate-source":
+        leads.append(lead)
+    else:
+        expected_name = "Changed by seller"
+        db = module._isolated_database()
+        try:
+            await db.connect()
+            async with db.session_factory() as session:
+                saved = await session.get(Lead, initial.id)
+                saved.name = expected_name
+                await session.commit()
+        finally:
+            await db.disconnect()
+    _write_jsonl(cache, "bx_leads", leads)
+    _seal_private_cache_for_test(cache)
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(module, "_store_bitrix_timeline_attachment_blobs", lambda *_: pytest.fail("reached the blob write path"))
+        with pytest.raises(ValueError, match="^BITRIX_LEAD_CONFLICT$"):
+            await module.load(reviewed_deals=True)
+    assert await current_leads() == [(initial.id, initial.message, expected_name, initial.product)]
+
+    # The historical importer still preserves existing records and loads new ones.
+    await module.load()
+    saved, added = await current_leads()
+    assert saved == (initial.id, initial.message, expected_name, initial.product)
+    assert added.message == "bitrix://lead/41" and added.product == "New synthetic lead"
 
 
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():

@@ -2717,26 +2717,14 @@ def _source_reconciliation(
 
     source_lead_semantic = []
     for row in leads:
-        marker = f"{LEAD_IMPORT_MARKER}{row.get('ID')}"
+        values = _bitrix_lead_values(
+            row, users_by_id, _naive(row.get("DATE_CREATE")) or datetime.fromisoformat(FROM_ISO)
+        )
+        marker = values["message"]
         source_identity_ids.setdefault("bitrix_leads", {}).setdefault(
             marker, str(row.get("ID") or "")
         )
-        name = f"{row.get('NAME') or ''} {row.get('LAST_NAME') or ''}".strip()
-        source_lead_semantic.append(
-            {
-                "identity": marker,
-                "source": LEAD_SOURCE_MAP.get(str(row.get("SOURCE_ID") or ""), "site"),
-                "name": (name or (row.get("TITLE") or ""))[:255],
-                "company": (row.get("COMPANY_TITLE") or "")[:255],
-                "phone": (_first_value(row.get("PHONE")) or "")[:64] or None,
-                "email": (_first_value(row.get("EMAIL")) or "")[:128] or None,
-                "product": (row.get("TITLE") or "")[:128],
-                "message": marker,
-                "status": LEAD_STATUS_MAP.get(str(row.get("STATUS_ID") or "NEW"), "rejected"),
-                "assigned_to": users_by_id.get(str(row.get("ASSIGNED_BY_ID") or ""), "")[:128],
-                "created_at": _naive(row.get("DATE_CREATE")) or datetime.fromisoformat(FROM_ISO),
-            }
-        )
+        source_lead_semantic.append({"identity": marker, **values})
 
     source_call_semantic = []
     source_call_deal_links = call_deal_expected_links or {}
@@ -3265,6 +3253,49 @@ def _first_value(multifield) -> str | None:
     if isinstance(multifield, list) and multifield:
         return (multifield[0].get("VALUE") or "").strip() or None
     return None
+
+
+def _bitrix_lead_values(row: dict, users: dict[str, str], created_at: datetime) -> dict:
+    name = f"{row.get('NAME') or ''} {row.get('LAST_NAME') or ''}".strip()
+    return {
+        "source": LEAD_SOURCE_MAP.get(str(row.get("SOURCE_ID") or ""), "site"),
+        "name": (name or (row.get("TITLE") or ""))[:255],
+        "company": (row.get("COMPANY_TITLE") or "")[:255],
+        "phone": (_first_value(row.get("PHONE")) or "")[:64] or None,
+        "email": (_first_value(row.get("EMAIL")) or "")[:128] or None,
+        "product": (row.get("TITLE") or "")[:128],
+        "message": f"{LEAD_IMPORT_MARKER}{row.get('ID')}",
+        "status": LEAD_STATUS_MAP.get(str(row.get("STATUS_ID") or "NEW"), "rejected"),
+        "assigned_to": users.get(str(row.get("ASSIGNED_BY_ID") or ""), "")[:128],
+        "created_at": created_at,
+    }
+
+
+async def _validate_existing_bitrix_leads(session, rows: list[dict], users: dict[str, str]) -> None:
+    from modules.leads.models import Lead
+
+    expected = {}
+    for row in rows:
+        source_id = str(row.get("ID") or "")
+        if not re.fullmatch(r"[1-9][0-9]*", source_id):
+            raise ValueError("BITRIX_LEAD_CONFLICT")
+        values = _bitrix_lead_values(
+            row, users, _naive(row.get("DATE_CREATE")) or datetime.fromisoformat(FROM_ISO)
+        )
+        marker = values["message"]
+        if marker in expected:
+            raise ValueError("BITRIX_LEAD_CONFLICT")
+        expected[marker] = values
+
+    seen = set()
+    for markers in _chunks(list(expected), n=500):
+        persisted = await session.scalars(select(Lead).where(Lead.message.in_(markers)))
+        for lead in persisted:
+            if lead.message in seen or any(
+                getattr(lead, field) != value for field, value in expected[lead.message].items()
+            ):
+                raise ValueError("BITRIX_LEAD_CONFLICT")
+            seen.add(lead.message)
 
 
 def _dec(raw, default="0") -> Decimal:
@@ -4597,6 +4628,7 @@ async def load(*, reviewed_deals: bool = False) -> None:
     from modules.sales.models import CallLog, Deal
 
     user_source_rows = read_cache("bx_users")
+    lead_source_rows = read_cache("bx_leads")
     users = {u["ID"]: f"{u.get('NAME', '')} {u.get('LAST_NAME', '')}".strip()
              for u in user_source_rows}
     companies = {c["ID"]: c for c in read_cache("bx_companies")}
@@ -4652,7 +4684,7 @@ async def load(*, reviewed_deals: bool = False) -> None:
     prepared_bitrix_timeline_comments = (
         _prepare_bitrix_timeline_comments(
             raw_deal_source_rows,
-            read_cache("bx_leads"),
+            lead_source_rows,
             timeline_comment_rows,
             user_source_rows,
             allow_files=binary_cache_v2,
@@ -4713,6 +4745,8 @@ async def load(*, reviewed_deals: bool = False) -> None:
             )
             if any(reviewed_routes[number] != (funnel, stage) for number, funnel, stage in stored_routes):
                 raise ValueError("BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH")
+        if reviewed_deals:
+            await _validate_existing_bitrix_leads(s, lead_source_rows, users)
         onec_sku_existing = await _validate_existing_onec_sku_identities(
             s, onec_sku_catalog
         )
@@ -5158,24 +5192,11 @@ async def load(*, reviewed_deals: bool = False) -> None:
         existing_leads = set(
             (await s.execute(select(Lead.message).where(Lead.message.like(f"{LEAD_IMPORT_MARKER}%")))).scalars()
         )
-        for ld in read_cache("bx_leads"):
+        for ld in lead_source_rows:
             ext = f"{LEAD_IMPORT_MARKER}{ld['ID']}"
             if ext in existing_leads:
                 continue
-            status_id = str(ld.get("STATUS_ID") or "NEW")
-            name = f"{ld.get('NAME') or ''} {ld.get('LAST_NAME') or ''}".strip()
-            s.add(Lead(
-                source=LEAD_SOURCE_MAP.get(str(ld.get("SOURCE_ID") or ""), "site"),
-                name=(name or (ld.get("TITLE") or ""))[:255],
-                company=(ld.get("COMPANY_TITLE") or "")[:255],
-                phone=(_first_value(ld.get("PHONE")) or "")[:64] or None,
-                email=(_first_value(ld.get("EMAIL")) or "")[:128] or None,
-                product=(ld.get("TITLE") or "")[:128],
-                message=ext,
-                status=LEAD_STATUS_MAP.get(status_id, "rejected"),
-                assigned_to=users.get(str(ld.get("ASSIGNED_BY_ID") or ""), "")[:128],
-                created_at=_dt_or_nov1(ld.get("DATE_CREATE")),
-            ))
+            s.add(Lead(**_bitrix_lead_values(ld, users, _dt_or_nov1(ld.get("DATE_CREATE")))))
             existing_leads.add(ext)
             stats["lead"] += 1
 
