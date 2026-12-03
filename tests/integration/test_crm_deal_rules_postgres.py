@@ -437,3 +437,114 @@ async def test_pg_stage_observations_respects_organization_and_seller_scope(issu
     assert {row["employee_id"] for row in filtered_other_owner["owners"]} == {owner_employee.id}
     assert completed_ids(filtered_other_owner) == set()
     assert (await api.get(f"/sales/deals/{deals['teammate']}", headers=seller)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_pg_stage_observations_historical_owner_choices_follow_cutoff(issuance_pg):
+    api, factory = issuance_pg
+    installation = await _seed_0220_rows(factory)
+    organization_id = installation["organization_id"]
+    director_name = installation["director_name"]
+    suffix = uuid4().hex[:10]
+    foreign_unp = f"{int(uuid4().hex[:8], 16) % 999_999_998 + 1:09d}"
+    entered = datetime(2026, 8, 31, 22, 15)
+    reached = entered + timedelta(days=7)
+    after_cutoff = datetime(2026, 10, 1, 9)
+    async with factory() as session:
+        other_stage = await session.scalar(select(Stage).where(
+            Stage.funnel != "new_clients", Stage.kind == "normal", Stage.is_active.is_(True),
+        ).order_by(Stage.funnel, Stage.sort_order))
+    assert other_stage is not None, "Historical funnel fixture needs an active stage outside new_clients"
+
+    async with factory.begin() as session:
+        foreign_organization = Organization(
+            name=f"Synthetic historical foreign organization {suffix}", unp=foreign_unp, generation=0,
+        )
+        employees = {
+            key: Employee(full_name=f"R9.4 {key} {suffix}", department="Продажи", status="active")
+            for key in ("left", "stayed", "entered", "foreign")
+        }
+        session.add_all([foreign_organization, *employees.values()])
+        await session.flush()
+        users = {
+            key: f"r94-historical-{key}-{suffix}" for key in employees
+        }
+        session.add_all([
+            User(
+                username=users[key], full_name=employee.full_name, employee_id=employee.id,
+                department="Продажи", role="sales", status="active", deal_visibility="own",
+            )
+            for key, employee in employees.items()
+        ])
+        session.add_all([
+            AccessGrant(organization_id=organization_id, subject=users[key], role="reader")
+            for key in ("left", "stayed", "entered")
+        ])
+        session.add(AccessGrant(
+            organization_id=foreign_organization.id, subject=users["foreign"], role="reader",
+        ))
+        await session.flush()
+
+        deal_ids = {}
+        cases = (
+            # A: in new_clients at the cutoff, then moved to another funnel.
+            ("left", organization_id, other_stage.funnel, other_stage.code,
+             [(None, "new", entered), ("new", "qual", reached), ("qual", other_stage.code, after_cutoff)]),
+            # B: remained in new_clients through and after the cutoff.
+            ("stayed", organization_id, "new_clients", "qual",
+             [(None, "new", entered), ("new", "qual", reached)]),
+            # C: created earlier but entered new_clients only after the cutoff.
+            ("entered", organization_id, "new_clients", "qual",
+             [(None, other_stage.code, entered), (other_stage.code, "new", after_cutoff),
+              ("new", "qual", after_cutoff + timedelta(days=7))]),
+            # D: valid target-funnel history, but owned by another organization.
+            ("foreign", foreign_organization.id, "new_clients", "qual",
+             [(None, "new", entered), ("new", "qual", reached)]),
+        )
+        for key, scope_id, current_funnel, current_stage, events in cases:
+            deal = Deal(
+                number=f"R94-HIST-{key}-{suffix}", title=f"Synthetic historical owner {key}",
+                counterparty="Synthetic buyer", owner_id=employees[key].id,
+                funnel=current_funnel, stage=current_stage, created_at=entered - timedelta(days=1),
+                stage_changed_at=events[-1][2],
+            )
+            session.add(deal)
+            await session.flush()
+            deal_ids[key] = deal.id
+            session.add(DealOwnership(
+                deal_id=deal.id, organization_id=scope_id, snapshot={},
+                evidence="Synthetic historical owner-choice fixture", actor=director_name,
+            ))
+            session.add_all([
+                DealStageEvent(
+                    deal_id=deal.id, from_stage=origin, to_stage=target, changed_at=changed_at,
+                    changed_by=director_name,
+                )
+                for origin, target, changed_at in events
+            ])
+        await session.commit()
+
+    director = {"X-User": director_name, "X-User-Roles": "director"}
+    params = {
+        "funnel": "new_clients", "date_from": "2026-09-01", "date_to": "2026-09-30",
+        "as_of": "2026-09-30", "window_days": 14,
+    }
+
+    async def report(**filters):
+        response = await api.get("/sales/pipeline/stage-observations", headers=director,
+                                 params={**params, **filters})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def owner_options(result):
+        return {row["employee_id"] for row in result["owners"]}
+
+    no_filter = await report()
+    owner_left = await report(owner_id=employees["left"].id)
+    owner_stayed = await report(owner_id=employees["stayed"].id)
+    expected_owners = {employees["left"].id, employees["stayed"].id}
+    assert owner_options(no_filter) == expected_owners
+    assert owner_options(owner_left) == owner_options(owner_stayed) == expected_owners
+    assert {row["id"] for row in no_filter["deal_sources"]} == {deal_ids["left"], deal_ids["stayed"]}
+    assert {row["id"] for row in owner_left["deal_sources"]} == {deal_ids["left"]}
+    assert {row["id"] for row in owner_stayed["deal_sources"]} == {deal_ids["stayed"]}
