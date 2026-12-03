@@ -102,3 +102,6 @@ efd57b186a3985f7aabd09e2a44d7debda7856ce:frontend/src/lib/procurement-rfq.test.t
 8daefb3098a4b1e4553e7c465b5cb08b4ac16a3c:scripts/check_reference_catalog_ui.py:generic-api-key:12
 b75dd70f4b2b3db7028bd15b389d57f84c3332ab:scripts/check_reference_catalog_ui.py:generic-api-key:11
 f9884650757b4c5d7727f03b2163599a7968d02f:scripts/check_reference_catalog_ui.py:generic-api-key:12
+# Test UUIDs for the browser auth-generation marker, which grants no access.
+36902c7fce80cef2526bbfdd498ae6530bd7ac95:frontend/src/components/kanban/deals-workspace.test.tsx:generic-api-key:102
+36902c7fce80cef2526bbfdd498ae6530bd7ac95:frontend/src/components/kanban/deals-workspace.test.tsx:generic-api-key:405
