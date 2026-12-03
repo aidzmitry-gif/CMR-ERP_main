@@ -886,7 +886,12 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
         with Operations.context(MigrationContext.configure(connection)):
             migration[action]()
 
-    definition = text("SELECT pg_get_functiondef('accounting.validate_shipment_costs(integer)'::regprocedure)")
+    definition = text("""
+        SELECT ARRAY[
+            pg_get_functiondef('accounting.validate_shipment_costs(integer)'::regprocedure),
+            pg_get_functiondef('accounting.monetary_resale_return_basis(integer,integer,text,integer,integer)'::regprocedure)
+        ]
+    """)
     weighted_validator = text("SELECT to_regprocedure('accounting.validate_weighted_shipment_costs(integer)') IS NOT NULL")
     async with factory() as session:
         connection = await session.connection()

@@ -669,15 +669,31 @@ async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count
         acts.append(issued.json())
         await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE])
 
+    return_context = await _r998_return_baseline(api, factory, world, acts[0], today)
+    return {
+        "api": api, "factory": factory, "world": world, "org": org, "today": today,
+        "policy_id": policy_id, "contract_code": contract_code, "acts": acts, **return_context,
+        "seller_headers": {"X-User": seller_username, "X-User-Roles": "sales"},
+        "other_seller_headers": {"X-User": other_username, "X-User-Roles": "sales"},
+        "invoice_path": f"/sales/organizations/{org}/invoices/{world['document_id']}",
+        "progress_path": (
+            f"/sales/organizations/{org}/deals/{world['ids']['deal']}"
+            f"/document-register/{world['document_id']}/shipment-progress"
+        ),
+    }
+
+
+async def _r998_return_baseline(api, factory, world, act, today):
+    org = world["ids"]["org"]
     _actor(api, world, "accounting")
     async with factory.begin() as session:
         grant = await session.scalar(select(AccessGrant).where(
             AccessGrant.organization_id == org, AccessGrant.subject == world["accountant_username"],
         ))
         grant.role = "chief"
-    shipment_path = f"/accounting/organizations/{org}/shipments/{acts[0]['source_key']}"
+    shipment_path = f"/accounting/organizations/{org}/shipments/{act['source_key']}"
     basis = await api.get(shipment_path + "/return-basis")
-    assert basis.status_code == 200 and basis.json()["act_digest"] == acts[0]["digest"], basis.text
+    assert basis.status_code == 200 and basis.json()["act_digest"] == act["digest"], basis.text
     coverage = [
         {
             "line_source": lot["line_source"], "lot": lot["lot"],
@@ -690,7 +706,7 @@ async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count
     attestation = await api.post(shipment_path + "/return-reconciliation", json={
         "request_key": str(uuid4()),
         "expected_previous_record_id": history.json()["latest_recorded_record_id"],
-        "act_digest": acts[0]["digest"], "cutoff_date": today.isoformat(),
+        "act_digest": act["digest"], "cutoff_date": today.isoformat(),
         "attestation_reason": "Synthetic zero returns before R998 acceptance",
         "evidence_refs": ["test:r998-zero-return-baseline"], "lots": coverage,
     })
@@ -704,20 +720,11 @@ async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count
         grant.role = "accountant"
 
     _actor(api, world, "wms")
-    intake_basis = await api.get(f"/wms/organizations/{org}/shipments/{acts[0]['source_key']}/return-intake-basis")
+    intake_basis = await api.get(f"/wms/organizations/{org}/shipments/{act['source_key']}/return-intake-basis")
     assert intake_basis.status_code == 200 and intake_basis.json()["post_eligible"], intake_basis.text
     return {
-        "api": api, "factory": factory, "world": world, "org": org, "today": today,
-        "policy_id": policy_id, "contract_code": contract_code, "acts": acts, "baseline": baseline,
-        "selected_lot": intake_basis.json()["lots"][0], "shipment_path": shipment_path,
-        "seller_headers": {"X-User": seller_username, "X-User-Roles": "sales"},
-        "other_seller_headers": {"X-User": other_username, "X-User-Roles": "sales"},
-        "invoice_path": f"/sales/organizations/{org}/invoices/{world['document_id']}",
-        "progress_path": (
-            f"/sales/organizations/{org}/deals/{world['ids']['deal']}"
-            f"/document-register/{world['document_id']}/shipment-progress"
-        ),
-        "latest_intake_id": None,
+        "baseline": baseline, "selected_lot": intake_basis.json()["lots"][0],
+        "shipment_path": shipment_path, "latest_intake_id": None,
     }
 
 
@@ -781,6 +788,28 @@ async def _r998_post_return(context, prepared):
     return plan, posted.json()["receipt"]
 
 
+async def _admit_verified_return(context, prepared, returned):
+    api, world = context["api"], context["world"]
+    _actor(api, world, "wms")
+    admission_path = (
+        f"/wms/organizations/{context['org']}/shipments/{context['acts'][0]['source_key']}"
+        f"/return-intakes/{prepared['intake_key']}/admission"
+    )
+    available = await api.get(admission_path)
+    assert available.status_code == 200 and available.json()["admission_eligible"], available.text
+    command = {
+        "request_key": str(uuid4()), "warehouse_id": context["selected_lot"]["warehouse_id"],
+        "expected_state": "quality_final", "expected_quality_digest": prepared["quality_digest"],
+        "expected_accounting_digest": returned["digest"],
+    }
+    admitted = await api.post(admission_path, json=command)
+    assert admitted.status_code == 201, admitted.text
+    replay = await api.post(admission_path, json=command)
+    assert replay.status_code == 201 and replay.json()["replayed"], replay.text
+    assert replay.json()["admission"] == admitted.json()["admission"]
+    return admitted.json()["admission"]
+
+
 @pytest.mark.asyncio
 async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuance_pg):  # noqa: F811
     from core.domain.models import Counterparty, Sku
@@ -813,24 +842,8 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
     [returned_line] = returned["lines"]
     assert returned_line["restored_cost_byn"] == "30.00"
 
-    _actor(api, world, "wms")
-    admission_path = (
-        f"/wms/organizations/{org}/shipments/{act['source_key']}"
-        f"/return-intakes/{prepared['intake_key']}/admission"
-    )
-    available = await api.get(admission_path)
-    assert available.status_code == 200 and available.json()["admission_eligible"], available.text
-    admission_command = {
-        "request_key": str(uuid4()), "warehouse_id": context["selected_lot"]["warehouse_id"],
-        "expected_state": "quality_final", "expected_quality_digest": prepared["quality_digest"],
-        "expected_accounting_digest": returned["digest"],
-    }
-    admitted = await api.post(admission_path, json=admission_command)
-    assert admitted.status_code == 201, admitted.text
-    admission_replay = await api.post(admission_path, json=admission_command)
-    assert admission_replay.status_code == 201 and admission_replay.json()["replayed"], admission_replay.text
-    assert admission_replay.json()["admission"] == admitted.json()["admission"]
-    [origin] = admitted.json()["admission"]["lines"]
+    admission = await _admit_verified_return(context, prepared, returned)
+    [origin] = admission["lines"]
     assert (origin["accounting_line_id"], origin["quantity"], origin["lot"]) == (
         returned_line["accounting_line_id"], "2.00", f"return:{returned_line['quality_line_id']}",
     )
@@ -872,7 +885,7 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
         resale_ids = {**world["ids"], "deal": resale_deal.id, "item": resale_item.id}
         warehouse_name = warehouse.name
 
-    issue_day = date.fromisoformat(admitted.json()["admission"]["admitted_on"])
+    issue_day = date.fromisoformat(admission["admitted_on"])
     resale_base = {
         "organization_id": org, "currency": "BYN", "document_date": issue_day.isoformat(),
         "valid_until": issue_day.isoformat(),
@@ -913,7 +926,16 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
 
     core = api._transport.app.state.core
     resale_acts = []
-    for _ in range(2):
+    for index in range(2):
+        if index:
+            async with factory() as session:
+                new_origin = await _accepted_origin(
+                    api, session, resale_ids, "3.00", arrival_date=issue_day.isoformat(),
+                    net_amount="105.00", source_dates=(issue_day.isoformat(), issue_day.isoformat()),
+                )
+            await _post_receipt_lot_costs(api, factory, org, context["policy_id"], [
+                {**resale_world, "origin": new_origin, "receipt_quantity": "3.00"},
+            ], on=issue_day)
         endpoint, shipment = await _one_native_partial(api, resale_world, quantity="1.00")
         shipment["operation_date"] = issue_day.isoformat()
         assert shipment["lines"][0]["origin_slices"] == [{
@@ -931,7 +953,9 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
 
     assert len({row["act_id"] for row in resale_acts}) == 2
     async with factory() as session:
-        for resale_act, expected_pool in zip(resale_acts, ((18, 270), (17, 255)), strict=True):
+        for resale_act, expected_pool, expected_cost in zip(
+            resale_acts, ((18, 270), (20, 360)), ("15.00", "18.00"), strict=True,
+        ):
             source = f"wms:physical-shipment:{org}:{resale_act['source_key']}"
             receipt, = (await session.scalars(select(ShipmentAccountingReceipt).where(
                 ShipmentAccountingReceipt.organization_id == org,
@@ -940,7 +964,7 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
             [cost] = receipt.snapshot["costs"]
             [mapping] = receipt.snapshot["mapping"]
             assert (cost["issue_cost_byn"], cost["dimensions"]["lot"], mapping["lot"],
-                    mapping["cost_byn"]) == ("15.00", origin["lot"], origin["lot"], "15.00")
+                    mapping["cost_byn"]) == (expected_cost, origin["lot"], origin["lot"], expected_cost)
             assert (Decimal(cost["book_quantity"]), Decimal(cost["book_value_byn"])) == expected_pool
             assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt).where(
                 ShipmentAccountingReceipt.organization_id == org,
@@ -949,6 +973,40 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
             assert await session.scalar(select(func.count()).select_from(Entry).where(
                 Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
             )) == 1
+
+    second_act = resale_acts[-1]
+    second_context = {**context, "world": resale_world, "acts": [second_act], **await _r998_return_baseline(
+        api, factory, resale_world, second_act, context["today"],
+    )}
+    second_lot = second_context["selected_lot"]
+    assert (second_lot["lot"], second_lot["receipt_line_id"]) == (origin["lot"], origin["receipt_line_id"])
+    second_prepared = await _r998_receive_return(second_context, "1.00")
+    second_plan, second_return = await _r998_post_return(second_context, second_prepared)
+    assert second_plan["totals"]["restored_cost_byn"] == "18.00"
+    assert second_return["totals"]["gross_byn"] == "90.00"
+    [second_line] = second_return["lines"]
+    assert second_line["original_cogs_byn"] == second_line["restored_cost_byn"] == "18.00"
+    second_admission = await _admit_verified_return(second_context, second_prepared, second_return)
+    [second_origin] = second_admission["lines"]
+    assert (second_origin["accounting_line_id"], second_origin["quantity"], second_origin["lot"]) == (
+        second_line["accounting_line_id"], "1.00", f"return:{second_line['quality_line_id']}",
+    )
+    async with factory() as session:
+        sale = await session.scalar(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org,
+            ShipmentAccountingReceipt.act_digest == second_act["digest"],
+        ))
+        receipt, = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.shipment_receipt_id == sale.id,
+        ))).all()
+        [resale_origin] = receipt.snapshot["monetary_resale_origins"]
+        assert resale_origin["basis"]["sale_entry_id"] == sale.anchor_entry_id
+        assert resale_origin["basis"]["origin"]["line_id"] == returned_line["accounting_line_id"]
+        return_inventory = await session.get(Line, second_line["accounting_line_id"])
+        assert (return_inventory.side, return_inventory.quantity, return_inventory.amount) == (
+            "debit", Decimal("1.00"), Decimal("18.00"),
+        )
 
 
 @pytest.mark.asyncio
