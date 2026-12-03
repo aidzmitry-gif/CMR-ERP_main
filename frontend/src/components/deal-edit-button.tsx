@@ -132,11 +132,14 @@ export function DealEditButton({
             }} onTransferred={finishSaved} /> : (
           <div
             onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-label="Редактировать сделку"
+            aria-modal="true"
             className="w-full max-w-md rounded-2xl bg-surface p-5 shadow-pop"
           >
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-lg font-semibold text-ink">Редактировать сделку</h3>
-              <button onClick={close} disabled={saving} className="text-faint hover:text-muted">
+              <button onClick={close} disabled={saving} aria-label="Закрыть" className="text-faint hover:text-muted">
                 <X size={20} />
               </button>
             </div>
