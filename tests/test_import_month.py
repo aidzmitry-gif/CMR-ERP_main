@@ -1574,9 +1574,13 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("terminal-route", "DESTINATION_STAGE"),
         ("card-only-approval", "CACHE_MISMATCH"),
         ("related-data-reseal", "CACHE_MISMATCH"),
+        ("missing-employee", None),
+        ("ineligible-employee", None),
+        ("manual-assignee", None),
     ],
 )
 def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch, tmp_path, capsys, change, error):
+    import asyncio
     import sqlite3
     from contextlib import closing
 
@@ -1596,7 +1600,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     _write_jsonl(cache, "bx_leads", [lead])
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
-    _seal_private_cache_for_test(cache)
+    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "L_40"])])
+    _seal_private_cache_for_test(cache, include_tasks=True)
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
     _set_reviewed_route_approval(monkeypatch, tmp_path, {
@@ -1629,7 +1634,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
 
     if change == "related-data-reseal":
         _write_jsonl(cache, "bx_users", [{"ID": "1", "NAME": "Different seller"}])
-        _seal_private_cache_for_test(cache)
+        _seal_private_cache_for_test(cache, include_tasks=True)
     if error:
         monkeypatch.setattr(module, "_isolated_database", lambda: pytest.fail("opened database"))
         with pytest.raises(SystemExit) as failure:
@@ -1646,21 +1651,59 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             result = verify_scope(*args, **kwargs)
             _write_jsonl(cache, "bx_leads", [{**lead, "TITLE": "Replacement title"}])
             _write_jsonl(cache, "bx_deals", [{**deal, "TITLE": "Replacement deal"}])
-            _seal_private_cache_for_test(cache)
+            _seal_private_cache_for_test(cache, include_tasks=True)
             return result
 
         monkeypatch.setattr(module, "_verify_bitrix_open_scope", verify_then_replace_cache)
+
+    asyncio.run(_seed_bitrix_owner_account(module, username="bitrix:1", employee_id=901))
+    if change != "missing-employee":
+        asyncio.run(_seed_bitrix_owner_account(
+            module, username="bitrix:7001", employee_id=902,
+            status="disabled" if change == "ineligible-employee" else "active",
+        ))
+    if change in {"missing-employee", "ineligible-employee"}:
+        with pytest.raises(SystemExit) as failure:
+            module._run_cli()
+        assert failure.value.code == 2
+        assert capsys.readouterr().err == "import: failed; code=BITRIX_OPEN_OWNER_UNRESOLVED\n"
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM deal").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM lead").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM deal_task").fetchone() == (0,)
+        return
 
     module._run_cli()
     if change is None:
         module._run_cli()
     with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
-        assert db.execute("SELECT message, name, status FROM lead").fetchall() == [
-            ("bitrix://lead/40", "Test Lead", "new"),
+        assert db.execute("SELECT message, name, status, owner_id FROM lead").fetchall() == [
+            ("bitrix://lead/40", "Test Lead", "new", 901),
         ]
-        assert db.execute("SELECT number, title, funnel, stage FROM deal").fetchall() == [
-            ("BX-30", "Test Deal", "new_clients", "invoice"),
+        assert db.execute("SELECT number, title, funnel, stage, owner_id FROM deal").fetchall() == [
+            ("BX-30", "Test Deal", "new_clients", "invoice", 901),
         ]
+        assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 902)]
+
+    if change == "manual-assignee":
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("UPDATE deal_task SET assignee_id = 901")
+            db.commit()
+        with pytest.raises(SystemExit) as failure:
+            module._run_cli()
+        assert failure.value.code == 2
+        assert capsys.readouterr().err == "import: failed; code=BITRIX_TASK_CONFLICT\n"
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 901)]
+
+    if change in {None, "manual-assignee"}:
+        capsys.readouterr()
+        monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
+        module._run_cli()
+        report = json.loads(capsys.readouterr().out)
+        fidelity = report["destination"]["fidelity"]
+        assert fidelity["bitrix_deals"]["match"] and fidelity["bitrix_leads"]["match"]
+        assert fidelity["bitrix_tasks"]["match"] is (change is None)
 
 
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():

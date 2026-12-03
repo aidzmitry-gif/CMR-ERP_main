@@ -15,6 +15,7 @@
   python scripts/import_month.py load-reviewed-deals # локальная загрузка с проверкой утверждённых этапов сделок
   python scripts/import_month.py verify-bitrix-open-scope # сверка состава открытых карточек без БД
   python scripts/import_month.py load-reviewed-open-bitrix # репетиция загрузки сверенного пакета в SQLite
+  python scripts/import_month.py reconcile-reviewed-open-bitrix # сверка той же репетиции с назначениями
   python scripts/import_month.py verify       # счётчики по таблицам
   python scripts/import_month.py reconcile    # агрегированная сверка кэша и БД
   python scripts/import_month.py all
@@ -37,6 +38,8 @@ CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и so
 Для load-reviewed-open-bitrix используйте те же параметры среза и карту сделок
 из load-reviewed-deals. В cache_sha256 закрепите все группы из манифеста кэша:
 при загрузке сохраняются и связанные данные из этих групп.
+Назначение сохраняется по заранее настроенной активной учётной записи
+bitrix:<ID> с однозначным employee_id. Неразрешённое назначение блокирует запись.
 
 Идемпотентность load: контрагент — CounterpartyAlias(source, external_ref) + склейка по УНП;
 сделка — Deal.number = "BX-<id>"; звонок — CallLog.call_id; лид — служебный marker в message;
@@ -3266,9 +3269,13 @@ def _first_value(multifield) -> str | None:
     return None
 
 
-def _bitrix_lead_values(row: dict, users: dict[str, str], created_at: datetime) -> dict:
+def _bitrix_lead_values(
+    row: dict, users: dict[str, str], created_at: datetime,
+    *, employee_by_portal: Mapping[str, int] | None = None,
+) -> dict:
     name = f"{row.get('NAME') or ''} {row.get('LAST_NAME') or ''}".strip()
-    return {
+    portal_id = str(row.get("ASSIGNED_BY_ID") or "")
+    values = {
         "source": LEAD_SOURCE_MAP.get(str(row.get("SOURCE_ID") or ""), "site"),
         "name": (name or (row.get("TITLE") or ""))[:255],
         "company": (row.get("COMPANY_TITLE") or "")[:255],
@@ -3277,12 +3284,18 @@ def _bitrix_lead_values(row: dict, users: dict[str, str], created_at: datetime) 
         "product": (row.get("TITLE") or "")[:128],
         "message": f"{LEAD_IMPORT_MARKER}{row.get('ID')}",
         "status": LEAD_STATUS_MAP.get(str(row.get("STATUS_ID") or "NEW"), "rejected"),
-        "assigned_to": users.get(str(row.get("ASSIGNED_BY_ID") or ""), "")[:128],
+        "assigned_to": users.get(portal_id, "")[:128],
         "created_at": created_at,
     }
+    if employee_by_portal is not None:
+        values["owner_id"] = employee_by_portal.get(portal_id)
+    return values
 
 
-async def _validate_existing_bitrix_leads(session, rows: list[dict], users: dict[str, str]) -> None:
+async def _validate_existing_bitrix_leads(
+    session, rows: list[dict], users: dict[str, str],
+    *, employee_by_portal: Mapping[str, int] | None = None,
+) -> None:
     from modules.leads.models import Lead
 
     expected = {}
@@ -3291,7 +3304,8 @@ async def _validate_existing_bitrix_leads(session, rows: list[dict], users: dict
         if not re.fullmatch(r"[1-9][0-9]*", source_id):
             raise ValueError("BITRIX_LEAD_CONFLICT")
         values = _bitrix_lead_values(
-            row, users, _naive(row.get("DATE_CREATE")) or datetime.fromisoformat(FROM_ISO)
+            row, users, _naive(row.get("DATE_CREATE")) or datetime.fromisoformat(FROM_ISO),
+            employee_by_portal=employee_by_portal,
         )
         marker = values["message"]
         if marker in expected:
@@ -3540,6 +3554,7 @@ _BITRIX_TASK_BINDING_RE = re.compile(r"^([A-Za-z0-9]{1,32})_([1-9][0-9]*)$")
 def _prepare_bitrix_tasks(
     task_rows: list[dict], deal_rows: list[dict], *,
     admitted_deal_numbers: dict[str, str] | None = None,
+    employee_by_portal: Mapping[str, int] | None = None,
 ) -> dict[str, object]:
     """Validate task identity and source links before opening the destination DB."""
     invalid = ValueError("BITRIX_TASK_INVALID")
@@ -3620,6 +3635,11 @@ def _prepare_bitrix_tasks(
                 raise invalid from None
             if len(source_responsible_id) > 64:
                 raise invalid
+        assignee_id = None
+        if employee_by_portal is not None and source_responsible_id is not None:
+            assignee_id = employee_by_portal.get(source_responsible_id)
+            if assignee_id is None:
+                raise ValueError("BITRIX_OPEN_OWNER_UNRESOLVED")
 
         raw_status = row.get("status")
         if isinstance(raw_status, bool):
@@ -3704,7 +3724,7 @@ def _prepare_bitrix_tasks(
             source_status_code,
             status,
             due_at,
-            None,
+            assignee_id,
             task_deal_number,
             tuple(
                 (
@@ -3723,7 +3743,7 @@ def _prepare_bitrix_tasks(
             "source_status_code": source_status_code,
             "status": status,
             "due_at": due_at,
-            "assignee_id": None,
+            "assignee_id": assignee_id,
             "deal_number": task_deal_number,
             "links": prepared_links,
             "semantics": semantics,
@@ -3739,7 +3759,7 @@ def _prepare_bitrix_tasks(
             "source_status_code": source_status_code,
             "status": status,
             "due_at": due_at,
-            "assignee_id": None,
+            "assignee_id": assignee_id,
             "deal_number": task_deal_number,
             "links": [
                 (
@@ -3852,7 +3872,7 @@ async def _import_bitrix_tasks(
             description_in_bbcode=source_task["description_in_bbcode"],
             source_responsible_id=source_task["source_responsible_id"],
             source_status_code=source_task["source_status_code"],
-            assignee_id=None,
+            assignee_id=source_task["assignee_id"],
             due_at=source_task["due_at"],
             status=source_task["status"],
         )
@@ -4716,6 +4736,16 @@ async def _eligible_bitrix_employee_ids(session, portal_ids: Iterable[str], *, l
     return eligible
 
 
+async def _reviewed_bitrix_employee_ids(session, leads, deals, tasks, *, lock: bool) -> dict[str, int]:
+    portal_ids = {str(row.get("ASSIGNED_BY_ID") or "") for row in [*leads, *deals]}
+    portal_ids.update(str(row.get("responsibleId") or "") for row in tasks)
+    portal_ids.difference_update(("", "0"))
+    matched = await _eligible_bitrix_employee_ids(session, portal_ids, lock=lock)
+    if matched.keys() != portal_ids:
+        raise ValueError("BITRIX_OPEN_OWNER_UNRESOLVED")
+    return matched
+
+
 async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = False) -> None:
     cache_snapshot = _require_isolated_cache_snapshot()
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
@@ -4771,9 +4801,10 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         (cache_snapshot is not None and "bx_tasks" in cache_snapshot.entries)
         or task_source_path.is_file()
     )
+    task_source_rows = read_cache("bx_tasks") if task_source_available else None
     prepared_bitrix_tasks = (
-        _prepare_bitrix_tasks(read_cache("bx_tasks"), raw_deal_source_rows)
-        if task_source_available else None
+        _prepare_bitrix_tasks(task_source_rows, raw_deal_source_rows)
+        if task_source_rows is not None and not reviewed_open_scope else None
     )
     onec_counterparties = read_cache("onec_counterparties")
     onec_sku_rows = read_cache("onec_sku")
@@ -4859,14 +4890,33 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             raw_connection = await connection.get_raw_connection()
             if not raw_connection.driver_connection.in_transaction:
                 await connection.exec_driver_sql("BEGIN IMMEDIATE")
+        reviewed_employees = None
+        reviewed_deal_owners = {}
+        if reviewed_open_scope:
+            reviewed_employees = await _reviewed_bitrix_employee_ids(
+                s, lead_source_rows, raw_deal_source_rows, task_source_rows or [], lock=True,
+            )
+            reviewed_deal_owners = {
+                f"BX-{row['ID']}": reviewed_employees.get(str(row["ASSIGNED_BY_ID"]))
+                for row in raw_deal_source_rows
+            }
+            if task_source_rows is not None:
+                prepared_bitrix_tasks = _prepare_bitrix_tasks(
+                    task_source_rows, raw_deal_source_rows, employee_by_portal=reviewed_employees,
+                )
         for numbers in _chunks(list(reviewed_routes), n=500):
             stored_routes = await s.execute(
-                select(Deal.number, Deal.funnel, Deal.stage).where(Deal.number.in_(numbers))
+                select(Deal.number, Deal.funnel, Deal.stage, Deal.owner_id).where(Deal.number.in_(numbers))
             )
-            if any(reviewed_routes[number] != (funnel, stage) for number, funnel, stage in stored_routes):
-                raise ValueError("BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH")
+            for number, funnel, stage, owner_id in stored_routes:
+                if reviewed_routes[number] != (funnel, stage):
+                    raise ValueError("BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH")
+                if reviewed_open_scope and reviewed_deal_owners[number] != owner_id:
+                    raise ValueError("BITRIX_OPEN_OWNER_CONFLICT")
         if reviewed_deals:
-            await _validate_existing_bitrix_leads(s, lead_source_rows, users)
+            await _validate_existing_bitrix_leads(
+                s, lead_source_rows, users, employee_by_portal=reviewed_employees,
+            )
         onec_sku_existing = await _validate_existing_onec_sku_identities(
             s, onec_sku_catalog
         )
@@ -5195,8 +5245,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             if str(row.get("PORTAL_USER_ID") or "").strip() not in ("", "0")
         }
         eligible_employee_by_bitrix_id = await _eligible_bitrix_employee_ids(
-            s, assigned_bitrix_ids | call_portal_user_ids, lock=True
+            s, (assigned_bitrix_ids if reviewed_employees is None else set()) | call_portal_user_ids,
+            lock=True,
         )
+        if reviewed_employees is not None:
+            eligible_employee_by_bitrix_id.update(reviewed_employees)
         new_deal_owner_ids = {
             str(row.get("ID") or ""): eligible_employee_by_bitrix_id[
                 str(row.get("ASSIGNED_BY_ID") or "").strip()
@@ -5316,7 +5369,9 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             ext = f"{LEAD_IMPORT_MARKER}{ld['ID']}"
             if ext in existing_leads:
                 continue
-            s.add(Lead(**_bitrix_lead_values(ld, users, _dt_or_nov1(ld.get("DATE_CREATE")))))
+            s.add(Lead(**_bitrix_lead_values(
+                ld, users, _dt_or_nov1(ld.get("DATE_CREATE")), employee_by_portal=reviewed_employees,
+            )))
             existing_leads.add(ext)
             stats["lead"] += 1
 
@@ -5502,6 +5557,8 @@ async def _destination_reconciliation(
     cache_snapshot: _PrivateCacheSnapshot | None = None,
     bitrix_call_expected_deal_links: dict[str, str | None] | None = None,
     bitrix_task_expected_semantics: dict[str, tuple] | None = None,
+    *,
+    reviewed_open_scope: bool = False,
 ) -> dict:
     from core.domain.models import Contact, Counterparty, CounterpartyAlias, Sku, User
     from modules.finance.models import Payment, PaymentAllocation
@@ -5534,6 +5591,25 @@ async def _destination_reconciliation(
     onec_sku_identity_expected = onec_sku_identity_expected or {}
     destination_task_semantic_rows = []
     async with db.session_factory() as session:
+        if reviewed_open_scope and source_semantic_rows is not None:
+            leads = _load_jsonl("bx_leads", cache_snapshot)
+            deals = _load_jsonl("bx_deals", cache_snapshot)
+            tasks = _load_jsonl("bx_tasks", cache_snapshot)
+            employees = await _reviewed_bitrix_employee_ids(session, leads, deals, tasks, lock=False)
+            for group, rows, prefix in (
+                ("bitrix_leads", leads, LEAD_IMPORT_MARKER), ("bitrix_deals", deals, "BX-"),
+            ):
+                owners_by_identity = {
+                    f"{prefix}{row['ID']}": employees.get(str(row["ASSIGNED_BY_ID"])) for row in rows
+                }
+                for row in source_semantic_rows[group]:
+                    row["owner_id"] = owners_by_identity[row["identity"]]
+                source_semantic[group] = _semantic_summary(source_semantic_rows[group])
+            if bitrix_task_expected_semantics is not None:
+                reviewed_tasks = _prepare_bitrix_tasks(tasks, deals, employee_by_portal=employees)
+                bitrix_task_expected_semantics = reviewed_tasks["expected_semantics"]
+                source_semantic_rows["bitrix_tasks"] = reviewed_tasks["source_semantic_rows"]
+                source_semantic["bitrix_tasks"] = _semantic_summary(source_semantic_rows["bitrix_tasks"])
         if source_semantic_rows is not None:
             # Owner identity depends on the active 1C/CRM employee crosswalk in this DB.
             # Resolve it with the same rule as load so owner drift is visible in fidelity.
@@ -6347,6 +6423,7 @@ async def _destination_reconciliation(
                 "stage": row.stage,
                 "funnel": row.funnel,
                 "owner": row.owner,
+                **({"owner_id": row.owner_id} if reviewed_open_scope else {}),
                 "deal_date": row.deal_date,
                 "closed_date": row.closed_date,
                 "lost_comment": row.lost_comment,
@@ -6369,6 +6446,7 @@ async def _destination_reconciliation(
                 "message": row.message,
                 "status": row.status,
                 "assigned_to": row.assigned_to,
+                **({"owner_id": row.owner_id} if reviewed_open_scope else {}),
                 "created_at": row.created_at,
             }
             for row in leads
@@ -6615,11 +6693,16 @@ async def _destination_reconciliation(
     }
 
 
-async def reconcile() -> None:
+async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     """Сверить локальный кэш с изолированной БД и вывести только агрегаты."""
     aggregate_path = _resolve_report_path("IMPORT_RECONCILE_REPORT")
     detail_path = _resolve_report_path("IMPORT_RECONCILE_DETAIL_REPORT")
     cache_snapshot = _require_isolated_cache_snapshot()
+    if reviewed_open_scope:
+        _verify_bitrix_open_scope(
+            cache_snapshot, {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS},
+            for_load=True,
+        )
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
     _guard_report_paths(
         cache_dir,
@@ -6703,6 +6786,7 @@ async def reconcile() -> None:
             cache_snapshot,
             bitrix_call_expected_deal_links,
             bitrix_task_expected_semantics,
+            reviewed_open_scope=reviewed_open_scope,
         )
     finally:
         await db.disconnect()
@@ -7278,6 +7362,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE",
+        "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
     }:
         code = str(exc)
     else:
@@ -7315,6 +7400,8 @@ def _run_cli() -> None:
             asyncio.run(load_prices())
         if phase == "reconcile":
             asyncio.run(reconcile())
+        if phase == "reconcile-reviewed-open-bitrix":
+            asyncio.run(reconcile(reviewed_open_scope=True))
         if phase in ("verify", "all"):
             asyncio.run(verify())
     except Exception as exc:
