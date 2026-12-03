@@ -3,8 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { InstanceOrganizationGate } from "@/components/instance-organization-gate";
 import { searchAccountingSkus, type AccountingSku } from "@/lib/accounting-skus";
-import { OpeningRequestError, openingRequest, pasteOpeningRows, readOpeningDraft, type OpeningContext, type OpeningDocument,
-  type OpeningResult, type OpeningRow } from "@/lib/accounting-opening-stock";
+import { OpeningRequestError, openingColumns, openingRequest, openingRowLimit, pasteOpeningRows, readOpeningCsv,
+  readOpeningDraft, type OpeningContext, type OpeningDocument, type OpeningResult, type OpeningRow } from "@/lib/accounting-opening-stock";
 import { useUnsavedDocumentGuard } from "@/lib/use-unsaved-document-guard";
 
 const emptyRow = (): OpeningRow => ({ sku: "", warehouse: "", lot: "", quantity: "", amount_byn: "" });
@@ -102,13 +102,39 @@ export function OpeningWorkspace({ org }: { org: number }) {
     link.href = url; link.download = `opening-stock-${date}-${doc.request_key}.json`; link.click(); URL.revokeObjectURL(url);
     setDirty(false);
   }
+  function appendRows(rows: OpeningRow[]) {
+    const existing = doc.rows.filter(row => Object.values(row).some(Boolean));
+    if (existing.length + rows.length > openingRowLimit)
+      throw new Error("В одном документе допускается до 5000 строк.");
+    edit({ rows: [...existing, ...rows] });
+    setPage(Math.floor(existing.length / 50));
+  }
   async function loadFile(file?: File) {
     if (!file || frozen) return;
-    const current = ++generation.current; setFileLoading(true);
+    const current = ++generation.current;
+    setFileLoading(true);
+    setError("");
+    setAck(false);
+    const name = file.name.toLowerCase();
+    const isCsv = name.endsWith(".csv");
+    if (isCsv) setResult(null);
     try {
       if (file.size > 5_000_000) throw new Error("Файл слишком большой");
-      const document = readOpeningDraft(await file.text(), org);
-      if (current === generation.current) { edit(document); setDate(document.opening_date); setPage(0); setLoaded(true); }
+      if (isCsv) {
+        if (!context) throw new Error("Дождитесь проверки возможности ввода остатков на выбранную дату.");
+        const rows = readOpeningCsv(await file.arrayBuffer());
+        if (current === generation.current) appendRows(rows);
+      } else if (name.endsWith(".json")) {
+        const draft = readOpeningDraft(await file.text(), org);
+        if (current === generation.current) {
+          edit(draft);
+          setDate(draft.opening_date);
+          setPage(0);
+          setLoaded(true);
+        }
+      } else {
+        throw new Error("Выберите JSON-черновик или CSV. Из Excel можно скопировать пять столбцов в поле ниже.");
+      }
     } catch (e) { if (current === generation.current) setError((e as Error).message); }
     finally { if (current === generation.current) setFileLoading(false); }
   }
@@ -121,7 +147,11 @@ export function OpeningWorkspace({ org }: { org: number }) {
     {error && <p role="alert" className="text-red-700">{error}</p>}
     {!context && <button onClick={() => { setError(""); setAttempt(a => a + 1); }} disabled={frozen}>Повторить проверку возможности ввода</button>}
     <div className="flex gap-3 flex-wrap"><button disabled={busy || fileLoading} onClick={save}>Скачать черновик</button>
-      <label>Загрузить черновик <input aria-label="Загрузить черновик" type="file" accept=".json" disabled={frozen} onChange={e => void loadFile(e.target.files?.[0])} /></label></div>
+      <label>Загрузить черновик или CSV <input aria-label="Загрузить черновик или CSV" type="file" accept=".json,.csv" disabled={frozen} onChange={e => {
+        const file = e.currentTarget.files?.[0];
+        e.currentTarget.value = "";
+        void loadFile(file);
+      }} /></label></div>
     {loaded && !context && <button disabled={frozen} onClick={check}>Проверить загруженный документ</button>}
     {context && <>
       <p>Ранее введено начальных проводок: {context.existing_opening_entries}. Новый документ добавляет остатки; ранее введённые строки не заменяются.</p>
@@ -135,11 +165,15 @@ export function OpeningWorkspace({ org }: { org: number }) {
         </div>
         <label className="block">Основание / исходный отчёт<input aria-label="Основание" className={field} maxLength={300} value={doc.evidence} onChange={e => edit({ evidence: e.target.value })} /></label>
         <details className="rounded border border-line p-3"><summary>Вставить из Excel</summary>
-          <p>Пять столбцов без заголовка: код товара → точное имя склада → партия / слой → количество → общая себестоимость BYN. Десятичная запятая поддерживается. Партия обязательна; нулевая или неизвестная стоимость не подменяется числом.</p>
+          <p>Пять столбцов в указанном порядке. В CSV нужна строка заголовков, при вставке из Excel она необязательна.
+            {" "}{openingColumns.join(" → ")}. Используйте код товара и точное имя склада. Себестоимость указывайте за всё количество.</p>
           <textarea aria-label="Строки из Excel" className={field} rows={4} value={paste} onChange={e => setPaste(e.target.value)} />
-          <button onClick={() => { try { const rows = pasteOpeningRows(paste); edit({ rows: [...doc.rows.filter(r => r.sku || r.quantity || r.amount_byn), ...rows] }); setPaste(""); } catch (e) { setError((e as Error).message); } }}>Добавить строки из Excel</button>
+          <button onClick={() => { try { appendRows(pasteOpeningRows(paste)); setPaste(""); } catch (e) { setError((e as Error).message); } }}>Добавить строки из Excel</button>
         </details>
-        <button onClick={() => { edit({ rows: [...doc.rows, emptyRow()] }); setPage(Math.floor(doc.rows.length / 50)); }}>+ Строка</button>
+        <button onClick={() => {
+          if (doc.rows.length >= openingRowLimit) { setError("В одном документе допускается до 5000 строк."); return; }
+          edit({ rows: [...doc.rows, emptyRow()] }); setPage(Math.floor(doc.rows.length / 50));
+        }}>+ Строка</button>
         <div className="max-w-full overflow-x-auto"><table className="w-full text-sm" style={{ minWidth: 900 }}><thead><tr>{["№", "Код товара", "Склад", "Партия / слой", "Количество", "Себестоимость BYN", ""].map(h => <th key={h} className="p-2 text-left">{h}</th>)}</tr></thead>
           <tbody>{doc.rows.slice(page * 50, page * 50 + 50).map((r, offset) => { const index = page * 50 + offset; return <tr key={index}>
             <td>{index + 1}</td><td className="min-w-48"><input aria-label={`Товар ${index + 1}`} className={field} value={r.sku} onChange={e => editRow(index, { sku: e.target.value })} />

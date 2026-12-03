@@ -13,22 +13,105 @@ export class OpeningRequestError extends Error {
   constructor(message: string, public readonly rejected: boolean) { super(message); }
 }
 
+export const openingColumns = ["Код товара", "Склад", "Партия / слой", "Количество", "Себестоимость BYN"];
+const openingKeys = ["sku", "warehouse", "lot", "quantity", "amount_byn"];
+export const openingRowLimit = 5000;
+
+function hasOpeningHeader(cells: string[]) {
+  const normalized = cells.map(cell => cell.trim().toLowerCase());
+  return normalized.length === openingColumns.length && (
+    openingColumns.every((column, index) => column.toLowerCase() === normalized[index])
+    || openingKeys.every((key, index) => key === normalized[index])
+  );
+}
+
+function openingLines(text: string) {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/);
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  const first = lines.findIndex(line => Boolean(line.trim()));
+  return first < 0 ? [""] : lines.slice(first);
+}
+
+function openingRow(cells: string[], row: number): OpeningRow {
+  const values = cells.map(value => value.trim());
+  if (values.length !== openingColumns.length || values.some(value => !value))
+    throw new Error(`Строка ${row}: нужны пять заполненных столбцов.`);
+  const [sku, warehouse, lot, quantity, amount] = values;
+  function decimal(value: string, scale: number) {
+    const spaced = value.replace(/[\u00a0\u202f]/g, " ").replace(",", ".");
+    const normalized = spaced.replace(/ /g, "");
+    const format = scale === 6 ? /^\d+(?:\.\d{1,6})?$/ : /^\d+(?:\.\d{1,2})?$/;
+    const grouped = !spaced.includes(" ") || /^\d{1,3}(?: \d{3})+(?:\.\d+)?$/.test(spaced);
+    if (!grouped || !format.test(normalized) || !/[1-9]/.test(normalized))
+      throw new Error(`Строка ${row}: неверное положительное число.`);
+    return normalized;
+  }
+  return { sku, warehouse, lot, quantity: decimal(quantity, 6), amount_byn: decimal(amount, 2) };
+}
+
+function openingRows(lines: string[], start: number, split: (line: string, row: number) => string[]) {
+  const count = lines.length - start;
+  if (count < 1) throw new Error("Добавьте хотя бы одну строку товара.");
+  if (count > openingRowLimit) throw new Error("В одном документе допускается до 5000 строк.");
+  return lines.slice(start).map((line, index) => {
+    const row = start + index + 1;
+    return openingRow(split(line, row), row);
+  });
+}
+
 /** Five tab-separated columns, exactly as copied from Excel. Never parse money as float. */
 export function pasteOpeningRows(text: string): OpeningRow[] {
-  const rows = text.trim().split(/\r?\n/).map((line, index) => {
-    const cells = line.split("\t").map(v => v.trim());
-    if (cells.length !== 5 || cells.some(v => !v)) throw new Error(`Строка ${index + 1}: нужны пять заполненных столбцов`);
-    const [sku, warehouse, lot, quantity, amount] = cells;
-    const decimal = (value: string, scale: number) => {
-      const normalized = value.replace(/[\u00a0\u202f ]/g, "").replace(",", ".");
-      if (!new RegExp(`^\\d+(?:\\.\\d{1,${scale}})?$`).test(normalized) || !/[1-9]/.test(normalized))
-        throw new Error(`Строка ${index + 1}: неверное положительное число`);
-      return normalized;
-    };
-    return { sku, warehouse, lot, quantity: decimal(quantity, 6), amount_byn: decimal(amount, 2) };
-  });
-  if (rows.length > 5000) throw new Error("В одном документе допускается до 5000 строк");
-  return rows;
+  const lines = openingLines(text);
+  return openingRows(lines, hasOpeningHeader(lines[0].split("\t")) ? 1 : 0,
+    line => line.split("\t"));
+}
+
+function splitOpeningCsv(line: string, separator: ";" | ",", row: number): string[] {
+  const field = separator === ";" ? /(?:"((?:[^"]|"")*)"|([^";]*))(;|$)/gy
+    : /(?:"((?:[^"]|"")*)"|([^",]*))(,|$)/gy;
+  const cells: string[] = [];
+  while (true) {
+    const match = field.exec(line);
+    if (!match) throw new Error(`Строка ${row}: проверьте кавычки и разделитель CSV. В поле не должно быть переноса строки.`);
+    cells.push(match[1] === undefined ? match[2] : match[1].replace(/""/g, '"'));
+    if (!match[3]) return cells;
+  }
+}
+
+function openingCsvLayout(text: string) {
+  if (text.includes("\0")) throw new Error("Сохраните CSV в кодировке UTF-8 или Windows-1251.");
+  const lines = openingLines(text);
+  for (const separator of [";", ","] as const) {
+    let header: string[];
+    try {
+      header = splitOpeningCsv(lines[0], separator, 1);
+    } catch {
+      continue;
+    }
+    if (hasOpeningHeader(header)) return { lines, separator };
+  }
+  return undefined;
+}
+
+export function readOpeningCsv(bytes: ArrayBuffer): OpeningRow[] {
+  const octets = new Uint8Array(bytes);
+  const hasUtf8Bom = octets[0] === 0xef && octets[1] === 0xbb && octets[2] === 0xbf;
+  const candidates = new Set<string>();
+  try {
+    candidates.add(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    if (hasUtf8Bom) throw new Error("Файл повреждён. Сохраните его заново как CSV UTF-8.");
+  }
+  if (!hasUtf8Bom) candidates.add(new TextDecoder("windows-1251").decode(bytes));
+
+  const layouts = [...candidates].map(openingCsvLayout).filter(layout => layout !== undefined);
+  if (layouts.length > 1)
+    throw new Error("Кодировка CSV неоднозначна. Сохраните файл как CSV UTF-8 с отметкой BOM или вставьте строки из Excel.");
+  const layout = layouts[0];
+  if (layout) return openingRows(layout.lines, 1,
+    (line, row) => splitOpeningCsv(line, layout.separator, row));
+  throw new Error("Для CSV нужны колонки в таком порядке: " + openingColumns.join(", ")
+    + ". Для ОСВ сначала подготовьте таблицу по товарам, складам и партиям без итогов.");
 }
 
 export function readOpeningDraft(text: string, org: number): OpeningDocument {

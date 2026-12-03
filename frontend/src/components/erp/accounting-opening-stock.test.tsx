@@ -91,13 +91,159 @@ it("blocks posting while a draft file is still being read", async () => {
   await screen.findByText("Результат проверки");
   fireEvent.click(screen.getByRole("checkbox"));
   let resolve!: (text: string) => void;
-  const file = { size: 100, text: () => new Promise<string>(done => { resolve = done; }) };
-  fireEvent.change(screen.getByLabelText("Загрузить черновик"), { target: { files: [file] } });
+  const file = { name: "opening.json", size: 100, text: () => new Promise<string>(done => { resolve = done; }) };
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [file] } });
   expect(screen.getByRole("button", { name: "Проверить документ" })).toBeDisabled();
   expect(screen.getByRole("button", { name: "Записать начальные остатки" })).toBeDisabled();
   resolve("{}");
   await screen.findByRole("alert");
   expect(screen.getByRole("button", { name: "Проверить документ" })).not.toBeDisabled();
+});
+
+it("appends pasted Excel rows and keeps partial rows and the same request key", async () => {
+  const api = mockApi();
+  vi.stubGlobal("fetch", api);
+  render(<OpeningWorkspace org={1} />);
+  await fill();
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  const firstPreview = api.mock.calls.find(([url]) => url.endsWith("preview"));
+  const requestKey = JSON.parse(String(firstPreview?.[1]?.body)).request_key;
+
+  fireEvent.click(screen.getByRole("button", { name: "+ Строка" }));
+  fireEvent.change(screen.getByLabelText("Склад 2"), { target: { value: "warehouse" } });
+  fireEvent.change(screen.getByLabelText("Партия 2"), { target: { value: "partial-layer" } });
+
+  fireEvent.change(screen.getByLabelText("Строки из Excel"), {
+    target: { value: "SKU2\twarehouse\texcel-layer\t2,5\t8,75" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Добавить строки из Excel" }));
+  expect(screen.getByLabelText("Склад 2")).toHaveValue("warehouse");
+  expect(screen.getByLabelText("Партия 2")).toHaveValue("partial-layer");
+  expect(screen.getByLabelText("Товар 3")).toHaveValue("SKU2");
+  fireEvent.change(screen.getByLabelText("Товар 2"), { target: { value: "SKU-PARTIAL" } });
+  fireEvent.change(screen.getByLabelText("Количество 2"), { target: { value: "1" } });
+  fireEvent.change(screen.getByLabelText("Себестоимость 2"), { target: { value: "1.00" } });
+  expect(screen.queryByText("Результат проверки")).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(api.mock.calls.filter(([url]) => url.endsWith("confirm"))).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  const previews = api.mock.calls.filter(([url]) => url.endsWith("preview"));
+  expect(JSON.parse(String(previews[1][1]?.body)).request_key).toBe(requestKey);
+});
+
+it("appends CSV to the draft, clears the previous preview and keeps its key", async () => {
+  const api = mockApi();
+  vi.stubGlobal("fetch", api);
+  render(<OpeningWorkspace org={1} />);
+  await fill();
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  fireEvent.click(screen.getByRole("checkbox"));
+  const firstPreview = api.mock.calls.find(([url]) => url.endsWith("preview"));
+  const requestKey = JSON.parse(String(firstPreview?.[1]?.body)).request_key;
+  const input = screen.getByLabelText("Загрузить черновик или CSV");
+  expect(input).toHaveAttribute("accept", ".json,.csv");
+  const csv = new TextEncoder().encode("sku;warehouse;lot;quantity;amount_byn\r\nSKU2;warehouse;csv-layer;2,123456;12,34");
+  fireEvent.change(input, { target: { files: [{
+    name: "opening.csv", size: csv.length, arrayBuffer: async () => csv.buffer as ArrayBuffer,
+  }] } });
+  expect(await screen.findByLabelText("Партия 2")).toHaveValue("csv-layer");
+  expect(screen.getByLabelText("Товар 2")).toHaveValue("SKU2");
+  expect(screen.getByLabelText("Основание")).toHaveValue("Synthetic report");
+  expect(screen.queryByText("Результат проверки")).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Записать начальные остатки" })).not.toBeInTheDocument();
+  expect(api.mock.calls.filter(([url]) => url.endsWith("confirm"))).toHaveLength(0);
+
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  const previews = api.mock.calls.filter(([url]) => url.endsWith("preview"));
+  expect(JSON.parse(String(previews[1][1]?.body)).request_key).toBe(requestKey);
+});
+
+it.each([
+  { oversized: false, message: /Для ОСВ сначала подготовьте таблицу/ },
+  { oversized: true, message: /Файл слишком большой/ },
+])("clears preview after a failed CSV import and keeps existing rows ($oversized)", async ({ oversized, message }) => {
+  const api = mockApi();
+  vi.stubGlobal("fetch", api);
+  render(<OpeningWorkspace org={1} />);
+  await fill();
+  fireEvent.click(screen.getByRole("button", { name: "+ Строка" }));
+  fireEvent.change(screen.getByLabelText("Товар 2"), { target: { value: "SKU2" } });
+  fireEvent.change(screen.getByLabelText("Склад 2"), { target: { value: "warehouse" } });
+  fireEvent.change(screen.getByLabelText("Партия 2"), { target: { value: "partial-layer" } });
+  fireEvent.change(screen.getByLabelText("Количество 2"), { target: { value: "4" } });
+  fireEvent.change(screen.getByLabelText("Себестоимость 2"), { target: { value: "8.00" } });
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  fireEvent.click(screen.getByRole("checkbox"));
+  const firstPreview = api.mock.calls.find(([url]) => url.endsWith("preview"));
+  const requestKey = JSON.parse(String(firstPreview?.[1]?.body)).request_key;
+  const csv = new TextEncoder().encode("Оборотно-сальдовая ведомость");
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [{
+    name: "osv.csv", size: oversized ? 5_000_001 : csv.length,
+    arrayBuffer: async () => csv.buffer as ArrayBuffer,
+  }] } });
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  expect(screen.queryByText("Результат проверки")).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Записать начальные остатки" })).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Партия 1")).toHaveValue("opening");
+  expect(screen.getByLabelText("Товар 2")).toHaveValue("SKU2");
+  expect(screen.getByLabelText("Склад 2")).toHaveValue("warehouse");
+  expect(screen.getByLabelText("Партия 2")).toHaveValue("partial-layer");
+  expect(screen.queryByLabelText("Партия 3")).not.toBeInTheDocument();
+  expect(api.mock.calls.filter(([url]) => url.endsWith("confirm"))).toHaveLength(0);
+
+  const validCsv = new TextEncoder().encode("sku;warehouse;lot;quantity;amount_byn\r\nSKU3;warehouse;retry-layer;1;2,00");
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [{
+    name: "opening.csv", size: validCsv.length, arrayBuffer: async () => validCsv.buffer as ArrayBuffer,
+  }] } });
+  expect(await screen.findByLabelText("Партия 3")).toHaveValue("retry-layer");
+  await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+
+  fireEvent.click(screen.getByRole("button", { name: "Проверить документ" }));
+  await screen.findByText("Результат проверки");
+  const previews = api.mock.calls.filter(([url]) => url.endsWith("preview"));
+  expect(JSON.parse(String(previews[1][1]?.body)).request_key).toBe(requestKey);
+});
+
+it("enforces the 5000 row limit for manual addition and imports", async () => {
+  const api = mockApi();
+  vi.stubGlobal("fetch", api);
+  render(<OpeningWorkspace org={1} />);
+  await screen.findByLabelText("Счёт запасов");
+  const rows = Array.from({ length: 5000 }, (_, index) => ({
+    sku: `SKU${index}`, warehouse: "warehouse", lot: `lot-${index}`, quantity: "1", amount_byn: "1.00",
+  }));
+  const draft = {
+    request_key: "00000000-0000-4000-8000-000000000001", opening_date: "2026-07-01", policy_id: 1,
+    inventory_account: "41", counter_account: "80", evidence: "Synthetic report", rows,
+  };
+  const json = JSON.stringify({ format: "opening-stock-draft-v1", organization_id: 1, document: draft });
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [{
+    name: "opening.json", size: json.length, text: async () => json,
+  }] } });
+  expect(await screen.findByText(/^Строк: 5000/)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "+ Строка" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/до 5000/);
+  expect(screen.getByText(/^Строк: 5000/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Партия 1")).toHaveValue("lot-0");
+
+  fireEvent.change(screen.getByLabelText("Основание"), { target: { value: "Updated synthetic report" } });
+  const csv = new TextEncoder().encode("sku;warehouse;lot;quantity;amount_byn\r\nSKU5001;warehouse;lot-5001;1;1,00");
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [{
+    name: "opening.csv", size: csv.length, arrayBuffer: async () => csv.buffer as ArrayBuffer,
+  }] } });
+  expect(await screen.findByRole("alert")).toHaveTextContent(/до 5000/);
+  expect(screen.getByText(/^Строк: 5000/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Партия 1")).toHaveValue("lot-0");
+  expect(screen.getByLabelText("Товар 1")).toHaveValue("SKU0");
 });
 
 it("can check a saved document even when new opening entry is now blocked", async () => {
@@ -107,8 +253,8 @@ it("can check a saved document even when new opening entry is now blocked", asyn
   render(<OpeningWorkspace org={1} />); await screen.findByRole("alert");
   const document = { request_key: "00000000-0000-4000-8000-000000000001", opening_date: "2026-07-01", policy_id: 9,
     inventory_account: "41", counter_account: "80", evidence: "Synthetic report", rows: [{ sku: "SKU", warehouse: "warehouse", lot: "opening", quantity: "3", amount_byn: "12.34" }] };
-  const file = { size: 100, text: async () => JSON.stringify({ format: "opening-stock-draft-v1", organization_id: 1, document }) };
-  fireEvent.change(screen.getByLabelText("Загрузить черновик"), { target: { files: [file] } });
+  const file = { name: "opening.json", size: 100, text: async () => JSON.stringify({ format: "opening-stock-draft-v1", organization_id: 1, document }) };
+  fireEvent.change(screen.getByLabelText("Загрузить черновик или CSV"), { target: { files: [file] } });
   const check = await screen.findByRole("button", { name: "Проверить загруженный документ" });
   await waitFor(() => expect(check).not.toBeDisabled()); fireEvent.click(check);
   await screen.findByText("Результат проверки");
