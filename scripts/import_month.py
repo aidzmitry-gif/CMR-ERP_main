@@ -14,6 +14,7 @@
   python scripts/import_month.py load-prices  # цены SKU из строк реализаций (кэш)
   python scripts/import_month.py load-reviewed-deals # локальная загрузка с проверкой утверждённых этапов сделок
   python scripts/import_month.py verify-bitrix-open-scope # сверка состава открытых карточек без БД
+  python scripts/import_month.py compare-bitrix-open-scopes # сравнение двух закреплённых срезов без БД
   python scripts/import_month.py load-reviewed-open-bitrix # репетиция загрузки сверенного пакета
   python scripts/import_month.py reconcile-reviewed-open-bitrix # сверка той же репетиции с назначениями
   python scripts/import_month.py verify       # счётчики по таблицам
@@ -38,6 +39,11 @@ IMPORT_BITRIX_OPEN_SCOPE и IMPORT_BITRIX_OPEN_SCOPE_SHA256 закрепляют
 CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и source
 из prepare_bitrix_open_cutover. IMPORT_BITRIX_OPEN_SCOPE_SINCE — начало окна
 сверки с часовым поясом. Команда проверяет состав, не создавая базу данных.
+Для compare-bitrix-open-scopes текущий срез задаётся теми же переменными,
+а предыдущий — IMPORT_BITRIX_PREVIOUS_CACHE_DIR, IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE,
+IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SHA256 и IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SINCE.
+Сравнивайте выгрузки одного портала с одинаковой видимостью CRM. Отчёт показывает
+разницу между файлами. Отсутствие карточки в новом срезе не доказывает её закрытие.
 Для load-reviewed-open-bitrix используйте те же параметры среза и карту сделок
 из load-reviewed-deals. В cache_sha256 закрепите все группы из манифеста кэша:
 при загрузке сохраняются и связанные данные из этих групп.
@@ -3628,15 +3634,25 @@ def _reviewed_open_card(entity_type, card_id, stage, semantic, category, owner, 
 _BITRIX_OPEN_CARD_GROUPS = {"bx_leads": (1, "STATUS"), "bx_deals": (2, "STAGE")}
 
 
+def _iter_bitrix_open_cards(card_rows: dict[str, list[dict]]):
+    for name, (entity_type, stage_prefix) in _BITRIX_OPEN_CARD_GROUPS.items():
+        for row in card_rows[name]:
+            yield _reviewed_open_card(
+                entity_type, row.get("ID"), row.get(f"{stage_prefix}_ID"), row.get(f"{stage_prefix}_SEMANTIC_ID"),
+                row.get("CATEGORY_ID"), row.get("ASSIGNED_BY_ID"), row.get("OPENED"),
+            )
+
+
 def _verify_bitrix_open_scope(
     snapshot: _PrivateCacheSnapshot | None,
     card_rows: dict[str, list[dict]],
     *,
     for_load: bool = False,
+    scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
 ) -> tuple[dict, set[tuple[str, str]] | None]:
-    path = Path(os.getenv("IMPORT_BITRIX_OPEN_SCOPE", ""))
-    expected_sha = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", "")
-    since_value = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", "")
+    path = Path(os.getenv(scope_env, ""))
+    expected_sha = os.getenv(f"{scope_env}_SHA256", "")
+    since_value = os.getenv(f"{scope_env}_SINCE", "")
     if not path.is_absolute() or not _SHA256_HEX_RE.fullmatch(expected_sha) or not since_value:
         raise ValueError("BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED")
     try:
@@ -3692,17 +3708,10 @@ def _verify_bitrix_open_scope(
             binding = f"{'L' if entity_type == 1 else 'D'}_{card_id}"
             known_task_links.update((f"{_BITRIX_TASK_PREFIX}{task_id}", binding) for task_id in task_ids)
 
-    counts = {}
-    for name, (entity_type, stage_prefix) in _BITRIX_OPEN_CARD_GROUPS.items():
-        rows = card_rows[name]
-        for row in rows:
-            key, values = _reviewed_open_card(
-                entity_type, row.get("ID"), row.get(f"{stage_prefix}_ID"), row.get(f"{stage_prefix}_SEMANTIC_ID"),
-                row.get("CATEGORY_ID"), row.get("ASSIGNED_BY_ID"), row.get("OPENED"),
-            )
-            if expected.pop(key, None) != values:
-                raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
-        counts[name] = len(rows)
+    for key, values in _iter_bitrix_open_cards(card_rows):
+        if expected.pop(key, None) != values:
+            raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+    counts = {name: len(card_rows[name]) for name in _BITRIX_OPEN_CARD_GROUPS}
     if expected:
         raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
     if for_load and any(
@@ -3713,15 +3722,63 @@ def _verify_bitrix_open_scope(
     return {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts}, known_task_links
 
 
-def verify_bitrix_open_scope() -> dict:
-    """Match a pinned open-card capture with the actual bytes of a candidate cache."""
-    snapshot = _verify_private_cache(_load_cache_dir())
+def _read_bitrix_open_scope(
+    cache_dir: Path, *, scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
+) -> tuple[dict, dict[str, list[dict]]]:
+    snapshot = _verify_private_cache(cache_dir)
     if snapshot is None:
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
-    report, _ = _verify_bitrix_open_scope(
-        snapshot, {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-    )
+    rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
+    report, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
+    return report, rows
+
+
+def verify_bitrix_open_scope() -> dict:
+    """Match a pinned open-card capture with the actual bytes of a candidate cache."""
+    report, _ = _read_bitrix_open_scope(_load_cache_dir())
     return report
+
+
+def compare_bitrix_open_scopes() -> dict:
+    """Compare verified captures without treating a visibility change as a CRM event."""
+    previous_dir = Path(os.getenv("IMPORT_BITRIX_PREVIOUS_CACHE_DIR", ""))
+    if not previous_dir.is_absolute() or not previous_dir.is_dir():
+        raise ValueError("BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED")
+    previous, previous_rows = _read_bitrix_open_scope(
+        previous_dir, scope_env="IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE",
+    )
+    current, current_rows = _read_bitrix_open_scope(_load_cache_dir())
+    if datetime.fromisoformat(previous["captured_at_utc"]) >= datetime.fromisoformat(current["captured_at_utc"]):
+        raise ValueError("BITRIX_OPEN_SCOPE_CAPTURE_ORDER")
+
+    before = dict(_iter_bitrix_open_cards(previous_rows))
+    after = dict(_iter_bitrix_open_cards(current_rows))
+    changes = {name: Counter() for name in _BITRIX_OPEN_CARD_GROUPS}
+    for key in before.keys() | after.keys():
+        count = changes["bx_leads" if key[0] == 1 else "bx_deals"]
+        if key not in before:
+            count["added_to_capture"] += 1
+        elif key not in after:
+            count["absent_from_capture"] += 1
+        elif before[key] == after[key]:
+            count["unchanged"] += 1
+        else:
+            old_stage, old_category, old_owner, old_opened = before[key]
+            stage, category, owner, opened = after[key]
+            count["changed"] += 1
+            count["stage_changed"] += stage != old_stage
+            count["funnel_changed"] += category != old_category
+            count["owner_changed"] += owner != old_owner
+            count["opened_flag_changed"] += opened != old_opened
+
+    metrics = ("added_to_capture", "absent_from_capture", "unchanged", "changed",
+               "stage_changed", "funnel_changed", "owner_changed", "opened_flag_changed")
+    return {
+        "previous": previous,
+        "current": current,
+        "changes": {name: {metric: count[metric] for metric in metrics} for name, count in changes.items()},
+        "source_visibility_verified": False,
+    }
 
 
 def _bitrix_stage_datetime(value: object) -> datetime | None:
@@ -7713,6 +7770,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE",
+        "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
         "BITRIX_TASK_LEAD_UNRESOLVED", "BITRIX_POSTGRES_REHEARSAL_TARGET",
         "BITRIX_POSTGRES_REHEARSAL_STORAGE",
@@ -7745,6 +7803,8 @@ def _run_cli() -> None:
             asyncio.run(load(reviewed_deals=True))
         if phase == "verify-bitrix-open-scope":
             print(json.dumps(verify_bitrix_open_scope(), ensure_ascii=True))
+        if phase == "compare-bitrix-open-scopes":
+            print(json.dumps(compare_bitrix_open_scopes(), ensure_ascii=True))
         if phase == "load-reviewed-open-bitrix":
             asyncio.run(load(reviewed_open_scope=True))
         if phase == "load-onec":

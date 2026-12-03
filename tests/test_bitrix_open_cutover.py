@@ -308,6 +308,77 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
         }
 
 
+@pytest.mark.parametrize("error", [None, "APPROVAL_INVALID", "CAPTURE_ORDER"])
+def test_compare_open_scopes_cli_checks_both_pins_and_counts_typed_changes(tmp_path, monkeypatch, capsys, error):
+    import sys
+
+    from scripts import import_month as importer
+    from tests.test_import_month import _make_cache, _seal_private_cache_for_test, _write_jsonl
+
+    def seal_scope(prefix, day, leads, deals):
+        cache = (tmp_path / f"cache-{day}").resolve()
+        cache.mkdir()
+        _make_cache(cache)
+        cards = []
+        digests = {}
+        for name, kind, stage_prefix, rows in (("bx_leads", 1, "STATUS", leads), ("bx_deals", 2, "STAGE", deals)):
+            _write_jsonl(cache, name, rows)
+            digests[name] = hashlib.sha256((cache / f"{name}.jsonl").read_bytes()).hexdigest()
+            cards.extend({"entityType": kind, "source": {
+                "id": row["ID"], "stageId": row[f"{stage_prefix}_ID"], "stageSemanticId": "P",
+                "categoryId": row.get("CATEGORY_ID"), "assignedById": row["ASSIGNED_BY_ID"],
+                "opened": row["OPENED"],
+            }} for row in rows)
+        _seal_private_cache_for_test(cache)
+        approval = (tmp_path / f"approval-{day}.json").resolve()
+        content = json.dumps({
+            "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests,
+            "source": {"format": 1, "capturedAt": f"2026-11-{day}T08:00:00+00:00", "cards": cards},
+        }).encode()
+        approval.write_bytes(content)
+        monkeypatch.setenv(f"{prefix}_OPEN_SCOPE", str(approval))
+        monkeypatch.setenv(f"{prefix}_OPEN_SCOPE_SHA256", hashlib.sha256(content).hexdigest())
+        monkeypatch.setenv(f"{prefix}_OPEN_SCOPE_SINCE", "2026-11-01T00:00:00+00:00")
+        return cache
+
+    lead = {"ID": "8", "STATUS_ID": "NEW", "STATUS_SEMANTIC_ID": "P", "ASSIGNED_BY_ID": "22", "OPENED": "N"}
+    deal = {"ID": "8", "STAGE_ID": "C21:NEW", "STAGE_SEMANTIC_ID": "P", "CATEGORY_ID": "21",
+            "ASSIGNED_BY_ID": "22", "OPENED": "Y", "TITLE": "Synthetic private title"}
+    removed_deal = {**deal, "ID": "9"}
+    previous_day, current_day = (30, 29) if error == "CAPTURE_ORDER" else (29, 30)
+    previous_cache = seal_scope("IMPORT_BITRIX_PREVIOUS", previous_day, [lead], [deal, removed_deal])
+    current_cache = seal_scope("IMPORT_BITRIX", current_day, [lead, {**lead, "ID": "9"}], [{
+        **deal, "STAGE_ID": "C42:FOLLOW_UP", "CATEGORY_ID": "42", "ASSIGNED_BY_ID": "55", "OPENED": "N",
+    }])
+    monkeypatch.setenv("IMPORT_BITRIX_PREVIOUS_CACHE_DIR", str(previous_cache))
+    monkeypatch.setenv("IMPORT_CACHE_DIR", str(current_cache))
+    if error == "APPROVAL_INVALID":
+        monkeypatch.setenv("IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SHA256", "0" * 64)
+    monkeypatch.setattr(importer, "_isolated_database", lambda: pytest.fail("opened database"))
+    monkeypatch.setattr(importer, "extract", lambda: pytest.fail("called source"))
+    monkeypatch.setattr(sys, "argv", ["import_month.py", "compare-bitrix-open-scopes"])
+
+    if error:
+        with pytest.raises(SystemExit) as failure:
+            importer._run_cli()
+        assert failure.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == "" and output.err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
+    else:
+        importer._run_cli()
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert "Synthetic private title" not in output.out and "C42:FOLLOW_UP" not in output.out
+        report = json.loads(output.out)
+        assert report["source_visibility_verified"] is False
+        assert report["changes"] == {
+            "bx_leads": {"added_to_capture": 1, "absent_from_capture": 0, "unchanged": 1, "changed": 0,
+                         "stage_changed": 0, "funnel_changed": 0, "owner_changed": 0, "opened_flag_changed": 0},
+            "bx_deals": {"added_to_capture": 0, "absent_from_capture": 1, "unchanged": 0, "changed": 1,
+                         "stage_changed": 1, "funnel_changed": 1, "owner_changed": 1, "opened_flag_changed": 1},
+        }
+
+
 def test_open_task_keeps_bindings_to_each_explicitly_admitted_funnel(capture):
     task = {
         "id": "42",
