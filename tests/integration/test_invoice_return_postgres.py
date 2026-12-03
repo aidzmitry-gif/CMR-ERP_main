@@ -1194,3 +1194,196 @@ async def test_nightly_cost_review_recovers_missed_shipment_after_serialization_
             OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
             OutboxEvent.payload["source_key"].as_string() == act["source_key"],
         )) == 2
+
+
+async def test_posted_receipt_wakes_only_its_held_shipment_and_replays_same_entry(issuance_pg):  # noqa: F811
+    from core.domain.models import OutboxEvent
+    from modules.accounting.models import Audit
+
+    api, factory = issuance_pg
+    core = api._transport.app.state.core
+    core.services.db.session_factory = factory
+    arrival = date(2026, 9, 2)
+    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat())
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    invoice = await _issued_snapshot(factory, world)
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    contract_code = f"receipt-recovery-{uuid4().hex[:8]}"
+    async with factory.begin() as session:
+        session.add(ContractTemplate(
+            code=contract_code, name="Synthetic receipt recovery contract",
+            body="<p>{{number}}</p><p>{{total}}</p>",
+        ))
+        deal = await session.get(Deal, world["ids"]["deal"])
+        deal.counterparty_id = invoice["buyer"]["counterparty_id"]
+
+    contract = await api.post(f"/sales/deals/{world['ids']['deal']}/contract", json={
+        "template_code": contract_code,
+    })
+    assert contract.status_code == 201, contract.text
+    approved = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    package = await api.post(f"/sales/deals/{world['ids']['deal']}/send-package", json={
+        "invoice_id": world["document_id"], "contract_id": contract.json()["id"],
+    })
+    assert package.status_code == 200 and not package.json()["sent"], package.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(api, factory, org, auto_shipments=True, inventory_method="specific")
+    # Keep the received stock source unvalued until after the shipment event creates its hold.
+    endpoint, issue = await _one_native_partial(api, world)
+    issued = await api.post(endpoint, json={**issue, "operation_date": "2026-09-30"})
+    assert issued.status_code == 201, issued.text
+    act = issued.json()
+    source = f"wms:physical-shipment:{org}:{act['source_key']}"
+
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.EVENT_TYPE,),
+    ) == 1
+    async with factory() as session:
+        original_event, = (await session.execute(select(
+            OutboxEvent.id, OutboxEvent.processed_at, OutboxEvent.payload,
+        ).where(
+            OutboxEvent.event_type == shipment_auto_post.EVENT_TYPE,
+            OutboxEvent.payload["source_key"].as_string() == act["source_key"],
+        ))).all()
+        hold, = (await session.scalars(select(Audit).where(
+            Audit.organization_id == org, Audit.actor == shipment_auto_post.ACTOR,
+            Audit.action == "shipment_auto_held", Audit.detail["source"].as_string() == source,
+        ).order_by(Audit.id.desc()))).all()
+        assert original_event.processed_at is not None
+        assert hold.detail["origin_event_id"] == original_event.id
+        assert (hold.detail["code"], hold.detail["purchase_id"], hold.detail["purchase_version"]) == (
+            "purchase_not_posted", world["origin"]["purchase_document_id"], 1,
+        )
+        assert await session.scalar(select(func.count(ShipmentAccountingReceipt.id)).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        )) == 0
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        )) == 0
+
+    async with factory() as session:
+        unrelated_origin = await _accepted_origin(
+            api, session, world["ids"], "5.00", arrival_date=arrival.isoformat(), net_amount="50.00",
+        )
+    unrelated_world = {**world, "origin": unrelated_origin, "receipt_quantity": "5.00"}
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [unrelated_world], on=arrival)
+    unrelated_source = f"procurement:receipt:{unrelated_origin['purchase_document_id']}"
+    unrelated_relayed = await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.ENTRY_EVENT,),
+    )
+    assert unrelated_relayed >= 1
+    async with factory() as session:
+        unrelated_entry, = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org, Entry.source == unrelated_source,
+            Entry.operation == "inventory_purchase",
+        ))).all()
+        unrelated_event, = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.event_type == shipment_auto_post.ENTRY_EVENT,
+            OutboxEvent.payload["source"].as_string() == unrelated_source,
+        ))).all()
+        assert unrelated_event.processed_at is not None
+        assert unrelated_event.payload == {
+            "organization_id": org, "entry_id": unrelated_entry.id, "source": unrelated_source,
+            "source_version": unrelated_entry.source_version, "digest": unrelated_entry.digest,
+        }
+        assert not (await session.scalars(select(OutboxEvent.id).where(
+            OutboxEvent.event_type == shipment_auto_post.RETRY_EVENT,
+            OutboxEvent.processed_at.is_(None), OutboxEvent.payload["hold_id"].as_integer() == hold.id,
+        ))).all()
+        assert await session.scalar(select(func.count(ShipmentAccountingReceipt.id)).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        )) == 0
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        )) == 0
+        latest_hold, = (await session.scalars(select(Audit).where(
+            Audit.organization_id == org, Audit.actor == shipment_auto_post.ACTOR,
+            Audit.action == "shipment_auto_held", Audit.detail["source"].as_string() == source,
+        ).order_by(Audit.id.desc()))).all()
+        assert latest_hold.id == hold.id
+
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=arrival)
+    target_receipt_source = f"procurement:receipt:{world['origin']['purchase_document_id']}"
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.ENTRY_EVENT,),
+    ) >= 1
+    async with factory() as session:
+        target_receipt_entry, = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org, Entry.source == target_receipt_source,
+            Entry.operation == "inventory_purchase",
+        ))).all()
+        target_receipt_event, = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.event_type == shipment_auto_post.ENTRY_EVENT,
+            OutboxEvent.payload["source"].as_string() == target_receipt_source,
+        ))).all()
+        assert target_receipt_event.processed_at is not None
+        assert target_receipt_event.payload == {
+            "organization_id": org, "entry_id": target_receipt_entry.id, "source": target_receipt_source,
+            "source_version": target_receipt_entry.source_version, "digest": target_receipt_entry.digest,
+        }
+
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.RETRY_EVENT,),
+    ) == 1
+    async with factory() as session:
+        receipt, = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        ))).all()
+        auto_post, = (await session.scalars(select(Audit).where(
+            Audit.organization_id == org, Audit.actor == shipment_auto_post.ACTOR,
+            Audit.action == "shipment_auto_posted", Audit.detail["source"].as_string() == source,
+        ))).all()
+        sale_entries = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        ).order_by(Entry.id))).all()
+        retry_events = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.event_type == shipment_auto_post.RETRY_EVENT,
+            OutboxEvent.payload["hold_id"].as_integer() == hold.id,
+        ))).all()
+        assert receipt.actor == shipment_auto_post.ACTOR and receipt.act_digest == act["digest"]
+        assert auto_post.detail["entry_id"] == receipt.anchor_entry_id
+        assert sum(Decimal(row["issue_cost_byn"]) for row in receipt.snapshot["costs"]) == Decimal("40.00")
+        assert len(sale_entries) == 1 and sale_entries[0].id == receipt.anchor_entry_id
+        assert len(retry_events) == 1 and retry_events[0].processed_at is not None
+        assert retry_events[0].payload == {
+            "hold_id": hold.id, "dependency_event_id": target_receipt_event.id,
+        }
+        entry_ids = [page["entry_id"] for page in receipt.snapshot["pages"]]
+        anchor_entry_id = receipt.anchor_entry_id
+        receipt_id = receipt.id
+
+    async with factory() as session:
+        duplicate_event = OutboxEvent(
+            event_type=shipment_auto_post.EVENT_TYPE, version=1, payload=original_event.payload,
+        )
+        session.add(duplicate_event)
+        await session.commit()
+        duplicate_event_id = duplicate_event.id
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types=(shipment_auto_post.EVENT_TYPE,),
+    ) == 1
+    async with factory() as session:
+        original_replay, = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.id == duplicate_event_id,
+        ))).all()
+        stored_origin, = (await session.scalars(select(OutboxEvent).where(
+            OutboxEvent.id == original_event.id,
+        ))).all()
+        replayed_receipt, = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        ))).all()
+        assert original_replay.processed_at is not None and original_replay.payload == original_event.payload
+        assert stored_origin.processed_at == original_event.processed_at
+        assert replayed_receipt.id == receipt_id and replayed_receipt.anchor_entry_id == anchor_entry_id
+        assert await session.scalar(select(func.count(ShipmentAccountingReceipt.id)).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == source,
+        )) == 1
+        replayed_entries = (await session.scalars(select(Entry.id).where(
+            Entry.organization_id == org, Entry.source == source, Entry.operation == "inventory_sale",
+        ).order_by(Entry.id))).all()
+        assert replayed_entries == entry_ids
