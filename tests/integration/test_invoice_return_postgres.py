@@ -15,18 +15,20 @@ from modules.accounting.models import (
     BankImportReceipt,
     Entry,
     Line,
+    Policy,
     ShipmentAccountingReceipt,
 )
 from modules.accounting.shipment_return_posting import ShipmentReturnAccountingReceipt
 from modules.finance.models import BankTransaction
 from modules.hr.models import Employee
 from modules.sales.models import ContractTemplate, Deal
-from modules.wms.models import StockMovement
+from modules.wms.models import ReceiptLine, StockMovement
 from tests.accounting.test_bank_import import command as bank_import_command
 from tests.accounting.test_bank_import import map_source
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.accounting.test_trade_settlement_report import bank
 from tests.integration._invoice_issue_quarter import (
+    _accepted_origin,
     _actor,
     _cargo_issue_payload,
     _issued_snapshot,
@@ -37,6 +39,81 @@ from tests.integration._invoice_issue_quarter import (
     seed_shipment_accounts,
 )
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+
+
+async def _post_embedded_inventory_expense(api, factory, world, policy_id, *, reference, supplier, amount):
+    from modules.accounting.late_cost_receipts import PoolLateCostCommand
+    from tests.accounting.test_additional_expense_sources import expense
+
+    org = world["ids"]["org"]
+    procurement_principal = _actor(api, world, "wms")
+    async with factory() as session:
+        policy = await session.get(Policy, policy_id)
+        assert policy is not None
+        assert (policy.document_posting or {}).get("auto_post_additional_expenses") is not True
+    document = expense(
+        world["origin"]["receipt_id"],
+        invoice_reference=reference,
+        document_date="2026-09-10",
+        operation_date="2026-09-10",
+        supplier=supplier,
+        contract=f"{reference}-contract",
+        amount=amount,
+    )
+    saved = await api.post(
+        f"/procurement/organizations/{org}/additional-expenses",
+        json={"key": f"return-embedded-expense-{uuid4()}", "document": document},
+        headers={"X-Expected-Principal": procurement_principal},
+    )
+    assert saved.status_code == 201, saved.text
+    expense_id = saved.json()["id"]
+    source_key = f"procurement:additional-expense:{expense_id}"
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.source == source_key,
+        )) == 0
+
+    principal = _actor(api, world, "accounting")
+    async with factory() as session:
+        assert await session.scalar(select(AccessGrant.role).where(
+            AccessGrant.organization_id == org,
+            AccessGrant.subject == principal,
+        )) == "accountant"
+
+    command = PoolLateCostCommand(
+        command_version=3,
+        allocation={
+            "expected_version": 1,
+            "policy_id": policy_id,
+            "posting_date": document["operation_date"],
+            "capitalizable_amount_byn": amount,
+            "excluded_amount_byn": "0.00",
+            "classification_evidence": "Synthetic transport allocated to the received inventory lot",
+        },
+        accounts={"settlement_account": "60"},
+        material_outputs=[],
+    ).model_dump(mode="json")
+    root = f"/accounting/organizations/{org}/additional-expenses/{expense_id}/pool"
+    preview = await api.post(root + "/posting-preview", json=command, headers={"X-Expected-Principal": principal})
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["principal"] == principal and preview.json()["confirmation_available"]
+    confirmation = {
+        **command,
+        "request_key": str(uuid4()),
+        "expected_basis_digest": preview.json()["basis_digest"],
+        "expected_digest": preview.json()["digest"],
+    }
+    posted = await api.post(root + "/confirm", json=confirmation, headers={"X-Expected-Principal": principal})
+    assert posted.status_code == 201 and posted.json()["posted"], posted.text
+    replay = await api.post(root + "/confirm", json=confirmation, headers={"X-Expected-Principal": principal})
+    assert replay.status_code == 201 and replay.json() == posted.json(), replay.text
+    async with factory() as session:
+        posted_entry = await session.get(Entry, posted.json()["entry_id"])
+        assert posted_entry is not None and posted_entry.source == source_key
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.source == source_key,
+        )) == 1
+    return {"id": expense_id, "entry_id": posted.json()["entry_id"]}
 
 
 async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # noqa: F811
@@ -54,6 +131,11 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     arrival = date(2026, 9, 2)
     world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat())
     org = world["ids"]["org"]
+    async with factory() as session:
+        other_origin = await _accepted_origin(
+            api, session, world["ids"], "5.00", arrival_date=arrival.isoformat(), net_amount="50.00",
+        )
+    other_world = {**world, "origin": other_origin, "receipt_quantity": "5.00"}
     _actor(api, world, "wms")
     core = api._transport.app.state.core
     invoice = await _issued_snapshot(factory, world)
@@ -76,8 +158,35 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     })
     assert package.status_code == 200 and not package.json()["sent"], package.text
     await seed_shipment_accounts(factory, org)
-    policy_id = await _q3_policy(api, factory, org, auto_shipments=True, inventory_method="fifo")
-    await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=arrival)
+    policy_id = await _q3_policy(
+        api, factory, org, auto_shipments=True, late_transport=True, inventory_method="fifo",
+    )
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [world, other_world], on=arrival)
+    embedded_expenses = [
+        await _post_embedded_inventory_expense(
+            api, factory, world, policy_id, reference=f"RETURN-CARRIER-{index}",
+            supplier=f"Synthetic carrier {index}", amount=amount,
+        )
+        for index, amount in ((1, "20.00"), (2, "30.00"))
+    ]
+    async with factory() as session:
+        other_receipt_line = await session.get(ReceiptLine, other_origin["receipt_line_id"])
+        assert other_receipt_line is not None
+        other_stock_lines = (await session.scalars(select(Line).where(
+            Line.account_code == "41.2",
+            Line.dimensions["lot"].as_string() == other_receipt_line.batch_ref,
+        ).order_by(Line.id))).all()
+        other_movement = await session.scalar(select(StockMovement).where(
+            StockMovement.receipt_line_id == other_origin["receipt_line_id"],
+        ))
+        assert other_stock_lines and other_movement is not None
+        other_party_snapshot = (
+            other_receipt_line.batch_ref,
+            tuple((row.id, row.entry_id, row.amount, row.quantity, row.side) for row in other_stock_lines),
+            other_movement.id,
+            other_movement.qty,
+            other_movement.kind,
+        )
 
     _actor(api, world, "wms")
     endpoint, issue = await _one_native_partial(api, world)
@@ -92,26 +201,88 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
         ))).one()
         assert shipment.actor == shipment_auto_post.ACTOR
         cost, = shipment.snapshot["costs"]
-        assert Decimal(cost["issue_cost_byn"]) == Decimal("40.00")
+        assert Decimal(cost["issue_cost_byn"]) == Decimal("60.00")
         grant = (await session.scalars(select(AccessGrant).where(
             AccessGrant.organization_id == org,
             AccessGrant.subject == world["accountant_username"],
         ))).one()
         grant.role = "chief"
         stock_before = await session.scalar(select(func.count()).select_from(StockMovement))
-        entries_before = await session.scalar(select(func.count()).select_from(Entry))
 
     source_key = act["source_key"]
     accounting = f"/accounting/organizations/{org}/shipments/{source_key}"
     warehouse = f"/wms/organizations/{org}/shipments/{source_key}"
     _actor(api, world, "accounting")
-    original = await api.get(accounting + "/return-basis")
+    principal = world["accountant_username"]
+    async with factory() as session:
+        entries_before_reversal = await session.scalar(select(func.count()).select_from(Entry))
+    reversal_path = f"/accounting/organizations/{org}/additional-expenses/{embedded_expenses[0]['id']}/reversal"
+    reversal = {
+        "posting_date": today,
+        "policy_id": policy_id,
+        "document_reference": "RETURN-CARRIER-1-STORNO",
+        "reason": "Synthetic supplier correction after the original shipment",
+    }
+    reversal_preview = await api.post(
+        reversal_path + "-preview", json=reversal, headers={"X-Expected-Principal": principal},
+    )
+    assert reversal_preview.status_code == 200, reversal_preview.text
+    reversal_basis = reversal_preview.json()["basis"]
+    sold_corrections = [row for row in reversal_basis["lines"] if row["kind"] == "sold"]
+    remaining_corrections = [row for row in reversal_basis["lines"] if row["kind"] == "inventory"]
+
+    def credit_amount(row):
+        if "side" in row:
+            return Decimal(row["amount_byn"]) * (1 if row["side"] == "credit" else -1)
+        return Decimal(row["credit_byn"])
+
+    assert reversal_basis["expense_id"] == embedded_expenses[0]["id"]
+    assert sum((credit_amount(row) for row in sold_corrections), Decimal()) == Decimal("8.00")
+    assert sum((credit_amount(row) for row in remaining_corrections), Decimal()) == Decimal("12.00")
+    reversal_command = {
+        **reversal,
+        "request_key": str(uuid4()),
+        "expected_basis_digest": reversal_preview.json()["basis_digest"],
+    }
+    reversed_expense = await api.post(
+        reversal_path + "-confirm", json=reversal_command, headers={"X-Expected-Principal": principal},
+    )
+    assert reversed_expense.status_code == 201, reversed_expense.text
+    reversal_replay = await api.post(
+        reversal_path + "-confirm", json=reversal_command, headers={"X-Expected-Principal": principal},
+    )
+    assert reversal_replay.status_code == 201 and reversal_replay.json() == reversed_expense.json()
+    reversal_status = await api.get(reversal_path, headers={"X-Expected-Principal": principal})
+    assert reversal_status.status_code == 200 and reversal_status.json() == reversed_expense.json()
+    untouched_expense = await api.get(
+        f"/accounting/organizations/{org}/additional-expenses/{embedded_expenses[1]['id']}/reversal",
+        headers={"X-Expected-Principal": principal},
+    )
+    assert untouched_expense.status_code == 404, untouched_expense.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before_reversal + 1
+        entries_before = await session.scalar(select(func.count()).select_from(Entry))
+        remaining_expense_entry = await session.get(Entry, embedded_expenses[1]["entry_id"])
+        assert remaining_expense_entry is not None
+        assert remaining_expense_entry.source == f"procurement:additional-expense:{embedded_expenses[1]['id']}"
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org,
+            Entry.source == f"procurement:additional-expense:{embedded_expenses[1]['id']}",
+        )) == 1
+
+    original = await api.get(accounting + "/return-basis", params={"cost_as_of": today})
     assert original.status_code == 200, original.text
     basis = original.json()
     assert basis["act_digest"] == act["digest"]
     assert basis["accounting_entry_id"] == shipment.anchor_entry_id
     line, = basis["lines"]
     lot, = line["lots"]
+    assert Decimal(lot["booked_original_cogs_byn"]) == Decimal("60.00")
+    assert Decimal(lot["original_cogs_byn"]) == Decimal("52.00")
+    embedded_reversals = lot["embedded_expense_reversals"]
+    assert len(embedded_reversals) == 1
+    assert embedded_reversals[0]["expense_entry_id"] == embedded_expenses[0]["entry_id"]
+    assert Decimal(embedded_reversals[0]["sold_byn"]) == Decimal("8.00")
     identity = {key: lot[key] for key in ("line_source", "lot", "receipt_line_id")}
     history = await api.post(accounting + "/return-reconciliation", json={
         "request_key": str(uuid4()), "act_digest": act["digest"], "cutoff_date": today,
@@ -156,7 +327,7 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     command = {"request_key": str(uuid4()), "posting_date": today}
     preview = await api.post(posting + "/preview", json=command)
     assert preview.status_code == 200, preview.text
-    assert preview.json()["totals"]["restored_cost_byn"] == "20.00"
+    assert preview.json()["totals"]["restored_cost_byn"] == "26.00"
     confirmation = {**command, "expected_basis_digest": preview.json()["basis_digest"]}
     first = await api.post(posting + "/confirm", json=confirmation)
     assert first.status_code == 201, first.text
@@ -170,12 +341,25 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
         restored, = returned["lines"]
         inventory = await session.get(Line, restored["accounting_line_id"])
         assert (entry.operation, inventory.entry_id, inventory.side) == ("customer_return", entry.id, "debit")
-        assert (inventory.quantity, inventory.amount) == (Decimal(2), Decimal("20.00"))
+        assert (inventory.quantity, inventory.amount) == (Decimal(2), Decimal("26.00"))
         assert inventory.dimensions["lot"] == f"return:{restored['quality_line_id']}"
         restored_cost = inventory.amount
         assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before + 1
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == stock_before
         assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt)) == 1
+        other_receipt_line = await session.get(ReceiptLine, other_origin["receipt_line_id"])
+        other_stock_lines = (await session.scalars(select(Line).where(
+            Line.account_code == "41.2",
+            Line.dimensions["lot"].as_string() == other_receipt_line.batch_ref,
+        ).order_by(Line.id))).all()
+        other_movement = await session.get(StockMovement, other_party_snapshot[2])
+        assert (
+            other_receipt_line.batch_ref,
+            tuple((row.id, row.entry_id, row.amount, row.quantity, row.side) for row in other_stock_lines),
+            other_movement.id,
+            other_movement.qty,
+            other_movement.kind,
+        ) == other_party_snapshot
 
     _actor(api, world, "wms")
     admission_path = f"{intake_path}/{intake_key}/admission"
@@ -192,6 +376,11 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
     assert (origin["lot"], origin["accounting_line_id"], origin["quantity"]) == (
         inventory.dimensions["lot"], inventory.id, "2.00",
     )
+    restored_quantity = Decimal(origin["quantity"])
+    assert restored_quantity == inventory.quantity == Decimal("2.00")
+    assert restored_cost == inventory.amount == Decimal("26.00")
+    restored_unit_cost = restored_cost / restored_quantity
+    assert restored_unit_cost == Decimal("13.00")
     admitted_again = await api.post(admission_path, json=admission_command)
     assert admitted_again.status_code == 201 and admitted_again.json()["replayed"], admitted_again.text
     assert admitted_again.json()["admission"] == admitted.json()["admission"]
@@ -372,11 +561,11 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
             cost, = posted.snapshot["costs"]
             assert cost["dimensions"]["lot"] == origin["lot"]
             assert Decimal(cost["issue_quantity"]) == Decimal("1.000000")
-            assert Decimal(cost["issue_cost_byn"]) == Decimal("10.00")
+            assert Decimal(cost["issue_cost_byn"]) == restored_unit_cost
             mapping, = posted.snapshot["mapping"]
             assert mapping["lot"] == origin["lot"]
             assert Decimal(mapping["quantity"]) == Decimal("1.00")
-            assert Decimal(mapping["cost_byn"]) == Decimal("10.00")
+            assert Decimal(mapping["cost_byn"]) == restored_unit_cost
             entry = await session.get(Entry, posted.anchor_entry_id)
             assert entry is not None and entry.operation == "inventory_sale"
             journal = (await session.scalars(select(Line).where(
@@ -385,12 +574,12 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
             inventory_credits = [line for line in journal if line.side == "credit" and line.category == "asset"
                                  and line.dimensions.get("lot") == origin["lot"]]
             assert len(inventory_credits) == 1
-            assert inventory_credits[0].amount == Decimal("10.00")
+            assert inventory_credits[0].amount == restored_unit_cost
             assert inventory_credits[0].quantity == Decimal("1.00")
             assert inventory_credits[0].dimensions["warehouse"] == warehouse_name
             assert inventory_credits[0].dimensions["sku"] == world["ids"]["code"]
             cost_debits = [line for line in journal if line.side == "debit" and line.account_code.startswith("90.4")]
-            assert len(cost_debits) == 1 and cost_debits[0].amount == Decimal("10.00")
+            assert len(cost_debits) == 1 and cost_debits[0].amount == restored_unit_cost
             movement, = (await session.scalars(select(StockMovement).where(
                 StockMovement.organization_id == org,
                 StockMovement.doc_ref == f"physical-act:{issue_result['act_id']}",
@@ -405,7 +594,7 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
             )
 
     assert len({act["act_id"] for act in resale_acts}) == 2
-    assert sum((Decimal(cost) for cost in issue_costs), Decimal("0")) == restored_cost == Decimal("20.00")
+    assert sum((Decimal(cost) for cost in issue_costs), Decimal("0")) == restored_cost
 
 
 async def _r998_prepare(api, factory):

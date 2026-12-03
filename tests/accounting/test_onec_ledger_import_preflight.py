@@ -13,8 +13,10 @@ from sqlalchemy.exc import DBAPIError
 
 from modules.accounting import (
     onec_historical_chart,
+    onec_ledger_close,
     onec_ledger_intake,
     onec_ledger_replay,
+    onec_vat_rehearsal,
     opening_import,
     reports,
     service,
@@ -25,15 +27,17 @@ from modules.accounting.models import (
     Account,
     Audit,
     Entry,
+    FinancialQuarterCloseReceipt,
     Line,
     OpeningImportReceipt,
     Organization,
+    Period,
     Policy,
 )
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
-from modules.accounting.schemas import AccountInput, ImportInput, LineInput
+from modules.accounting.schemas import AccountInput, CloseInput, ImportInput, LineInput
 from scripts import verify_onec_ledger_import
-from scripts.verify_onec_ledger_import import preview_target, register_cutover_chart
+from scripts.verify_onec_ledger_import import apply_cutover, preview_target, register_cutover_chart
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
@@ -338,6 +342,117 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, le
         with pytest.raises(service.ClosingSourceBlocked) as hold:
             await service.validate_close_sources(session, org_id, "2026-07")
         assert "выполненные операции закрытия" in hold.value.message
+
+
+async def test_cutover_refuses_normally_closed_cutover_month_without_partial_writes(
+    pg_factory, ledger_package, monkeypatch,  # noqa: F811
+):
+    """A normal July close remains intact if an operator later tries a 1C cutover."""
+    from core.domain.models import User
+
+    package = ledger_package
+    digest = checksum(package)
+    start = date.fromisoformat(package["opening"]["cutover"])
+    actor = "closed-period-cutover-reviewer"
+
+    async with pg_factory.begin() as session:
+        org = Organization(name="Closed-month cutover rehearsal", unp=package["opening"]["organizationUNP"])
+        session.add_all((org, User(username=actor, full_name="Cutover reviewer", role="director")))
+        await session.flush()
+        org_id = org.id
+        await seed_destination_chart(session, org_id, start)
+        await onec_historical_chart.register(session, org_id, package, digest, historical_chart(package))
+
+    monkeypatch.setenv(
+        "ONEC_PREFLIGHT_DB_URL", pg_factory.kw["bind"].url.render_as_string(hide_password=False),
+    )
+    monkeypatch.setenv(
+        "ONEC_CUTOVER_DB_URL", pg_factory.kw["bind"].url.render_as_string(hide_password=False),
+    )
+    initial_preview = await preview_target(org_id, package, {}, include_opening_command=True)
+    assert initial_preview["status"] == "compatible"
+    assert initial_preview["opening_already_confirmed"] is False
+    async with pg_factory.begin() as session:
+        opening_receipt = await opening_import.confirm(
+            session, org_id, ImportInput.model_validate(initial_preview["opening_command"]), actor,
+        )
+    open_preview = await preview_target(org_id, package, {})
+    assert open_preview["status"] == "compatible"
+    assert open_preview["opening_already_confirmed"] is True
+    plan = open_preview["plan_sha256"]
+
+    # This is the ordinary month-close service while only the opening balance is posted.
+    # The approved historical 1C operations have not entered the destination.
+    async with pg_factory.begin() as session:
+        period = await service.period_for(session, org_id, "2026-07")
+        closed = await service.close_period(
+            session,
+            org_id,
+            "2026-07",
+            CloseInput(
+                expected_generation=period.generation,
+                evidence={
+                    step: "Reviewed the July source records before 1C cutover"
+                    for step in service.CLOSE_STEPS
+                },
+            ),
+            actor,
+        )
+        assert closed.closed is True and closed.closed_generation == closed.generation
+        closed_generation = closed.closed_generation
+
+    preview = await preview_target(org_id, package, {})
+    assert preview["status"] == "blocked"
+    assert preview["blockers"] == ["closed_periods"]
+    assert preview["closed_months"] == ["2026-07"]
+
+    with pytest.raises(service.AccountingError, match="Состояние книги изменилось"):
+        await apply_cutover(org_id, package, {}, plan)
+
+    expected_actions = (
+        onec_ledger_intake.ACTION,
+        "opening_import_confirmed",
+        "period_closed",
+        onec_ledger_intake.CUTOVER_BOOKED_ACTION,
+        onec_ledger_replay.ACTION,
+        onec_ledger_close.ACTION,
+        onec_vat_rehearsal.ACTION,
+    )
+    async with pg_factory() as session:
+        assert await opening_import.read_receipt(session, org_id, opening_receipt["receipt_id"]) == opening_receipt
+        entries = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org_id,
+        ).order_by(Entry.id))).all()
+        lines = (await session.scalars(select(Line).join(Entry).where(
+            Entry.organization_id == org_id,
+        ).order_by(Line.id))).all()
+        assert [row.id for row in entries] == opening_receipt["entry_ids"]
+        assert len(lines) == opening_receipt["control_totals"]["line_count"]
+
+        periods = (await session.scalars(select(Period).where(
+            Period.organization_id == org_id,
+        ).order_by(Period.month))).all()
+        assert [(row.month, row.closed, row.closed_generation) for row in periods] == [
+            ("2026-07", True, closed_generation),
+        ]
+
+        audits = (await session.scalars(select(Audit).where(
+            Audit.organization_id == org_id, Audit.action.in_(expected_actions),
+        ).order_by(Audit.id))).all()
+        counts = {action: sum(row.action == action for row in audits) for action in expected_actions}
+        assert counts == {
+            onec_ledger_intake.ACTION: 0,
+            "opening_import_confirmed": 1,
+            "period_closed": 1,
+            onec_ledger_intake.CUTOVER_BOOKED_ACTION: 0,
+            onec_ledger_replay.ACTION: 0,
+            onec_ledger_close.ACTION: 0,
+            onec_vat_rehearsal.ACTION: 0,
+        }
+        assert await session.scalar(select(func.count(FinancialQuarterCloseReceipt.id)).where(
+            FinancialQuarterCloseReceipt.organization_id == org_id,
+            FinancialQuarterCloseReceipt.quarter == "2026-Q3",
+        )) == 0
 
 
 @pytest.mark.parametrize("department", [None, "Учебное подразделение"], ids=["legacy", "department-map"])

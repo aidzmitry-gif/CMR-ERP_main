@@ -300,6 +300,141 @@ async def test_quarter_imports_original_vat_advance_and_inventory_lines(issuance
     assert (await api.get(report_path)).json() == saved.json()
 
 
+async def test_legacy_sale_red_storno_is_projected_once_in_osv_and_settlements(
+    issuance_pg, pg_book,  # noqa: F811
+):
+    """The signed, supported amount-only 1C correction survives both real readers and replay."""
+    from modules.accounting import reports, trade_settlement_report
+    from modules.accounting.onec_sale_cost import Correction, FinalCorrection
+
+    api, factory = issuance_pg
+    org = pg_book[0]
+    root = f"/accounting/organizations/{org}"
+    fixture = Path(__file__).parent / "fixtures" / "onec_sale_cost_sep_2026.json"
+    source_export = onec_sale_cost.Export.model_validate_json(fixture.read_text(encoding="utf-8-sig"))
+    source = source_export.results[0]
+    source_sale = source.sale
+    assert not isinstance(source, onec_sale_cost.NativeSale) and source.confirmed_cost() == Decimal("40.00")
+    await prepare_cost_book(api, factory, org, source_sale.organization)
+
+    # This legacy profile has no 62.02 account. Add it through the ordinary chart API
+    # because FinalCorrection restores the corresponding customer advance balance.
+    account = await api.post(root + "/accounts", json={
+        "code": onec_sale_cost.ADVANCE, "title": "Training customer advance",
+        "category": "liability", "required_dimensions": [], "valid_from": "2026-01-01",
+        "currency_tracking": False, "quantity_tracking": False, "cash": False,
+        "normative_ref": "Training only",
+    })
+    assert account.status_code == 201, account.text
+
+    reversal_sale = Correction.model_validate({
+        "document": str(uuid4()), "organization": str(source_sale.organization),
+        "number": f"{source_sale.number}-R", "day": "2026-09-20",
+        "revenue": f"{-source_sale.revenue:.2f}", "currency": "BYN", "posted": True,
+        "original": str(source_sale.document),
+    })
+    correction = FinalCorrection.model_validate({
+        "sale": reversal_sale, "calculation": str(uuid4()),
+        "calculation_organization": str(source_sale.organization),
+        "calculation_day": "2026-09-30", "calculation_confirmed": True, "reflected": True,
+        "movements": [{
+            "document": str(reversal_sale.document), "organization": str(reversal_sale.organization),
+            "day": str(reversal_sale.day), "line": 1, "amount": "-40.00", "completed": True,
+        }],
+        "postings": [
+            {"document": str(reversal_sale.document), "organization": str(reversal_sale.organization),
+             "day": str(reversal_sale.day), "line": 1, "debit": onec_sale_cost.BUYER,
+             "credit": onec_sale_cost.REVENUE, "amount": f"{-source_sale.revenue:.2f}"},
+            {"document": str(reversal_sale.document), "organization": str(reversal_sale.organization),
+             "day": str(reversal_sale.day), "line": 2, "debit": onec_sale_cost.COST,
+             "credit": onec_sale_cost.STOCK, "amount": "-40.00"},
+            {"document": str(reversal_sale.document), "organization": str(reversal_sale.organization),
+             "day": str(reversal_sale.day), "line": 3, "debit": onec_sale_cost.BUYER,
+             "credit": onec_sale_cost.ADVANCE, "amount": f"{source_sale.revenue:.2f}"},
+        ],
+    })
+    assert correction.confirmed_cost() == Decimal("-40.00")
+    package = onec_sale_cost.Export(
+        observations=[source_sale],
+        results=[source],
+        correction_observations=[reversal_sale],
+        corrections=[correction],
+    )
+
+    async def apply():
+        async with factory.begin() as session:
+            return await onec_sale_cost.apply_export(session, org, package)
+
+    entry_ids = await apply()
+    assert len(entry_ids) == 2
+    assert await apply() == entry_ids
+    original_id, reversal_id = entry_ids
+
+    async with factory() as session:
+        original = await session.get(Entry, original_id)
+        reversal = await session.get(Entry, reversal_id)
+        assert original.operation == onec_sale_cost.OPERATION and original.correction_of is None
+        assert reversal.operation == onec_sale_cost.REVERSAL and reversal.correction_of == original_id
+        assert reversal.source == onec_sale_cost.PREFIX + str(reversal_sale.document)
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.operation.in_((onec_sale_cost.OPERATION, onec_sale_cost.REVERSAL)),
+        )) == 2
+
+        ledger = await reports.report(session, org, source_sale.day, reversal_sale.day)
+        settlements = await trade_settlement_report.report(
+            session, org, source_sale.day, reversal_sale.day, ledger_report=ledger,
+        )
+
+    revenue_turnovers = [
+        row for row in ledger["pnl_movements"]
+        if row["account"] == onec_sale_cost.REVENUE and row["entry_id"] in entry_ids
+    ]
+    assert len(revenue_turnovers) == 2
+    original_turnover = next(row for row in revenue_turnovers if row["entry_id"] == original_id)
+    reversal_turnover = next(row for row in revenue_turnovers if row["entry_id"] == reversal_id)
+    assert (original_turnover["side"], original_turnover["amount"]) == ("credit", "400.00")
+    assert (reversal_turnover["side"], reversal_turnover["amount"]) == ("debit", "400.00")
+    assert reversal_turnover["storno"] == {"side": "credit", "amount": "-400.00", "native_line": 1}
+    cost_turnovers = [
+        row for row in ledger["pnl_movements"]
+        if row["account"] == onec_sale_cost.COST and row["entry_id"] in entry_ids
+    ]
+    assert len(cost_turnovers) == 2
+    original_cost = next(row for row in cost_turnovers if row["entry_id"] == original_id)
+    reversal_cost = next(row for row in cost_turnovers if row["entry_id"] == reversal_id)
+    assert (original_cost["side"], original_cost["amount"]) == ("debit", "40.00")
+    assert (reversal_cost["side"], reversal_cost["amount"]) == ("credit", "40.00")
+    assert reversal_cost["storno"] == {"side": "debit", "amount": "-40.00", "native_line": 2}
+
+    assert len(ledger["onec_sales"]) == 2
+    source_rows = {row["entry_id"]: row for row in ledger["onec_sales"]}
+    assert set(source_rows) == set(entry_ids)
+    assert (source_rows[original_id]["number"], source_rows[original_id]["revenue"],
+            source_rows[original_id]["cost"]) == (source_sale.number, "400.00", "40.00")
+    assert (source_rows[reversal_id]["number"], source_rows[reversal_id]["revenue"],
+            source_rows[reversal_id]["cost"]) == (reversal_sale.number, "-400.00", "-40.00")
+
+    for account in (onec_sale_cost.REVENUE, onec_sale_cost.COST):
+        account_rows = [row for row in ledger["trial_balance"] if row["account"] == account]
+        assert account_rows
+        assert sum((Decimal(row["debit"]) for row in account_rows), Decimal(0)) == 0
+        assert sum((Decimal(row["credit"]) for row in account_rows), Decimal(0)) == 0
+        assert sum((Decimal(row["closing"]) for row in account_rows), Decimal(0)) == 0
+    assert ledger["pnl"]["income"] == "0.00"
+
+    settlement_reversals = [
+        movement
+        for row in settlements["rows"] for movement in row["movements"]
+        if movement["entry_id"] == reversal_id and row["account"] == onec_sale_cost.BUYER
+    ]
+    assert len(settlement_reversals) == 2
+    assert sorted((row["side"], row["amount_byn"]) for row in settlement_reversals) == [
+        ("debit", "-400.00"), ("debit", "400.00"),
+    ]
+    assert settlements["osv_reconciliation"]["status"] == "matched"
+    assert any(item["code"] == "incomplete_analytics" for item in settlements["review_items"])
+
+
 async def test_registered_cost_intake_tick_and_outbox_replay_apply_once(issuance_pg, pg_book, monkeypatch):  # noqa: F811
     import asyncio
     from datetime import datetime, time
