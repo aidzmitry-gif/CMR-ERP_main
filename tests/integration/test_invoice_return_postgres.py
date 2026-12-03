@@ -767,6 +767,78 @@ async def _r998_post_return(context, prepared):
     return plan, posted.json()["receipt"]
 
 
+@pytest.mark.asyncio
+async def test_return_intake_from_deal_handoff_task_is_bound_and_replayed_once(issuance_pg):  # noqa: F811
+    from modules.wms.models import Task
+    from modules.wms.return_intake import ShipmentReturnIntake
+
+    context = await _r998_prepare(*issuance_pg)
+    api, factory = context["api"], context["factory"]
+    world, org = context["world"], context["org"]
+    act = context["acts"][0]
+    lot = context["selected_lot"]
+    handoff_path = (
+        f"/sales/organizations/{org}/deals/{world['ids']['deal']}/document-register/"
+        f"{world['document_id']}/shipment-acts/{act['source_key']}/return-tasks"
+    )
+    seller_headers = context["seller_headers"]
+    before = await api.get(handoff_path, headers=seller_headers)
+    assert before.status_code == 200 and before.json() == {"tasks": []}, before.text
+
+    handoff_command = {"request_key": str(uuid4())}
+    handed = await api.post(handoff_path, json=handoff_command, headers=seller_headers)
+    assert handed.status_code == 200, handed.text
+    handoff_replay = await api.post(handoff_path, json=handoff_command, headers=seller_headers)
+    assert handoff_replay.status_code == 200 and handoff_replay.json() == handed.json(), handoff_replay.text
+    matching_tasks = [row for row in handed.json()["tasks"] if row["warehouse"] == lot["warehouse"]]
+    assert len(matching_tasks) == 1, handed.text
+    task = matching_tasks[0]
+    assert task["status"] == "open"
+
+    intake_key = str(uuid4())
+    intake_path = (
+        f"/wms/organizations/{org}/shipments/{act['source_key']}/return-intakes"
+        f"?task_id={task['id']}"
+    )
+    intake_command = {
+        "request_key": intake_key,
+        "expected_previous_intake_id": None,
+        "warehouse_id": lot["warehouse_id"],
+        "act_digest": act["digest"],
+        "custody_reference": f"Synthetic return task {intake_key}",
+        "evidence_refs": [f"test:return-task:{intake_key}"],
+        "baseline_record_id": context["baseline"]["record_id"],
+        "baseline_record_digest": context["baseline"]["record_digest"],
+        "lots": [{key: lot[key] for key in ("line_source", "lot", "receipt_line_id")}
+                 | {"accepted_quantity": "2.00"}],
+    }
+    other_act_path = f"/wms/organizations/{org}/shipments/{context['acts'][1]['source_key']}/return-intakes"
+    wrong_source = await api.post(
+        f"{other_act_path}?task_id={task['id']}", json=intake_command,
+    )
+    assert wrong_source.status_code == 404, wrong_source.text
+
+    intake = await api.post(intake_path, json=intake_command)
+    assert intake.status_code == 201, intake.text
+    assert intake.json()["status"] == "received" and intake.json()["replayed"] is False
+    assert not intake.json()["stock_effect"] and not intake.json()["accounting_effect"]
+    intake_replay = await api.post(intake_path, json=intake_command)
+    assert intake_replay.status_code == 201 and intake_replay.json()["replayed"] is True, intake_replay.text
+    assert intake_replay.json()["receipt"] == intake.json()["receipt"], intake_replay.text
+    after = await api.get(handoff_path, headers=seller_headers)
+    assert after.status_code == 200, after.text
+    assert after.json()["tasks"] == [{"id": task["id"], "warehouse": lot["warehouse"], "status": "done"}]
+
+    async with factory() as session:
+        stored_task = await session.get(Task, task["id"])
+        assert stored_task is not None and stored_task.status == "done" and stored_task.done_at is not None
+        assert stored_task.note == f"{handoff_command['request_key']}/{intake_key}"
+        assert await session.scalar(select(func.count()).select_from(ShipmentReturnIntake).where(
+            ShipmentReturnIntake.organization_id == org,
+            ShipmentReturnIntake.source_key == act["source_key"],
+        )) == 1
+
+
 async def _r998_pay_invoice(context, receivable):
     api, org = context["api"], context["org"]
     dimensions = {key: receivable[key] for key in ("counterparty", "contract", "settlement_document")}

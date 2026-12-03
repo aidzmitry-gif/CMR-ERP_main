@@ -20,13 +20,15 @@ from modules.sales.models import (
     DealMeetingStep,
     DealNextStepTaskReceipt,
     DealTask,
+    DealTaskCreateReceipt,
     DealTaskCrmLink,
 )
 from modules.sales.next_step_command import SALES_TASK_EDITED, command_hash
+from tests.accounting.test_postgres import pg_factory as pg_factory
+from tests.integration.test_invoice_issuance_postgres import issuance_pg as issuance_pg
 
 
-@pytest_asyncio.fixture
-async def next_step_world(session, api):
+async def _make_next_step_world(session, api):
     suffix = uuid4().hex[:10]
     organization = Organization(name="Next-step test org", unp="99900" + suffix[:4])
     employee = Employee(full_name=f"Next-step owner {suffix}", department="Продажи", status="active")
@@ -63,9 +65,15 @@ async def next_step_world(session, api):
         "next_step": deal.next_step,
         "next_step_at": deal.next_step_at,
         "path": f"/sales/deals/{deal.id}/next-step-task-commands",
+        "ordinary_task_path": f"/sales/deals/{deal.id}/task-commands",
         "organization": organization,
         "organization_id": organization.id,
     }
+
+
+@pytest_asyncio.fixture
+async def next_step_world(session, api):
+    return await _make_next_step_world(session, api)
 
 
 def command(world, *, key=None, at="2026-11-14T10:30:00+03:00"):
@@ -82,6 +90,22 @@ def command(world, *, key=None, at="2026-11-14T10:30:00+03:00"):
         "next_step": "Позвонить и подтвердить дату поставки",
         "next_step_at": at,
         "kind": "call",
+    }
+
+
+async def ordinary_task_counts(session, deal_id, request_key):
+    return {
+        "tasks": await session.scalar(select(func.count()).select_from(DealTask).where(DealTask.deal_id == deal_id)),
+        "links": await session.scalar(select(func.count()).select_from(DealTaskCrmLink).where(
+            DealTaskCrmLink.deal_id == deal_id,
+        )),
+        "receipts": await session.scalar(select(func.count()).select_from(DealTaskCreateReceipt).where(
+            DealTaskCreateReceipt.request_key == request_key,
+        )),
+        "events": await session.scalar(select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.event_type == "sales.task.created",
+            OutboxEvent.payload["request_key"].as_string() == request_key,
+        )),
     }
 
 
@@ -839,3 +863,69 @@ async def test_old_org_a_context_is_rejected_after_selection_switches_to_b(sessi
         assert "receipt" not in response.json()
         assert body["request_key"] not in response.text
     assert await counts(session, world["deal_id"]) == {"tasks": 1, "links": 1, "receipts": 1, "events": 1}
+
+
+@pytest.mark.asyncio
+async def test_pg_seller_task_command_retries_once_and_reconciles(issuance_pg):
+    api, factory = issuance_pg
+    async with factory() as session:
+        world = await _make_next_step_world(session, api)
+        headers = {"X-User": world["owner_username"], "X-User-Roles": "sales"}
+        path = world["ordinary_task_path"]
+
+        context = await api.get(f"/sales/deals/{world['deal_id']}/task-command-context", headers=headers)
+        assert context.status_code == 200, context.text
+        scope = context.json()
+        assert scope["deal_id"] == world["deal_id"]
+        assert scope["current_principal"] == f"app_user:{world['owner_user_id']}"
+
+        body = {
+            "version": 1,
+            "request_key": str(uuid4()),
+            "organization_id": scope["organization_id"],
+            "installation_revision": scope["installation_revision"],
+            "expected_principal": scope["current_principal"],
+            "title": "Позвонить клиенту и подтвердить срок",
+            "kind": "call",
+            "assignee_id": world["owner_id"],
+            "due_at": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+        }
+
+        created = await api.post(path, json=body, headers=headers)
+        assert created.status_code == 201, created.text
+        original = created.json()
+        task = original["created_task"]
+        assert original["result_kind"] == "created" and original["replayed"] is False
+        assert task["title"] == body["title"]
+        assert task["assignee_id"] == world["owner_id"]
+        assert task["crm_links"] == [{
+            "ordinal": 0, "raw_binding": None, "entity_type": None,
+            "source_id": None, "deal_id": world["deal_id"],
+        }]
+        expected_counts = {"tasks": 1, "links": 1, "receipts": 1, "events": 1}
+        assert await ordinary_task_counts(session, world["deal_id"], body["request_key"]) == expected_counts
+
+        replay = await api.post(path, json=body, headers=headers)
+        assert replay.status_code == 201, replay.text
+        replayed = replay.json()
+        assert replayed["result_kind"] == "historical" and replayed["replayed"] is True
+        assert replayed["created_task"] == task
+        assert replayed["link_id"] == original["link_id"]
+        assert replayed["event_id"] == original["event_id"]
+        assert await ordinary_task_counts(session, world["deal_id"], body["request_key"]) == expected_counts
+
+        changed = {**body, "title": "Другая задача с тем же ключом"}
+        conflict = await api.post(path, json=changed, headers=headers)
+        assert conflict.status_code == 409, conflict.text
+        assert await ordinary_task_counts(session, world["deal_id"], body["request_key"]) == expected_counts
+
+        receipt = await api.get(f"{path}/{body['request_key']}", params={
+            "organization_id": scope["organization_id"],
+            "installation_revision": scope["installation_revision"],
+        }, headers=headers)
+        assert receipt.status_code == 200, receipt.text
+        reconciled = receipt.json()
+        assert reconciled["state"] == "committed"
+        assert reconciled["result"]["created_task"] == task
+        assert reconciled["result"]["current_task"] == task
+        assert await ordinary_task_counts(session, world["deal_id"], body["request_key"]) == expected_counts

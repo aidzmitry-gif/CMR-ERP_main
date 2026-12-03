@@ -225,6 +225,37 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert package["invoice_number"] in saved_package.text and package["contract_number"] in saved_package.text
     await seed_shipment_accounts(factory, org)
     policy = await _q3_policy(api, factory, org, auto_shipments=True, buyer_receipts=True)
+    from modules.accounting.models import Account
+
+    bank_provider = "synthetic-q3-buyer-bank"
+    bank_external_account = "q3-buyer-current-account"
+    async with factory() as session:
+        cash_account = await session.scalar(select(Account).where(
+            Account.organization_id == org, Account.code == "51",
+        ))
+        assert cash_account is not None and cash_account.cash
+        cash_account_id = cash_account.id
+    mapping = await api.post(f"/accounting/organizations/{org}/bank-account-mappings", json={
+        "provider": bank_provider, "external_account": bank_external_account, "currency": "BYN",
+        "valid_from": "2026-07-01", "ledger_account_id": cash_account_id, "dimensions": {},
+        "evidence": "Synthetic trusted buyer bank mapping for the quarter acceptance path",
+    })
+    assert mapping.status_code == 201, mapping.text
+    policies = await api.get(f"/accounting/organizations/{org}/policies")
+    assert policies.status_code == 200, policies.text
+    approved_policy = next(row for row in policies.json() if row["id"] == policy)
+    for field in ("id", "organization_id", "approved_by"):
+        approved_policy.pop(field)
+    approved_policy.update(
+        effective_from="2026-09-01", reference="Synthetic Q3 trusted BYN buyer statement policy",
+        document_posting={
+            **approved_policy["document_posting"],
+            "trusted_byn_statement_mapping_ids": [mapping.json()["mapping_id"]],
+        },
+    )
+    trusted_policy = await api.post(f"/accounting/organizations/{org}/policies", json=approved_policy)
+    assert trusted_policy.status_code == 201, trusted_policy.text
+    policy = trusted_policy.json()["id"]
     await _post_receipt_lot_costs(api, factory, org, policy, [first, second], on=arrival)
 
     endpoint, shipment = await _one_native_partial(api, second)
@@ -432,6 +463,86 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert row["entry_id"] == entry_id and row["physical_act_id"] == act.json()["act_id"]
     assert (row["revenue_net_byn"], row["cogs_byn"], row["gross_profit_byn"]) == ("440.00", "80.00", "360.00")
 
+    from modules.accounting.models import BankImportReceipt
+    from modules.sales.invoice_settlements import InvoiceSettlement
+
+    invoice_snapshot = await _issued_snapshot(factory, second)
+    statement_line = {
+        "provider": bank_provider, "account_code": bank_external_account,
+        "external_id": f"q3-buyer-receipt-{uuid4()}", "direction": "receipt", "operation_date": day,
+        "amount": "60.00", "currency": "BYN", "counterparty_name": invoice_snapshot["buyer"]["name"],
+        "counterparty_identifier": invoice_snapshot["buyer"]["unp"],
+        "purpose": f"Invoice {issued['document']['number']} от "
+                   f"{date.fromisoformat(invoice_snapshot['document_date']).strftime('%d.%m.%Y')}",
+        "source_kind": "file", "source_reference": "synthetic-q3-buyer-statement.csv",
+    }
+    statement_url = f"/accounting/organizations/{org}/bank-statement/sources"
+    before_intake = await api.post(statement_url, json={
+        "line": statement_line, "evidence": "Synthetic exact-reference BYN buyer statement row",
+    })
+    assert before_intake.status_code == 201, before_intake.text
+    intake = before_intake.json()
+    automatic_result = intake["automatic_result"]
+    assert (automatic_result["status"], automatic_result["automatic"]) == ("allocated", True)
+    statement_id, bank_entry_id = intake["source_transaction_id"], automatic_result["entry_id"]
+
+    async with factory() as session:
+        imported_receipt = await session.scalar(select(BankImportReceipt).where(
+            BankImportReceipt.organization_id == org,
+            BankImportReceipt.source_transaction_id == statement_id,
+        ))
+        allocation = await session.scalar(select(InvoiceSettlement).where(
+            InvoiceSettlement.organization_id == org,
+            InvoiceSettlement.source_key == f"bank-byn-source:{statement_id}",
+        ))
+        assert imported_receipt is not None and imported_receipt.entry_id == bank_entry_id
+        assert imported_receipt.amount == Decimal("60.00")
+        assert allocation is not None and allocation.document_id == second_id
+        assert allocation.bank_entry_id == bank_entry_id and allocation.amount == Decimal("60.00")
+        assert await session.scalar(select(func.count(BankImportReceipt.entry_id)).where(
+            BankImportReceipt.organization_id == org,
+        )) == 1
+        assert await session.scalar(select(func.count(InvoiceSettlement.id)).where(
+            InvoiceSettlement.organization_id == org,
+        )) == 1
+
+    duplicate_intake = await api.post(statement_url, json={
+        "line": statement_line, "evidence": "Synthetic exact-reference BYN buyer statement row",
+    })
+    assert duplicate_intake.status_code == 201, duplicate_intake.text
+    assert duplicate_intake.json()["source_transaction_id"] == statement_id
+    assert duplicate_intake.json()["automatic_result"] == automatic_result
+    payment_summary = await api.get(f"/sales/organizations/{org}/invoices/{second_id}/payment-summary")
+    assert payment_summary.status_code == 200 and payment_summary.json()["net_received"] == "60.00"
+    receivable = await api.get(f"/sales/organizations/{org}/invoices/{second_id}/posted-receivable")
+    assert receivable.status_code == 200 and receivable.json()["amount"] == "468.00", receivable.text
+
+    ambiguous_line = {
+        **statement_line, "external_id": f"q3-ambiguous-buyer-receipt-{uuid4()}",
+        "operation_date": "2026-10-01", "amount": "1.00",
+        "purpose": f"Invoice {first_original['number']}; Invoice {issued['document']['number']}",
+    }
+    async with factory() as session:
+        entries_before_ambiguous = await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org,
+        ))
+    ambiguous = await api.post(statement_url, json={
+        "line": ambiguous_line, "evidence": "Synthetic statement row mentioning two issued invoices",
+    })
+    assert ambiguous.status_code == 201, ambiguous.text
+    assert ambiguous.json()["automatic_result"]["status"] == "review"
+    assert "entry_id" not in ambiguous.json()["automatic_result"]
+    async with factory() as session:
+        assert await session.scalar(select(func.count(BankImportReceipt.entry_id)).where(
+            BankImportReceipt.organization_id == org,
+        )) == 1
+        assert await session.scalar(select(func.count(InvoiceSettlement.id)).where(
+            InvoiceSettlement.organization_id == org,
+        )) == 1
+        assert await session.scalar(select(func.count(Entry.id)).where(
+            Entry.organization_id == org,
+        )) == entries_before_ambiguous
+
     payment = await bank(api, (org, policy), f"sales:document:{second_id}", source="second-invoice-receipt",
         day=day, amount="264.00", dimensions=settlement_dimensions)
     sale = f"/sales/organizations/{org}/invoices"
@@ -440,7 +551,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
         "amount": "264.00", "evidence": "Synthetic payment for the second shipment",
     })
     assert allocated.status_code == 201, allocated.text
-    for document_id, net_received in ((first_id, "0.00"), (second_id, "264.00")):
+    for document_id, net_received in ((first_id, "0.00"), (second_id, "324.00")):
         summary = await api.get(f"{sale}/{document_id}/payment-summary")
         assert summary.status_code == 200, summary.text
         assert summary.json()["net_received"] == net_received
@@ -534,7 +645,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     receipt = closed.json()
     assert receipt["report"]["balance"]["difference"] == "0.00"
     assert receipt["report"]["pnl"]["profit"] == "360.00"
-    assert receipt["report"]["cashflow"]["closing"] == "264.00"
+    assert receipt["report"]["cashflow"]["closing"] == "324.00"
 
     async def closing_counts():
         async with factory() as session:
