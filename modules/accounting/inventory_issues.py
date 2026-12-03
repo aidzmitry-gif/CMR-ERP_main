@@ -182,6 +182,7 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
     """Reconstruct original inventory cost; caller must verify its receipt/package."""
     _guard_production_material_source(document, allow_production_material)
     from modules.accounting.late_cost_receipts import verified_value_lines
+    from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
 
     policy = await session.get(Policy, document.policy_id)
@@ -190,6 +191,7 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == organization_id, Entry.id < entry_id, Line.account_code == document.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    rows = await valuation_rows(session, organization_id, document.sku, rows, before_entry_id=entry_id)
     request = InventoryIssuePreviewInput(**document.model_dump(include=set(InventoryIssuePreviewInput.model_fields)))
     rows, _ = await separate_return_freight_lines(session, organization_id, rows)
     verified = await verified_value_lines(session, organization_id, rows, procurement)

@@ -174,6 +174,7 @@ async def _verify_historical_cost(session, entry, receipt, document, policy, pri
     """Rebuild the saved preview from only evidence registered before this entry."""
     from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
     from modules.accounting.late_cost_receipts import verified_value_lines
+    from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.production_output_inventory import (
         is_finished_goods_account,
         verified_output_lines,
@@ -186,6 +187,7 @@ async def _verify_historical_cost(session, entry, receipt, document, policy, pri
         Entry.organization_id == entry.organization_id, Entry.id < entry.id,
         Line.account_code == document.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    rows = await valuation_rows(session, entry.organization_id, document.sku, rows, before_entry_id=entry.id)
     rows, _ = await separate_return_freight_lines(session, entry.organization_id, rows)
     values = await verified_value_lines(session, entry.organization_id, rows, procurement)
     finished = is_finished_goods_account(policy, document.account)

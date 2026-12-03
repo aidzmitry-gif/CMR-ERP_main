@@ -567,6 +567,7 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
     from modules.accounting.late_cost_receipts import verified_value_lines
     from modules.accounting.models import Entry, Line, Policy
+    from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.production_output_inventory import (
         is_finished_goods_account,
         verified_output_lines,
@@ -588,6 +589,7 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == organization_id, Entry.id < before_registration_token,
         Line.account_code == data.account).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    rows = await valuation_rows(session, organization_id, data.sku, rows, before_entry_id=before_registration_token)
     rows, _ = await separate_return_freight_lines(session, organization_id, rows)
     values = await verified_value_lines(session, organization_id, rows, procurement)
     finished = is_finished_goods_account(policy, data.account)

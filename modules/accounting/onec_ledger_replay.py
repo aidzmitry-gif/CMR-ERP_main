@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from fastapi import HTTPException
 from sqlalchemy import and_, func, select, text
 
-from modules.accounting import onec_ledger_intake, opening_import, service
+from modules.accounting import onec_inventory_scope, onec_ledger_intake, opening_import, service
 from modules.accounting.closing_commands import checksum
 from modules.accounting.financial_closing import canonical
 from modules.accounting.models import Account, Audit, Entry, Line, Period, Policy
@@ -302,7 +302,7 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
     return _opening_command(payload["opening"], initial.id, currencies, departments), pending
 
 
-async def _prepare_destination(session, org, payload, cutover, through, digest, currencies, departments):
+async def _prepare_destination(session, org, payload, cutover, through, digest, currencies, departments, inventory_map):
     org_id = org.id
     posted, historical = (await session.execute(select(
         func.count(), func.count().filter(Entry.operation == OPERATION),
@@ -343,6 +343,8 @@ async def _prepare_destination(session, org, payload, cutover, through, digest, 
             "entry_policies": [entry.policy_id for entry, _ in pending], "account_snapshots": chart}
     if departments:
         plan["departments"] = departments
+    if inventory_map is not None:
+        plan["inventory_skus"] = inventory_map
     result.update(status="compatible", blockers=[], plan_sha256=checksum(plan),
                   opening_rows=opening_review["control_totals"]["line_count"],
                   opening_already_confirmed=opening_review.get("already_confirmed", False),
@@ -351,21 +353,23 @@ async def _prepare_destination(session, org, payload, cutover, through, digest, 
 
 
 async def preview_destination(session, org_id, payload, digest, currencies, *, department_map=None,
-                              include_opening_command=False):
+                              inventory_sku_map=None, include_opening_command=False):
     """Check compatibility with a new historical import on a stable read-only snapshot."""
     if session.get_bind().dialect.name != "postgresql" or not session.info.get("accounting_read_only_snapshot"):
         raise service.AccountingError("Для проверки книги требуется снимок PostgreSQL только для чтения.")
     org = await service.lock_organization(session, org_id)
     payload, cutover, through, _ = onec_ledger_intake.verified_payload(payload, digest, org.unp)
     departments = _department_names(payload, digest, department_map)
+    inventory_map = await onec_inventory_scope.validate_map(session, payload, digest, inventory_sku_map)
     result, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies,
-                                                  departments)
+                                                  departments, inventory_map)
     if include_opening_command and prepared is not None:
         result["opening_command"] = prepared[0].model_dump(mode="json")
     return {**result, "read_only": True}
 
 
-async def book_cutover(session, org_id, payload, digest, currencies, expected_plan, *, department_map=None):
+async def book_cutover(session, org_id, payload, digest, currencies, expected_plan, *, department_map=None,
+                       inventory_sku_map=None):
     """Post a reviewed cutover under the operator's PostgreSQL account in one transaction."""
     if session.get_bind().dialect.name != "postgresql" or not re.fullmatch(r"[0-9a-f]{64}", expected_plan):
         raise service.AccountingError("Нужна точная контрольная сумма проверенного плана переноса PostgreSQL.")
@@ -382,10 +386,20 @@ async def book_cutover(session, org_id, payload, digest, currencies, expected_pl
             raise service.AccountingError("В повторе переноса изменилось соответствие валют.")
         if booked.get("departments", {}) != departments:
             raise service.AccountingError("В повторе переноса изменилась карта подразделений 1С.")
+        saved = booked.get("inventory_skus")
+        expected_map = None if saved is None else {
+            "source_digest": digest, "organization_unp": org.unp,
+            "namespace": saved["namespace"], "sku_ids": saved["sku_ids"],
+        }
+        if checksum(expected_map) != checksum(inventory_sku_map):
+            raise service.AccountingError("В повторе переноса изменилась карта товаров 1С.")
         return booked["result"]
 
+    inventory_map = await onec_inventory_scope.validate_map(
+        session, payload, digest, inventory_sku_map, for_posting=True,
+    )
     preview, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies,
-                                                      departments)
+                                                    departments, inventory_map)
     if prepared is None or preview["plan_sha256"] != expected_plan:
         raise service.AccountingError("Состояние книги изменилось. Нужна повторная проверка плана переноса.")
     if not preview["opening_already_confirmed"]:
@@ -393,7 +407,7 @@ async def book_cutover(session, org_id, payload, digest, currencies, expected_pl
     receipt = await onec_ledger_intake._record_admission(
         session, org_id, payload, cutover, through, summary, digest, cutover_plan=expected_plan,
     )
-    result = await _post_prepared(session, org, receipt, digest, currencies, prepared, departments)
+    result = await _post_prepared(session, org, receipt, digest, currencies, prepared, departments, inventory_map)
     actor = await session.scalar(text("SELECT current_user"))
     service.audit(session, org_id, actor, onec_ledger_intake.CUTOVER_BOOKED_ACTION, {
         "plan_sha256": expected_plan, "source_digest": digest, "receipt_id": receipt["receipt_id"],
@@ -423,7 +437,7 @@ async def book_source(session, org_id, receipt_id, digest, currencies, *, depart
     return await _post_prepared(session, org, receipt, digest, currencies, prepared, departments)
 
 
-async def _post_prepared(session, org, receipt, digest, currencies, prepared, departments):
+async def _post_prepared(session, org, receipt, digest, currencies, prepared, departments, inventory_map=None):
     org_id = org.id
     receipt_id = receipt["receipt_id"]
     command, pending = prepared
@@ -447,6 +461,12 @@ async def _post_prepared(session, org, receipt, digest, currencies, prepared, de
     }
     if departments:
         detail["departments"] = departments
+    if inventory_map is not None:
+        detail["inventory_skus"] = inventory_map
+        await onec_inventory_scope.record_scope(
+            session, org_id, receipt_id, digest, inventory_map,
+            [*opening["entry_ids"], *(entry.id for entry, _ in pending)],
+        )
     service.audit(session, org_id, onec_ledger_intake.ACTOR, ACTION, detail)
     await session.flush()
     return result

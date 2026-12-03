@@ -8,10 +8,14 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import func, select, text
 
-from core.domain.models import SyncLink, User
+from core.domain.models import CatalogSourceIdentity, CatalogSourceRevision, Sku, SyncLink, User
 from core.domain.reference import Currency
+from core.services.native_catalog_import import NOMENCLATURE
 from core.services.native_document_stage import BOUND, REQUIRED_HOLDS, stage_documents
 from modules.accounting import (
+    inventory_cost,
+    inventory_issues,
+    onec_inventory_scope,
     onec_ledger_close,
     onec_ledger_intake,
     onec_ledger_replay,
@@ -36,7 +40,13 @@ from modules.accounting.onec_balance_rehearsal import MEASURES
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS, RETURN_TYPE
-from modules.accounting.schemas import ImportInput
+from modules.accounting.schemas import (
+    ImportInput,
+    InventoryIssueDocument,
+    InventoryLotQuery,
+    PostingInput,
+)
+from modules.wms.models import WarehouseDirectory
 from scripts.verify_onec_ledger_import import apply_cutover, close_cutover, preview_target
 from scripts.verify_onec_report_documents import expected_scope, verify_target
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
@@ -318,6 +328,129 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
         assert sorted(row.action for row in receipts) == sorted(controls)
         saved = next(row for row in receipts if row.action == onec_ledger_close.ACTION)
         assert saved.detail["snapshot"]["historical_trial_digest"] == checksum(trial)
+
+
+@pytest.mark.parametrize("mapped", [True, False], ids=["confirmed-map", "unmapped"])
+async def test_cutover_stock_scope_preserves_native_lot_cost_and_issue_replay(pg_factory, monkeypatch, mapped):  # noqa: F811
+    unp, namespace, source_ref = "123456789", "synthetic-1c-catalog", str(uuid4())
+    valid_from = date(2026, 6, 1)
+    async with pg_factory.begin() as session:
+        org = Organization(name="Synthetic stock cutover", unp=unp)
+        history_sku = Sku(code="HISTORY-SKU", title="Historical item", unit="шт")
+        operation_sku = Sku(code="NATIVE-SKU", title="Operating item", unit="шт")
+        session.add_all((org, history_sku, operation_sku))
+        await session.flush()
+        org_id, history_id, operation_id = org.id, history_sku.id, operation_sku.id
+        warehouse = WarehouseDirectory(organization_id=org_id, name="W", title="Synthetic warehouse", created_by="tester")
+        session.add(warehouse)
+        policy = Policy(
+            organization_id=org_id, effective_from=valid_from, reference="Synthetic FIFO", inventory_method="fifo",
+            allocation_basis="direct_cost", depreciation_method="straight_line", normative_reference="Fixture",
+            normative_verified=True, approved_by="tester",
+        )
+        source_text = json.dumps({"Ref_Key": source_ref, "DataVersion": "fixture", "IsFolder": False,
+                                  "Code": "HISTORY-SKU", "Description": "Historical item", "DeletionMark": False})
+        source_sha, target_sha = sha256(source_text.encode("utf8")).hexdigest(), "b" * 64
+        identity = CatalogSourceIdentity(
+            namespace=namespace, entity=NOMENCLATURE, source_guid=source_ref, kind="sku", sku_id=history_id,
+            source_sha=source_sha, revision_no=1, target_sha=target_sha, holds=[],
+        )
+        session.add_all((policy, identity))
+        await session.flush()
+        session.add(CatalogSourceRevision(
+            identity_id=identity.id, revision_no=1, source_sha=source_sha, data_version="fixture",
+            source_text=source_text, target_sha=target_sha, holds=[], actor="tester",
+        ))
+        for code, category in (("41", "asset"), ("84", "equity"), ("90.04.1", "expense")):
+            session.add(Account(
+                organization_id=org_id, code=code, valid_from=valid_from, title=code, category=category, cash=False,
+                currency_tracking=False, quantity_tracking=code == "41", required_dimensions=[], normative_ref="Fixture",
+            ))
+        await session.flush()
+        policy_id = policy.id
+        identities = {
+            "warehouse_identity": {"id": warehouse.id, "name": warehouse.name, "title": warehouse.title},
+            "sku_identity": {"id": operation_id, "code": operation_sku.code,
+                             "title": operation_sku.title, "unit": operation_sku.unit},
+        }
+
+    package = _quarter_source(unp)
+    source_analytics = [[str(uuid4()), NOMENCLATURE, source_ref]]
+    package["opening"]["positions"][0].update(dimensions=source_analytics, quantityMilliunits=1000)
+    for row in package["book"]["source"]["ledger"]:
+        row["sides"]["Dr"].update(dimensions=source_analytics, quantity="1")
+    mapping = {
+        "source_digest": checksum(package), "organization_unp": unp,
+        "namespace": namespace, "sku_ids": {source_ref: history_id},
+    } if mapped else None
+    db_url = pg_factory.kw["bind"].url.render_as_string(hide_password=False)
+    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", db_url)
+    monkeypatch.setenv("ONEC_PREFLIGHT_DB_URL", db_url)
+    query = InventoryLotQuery(policy_id=policy_id, posting_date="2026-10-01", account="41", warehouse="W",
+                              sku="NATIVE-SKU")
+    if mapping is not None:
+        wrong = {**mapping, "sku_ids": {source_ref: operation_id}}
+        with pytest.raises(service.AccountingError, match="каталога ERP"):
+            await preview_target(org_id, package, {}, inventory_sku_map=wrong)
+    opening = await preview_target(org_id, package, {}, include_opening_command=True, inventory_sku_map=mapping)
+    async with pg_factory.begin() as session:
+        await opening_import.confirm(session, org_id, ImportInput.model_validate(opening["opening_command"]), "tester")
+    plan = (await preview_target(org_id, package, {}, inventory_sku_map=mapping))["plan_sha256"]
+    booked = await apply_cutover(org_id, package, {}, plan, inventory_sku_map=mapping)
+    assert await apply_cutover(org_id, package, {}, plan, inventory_sku_map=mapping) == booked
+    async with pg_factory.begin() as session:
+        await service.post(session, org_id, PostingInput(
+            source="synthetic-native-stock", source_version=1, operation="manual", document_date=query.posting_date,
+            operation_date=query.posting_date, posting_date=query.posting_date, policy_id=policy_id,
+            rule_version="manual-v1", explanation="Synthetic operating lot after cutover", lines=[
+                {"account": "41", "side": "debit", "amount": "12.34", "quantity": "3",
+                 "dimensions": {"warehouse": "W", "sku": "NATIVE-SKU", "lot": "L"}},
+                {"account": "84", "side": "credit", "amount": "12.34"},
+            ],
+        ), "tester")
+    if mapping is None:
+        async with pg_factory.begin() as session:
+            with pytest.raises(service.AccountingError, match="without warehouse, SKU or lot"):
+                await inventory_cost.available_lots(session, org_id, query)
+        return
+    with pytest.raises(service.AccountingError, match="изменилась карта товаров"):
+        await apply_cutover(org_id, package, {}, plan)
+
+    day = query.posting_date
+    document = InventoryIssueDocument(
+        source="synthetic-native-issue", source_version=1, document_date=day, operation_date=day, posting_date=day,
+        policy_id=policy_id, account="41", warehouse="W", sku="NATIVE-SKU", quantity="1", lot="L",
+        expense_account="90.04.1", explanation="Synthetic issue after cutover", **identities,
+    )
+    async with pg_factory.begin() as session:
+        assert (await inventory_cost.available_lots(session, org_id, query))["lots"] == [
+            {"lot": "L", "book_quantity": "3.000000", "book_value_byn": "12.34", "selectable": True, "reason": None},
+        ]
+        with pytest.raises(service.AccountingError, match="without warehouse, SKU or lot"):
+            await inventory_cost.available_lots(session, org_id, query.model_copy(update={"sku": "HISTORY-SKU"}))
+        cost, posting = await inventory_issues.prepare(
+            session, org_id, document, source_allocations=True, require_current_inventory=True,
+        )
+        assert cost["issue_cost_byn"] == "4.11" and cost["source_allocation_version"] == 1
+        issued = await inventory_issues.confirm(
+            session, org_id, document, cost["basis_digest"], service.digest(posting), "tester", source_allocations=True,
+            require_current_inventory=True,
+        )
+        issued_id = issued.id
+    async with pg_factory.begin() as session:
+        snapshot = (await session.scalars(select(Audit.detail).where(
+            Audit.organization_id == org_id, Audit.action == onec_inventory_scope.ACTION,
+        ))).one()["snapshot"]
+        assert len(snapshot["lines"]) == 16
+        remaining, = (await inventory_cost.available_lots(session, org_id, query))["lots"]
+        assert (remaining["book_quantity"], remaining["book_value_byn"]) == ("2.000000", "8.23")
+        (await session.get(Sku, operation_id)).is_active = False
+    async with pg_factory.begin() as session:
+        repeated = await inventory_issues.confirm(
+            session, org_id, document, cost["basis_digest"], service.digest(posting), "tester", source_allocations=True,
+            require_current_inventory=True,
+        )
+        assert repeated.id == issued_id
 
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",

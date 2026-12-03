@@ -62,8 +62,9 @@ def test_preview_cli_checks_map_and_keeps_opening_command_private(
     command = {"positions": ["Проверочные данные"]}
     calls = []
 
-    async def preview(organization, package, currencies, *, department_map, include_opening_command):
+    async def preview(organization, package, currencies, *, department_map, inventory_sku_map, include_opening_command):
         assert organization == 42 and package == ledger_package and currencies == {} and include_opening_command
+        assert inventory_sku_map is None
         calls.append(department_map)
         return {"status": "compatible", "opening_command": command}
 

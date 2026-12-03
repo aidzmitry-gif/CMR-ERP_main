@@ -52,6 +52,7 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
         Line,
         Policy,
     )
+    from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.production_material_cost import verify_material_issue_receipt
     from modules.accounting.purchases import purchase_from_receipt_basis
     from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
@@ -156,8 +157,9 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
                 "account": event.command.destination_account, "dimensions": event.command.destination_dimensions,
                 "source": event.command.source, "source_version": event.command.source_version}
         for warehouse, sku in sorted(scopes):
+            pool_rows = await valuation_rows(session, organization_id, sku, account_rows, before_entry_id=before_entry_id)
             pools.append({"account": account, "warehouse": warehouse, "sku": sku,
-                "rows": account_rows, "dispositions": dispositions, "zeros": zeros,
+                "rows": pool_rows, "dispositions": dispositions, "zeros": zeros,
                 "verified_values": values, "destinations": destinations, "shipment_splits": shipment_splits,
                 "shipment_quantity_credits": quantity_credits})
     fingerprint = {"source": source, "origins": [{"primary": key, "ledger": value} for key, value in sorted(origins.items())],

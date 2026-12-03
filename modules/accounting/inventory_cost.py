@@ -216,6 +216,9 @@ async def _inventory_rows(session, org_id, data, *, include_return_values=False)
     rows = (await session.execute(select(Entry, Line).join(Line, Line.entry_id == Entry.id).where(
         Entry.organization_id == org_id, Line.account_code == data.account,
     ).order_by(Entry.posting_date, Entry.id, Line.id))).all()
+    from modules.accounting.onec_inventory_scope import valuation_rows
+
+    rows = await valuation_rows(session, org_id, data.sku, rows)
     if not include_return_values:
         from modules.accounting.quantity_expense_disposition import separate_return_freight_lines
 
@@ -790,8 +793,10 @@ async def replay_issue_result(session, policy, rows, org_id, data, *, verified_v
     This deliberately is not wired into public preview routes until their
     correction and late-cost contracts can carry the registration cutoff.
     """
+    from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.zero_value_disposals import load_authenticated_zero_value_disposals
 
+    rows = await valuation_rows(session, org_id, data.sku, rows, before_entry_id=before_registration_token)
     receipts = await load_authenticated_zero_value_disposals(
         session, org_id, before_registration_token=before_registration_token, procurement=procurement)
     shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
@@ -888,7 +893,7 @@ async def available_lots(session, org_id, data, *, procurement=None):
     allocations = await load_authenticated_inventory_dispositions(session, org_id, procurement=procurement,
                                                                   inventory_account=data.account)
     shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
-    # Match the issue rule: incomplete analytics anywhere on this account block costing.
+    # Unproven incomplete analytics block costing even when a lot is selected.
     if any(any(not (line.dimensions or {}).get(key) for key in ("warehouse", "sku", "lot")) for _, line in rows):
         raise AccountingError("Inventory account contains movements without warehouse, SKU or lot; reconcile first")
     return_quantities = {}

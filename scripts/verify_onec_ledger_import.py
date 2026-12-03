@@ -82,7 +82,8 @@ def _postgres_target(variable):
     return target
 
 
-async def preview_target(organization, package, currencies, *, department_map=None, include_opening_command=False):
+async def preview_target(organization, package, currencies, *, department_map=None, inventory_sku_map=None,
+                         include_opening_command=False):
     from sqlalchemy import text
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -97,7 +98,8 @@ async def preview_target(organization, package, currencies, *, department_map=No
             session.info["accounting_read_only_snapshot"] = True
             return await preview_destination(
                 session, organization, package, checksum(package), currencies,
-                department_map=department_map, include_opening_command=include_opening_command,
+                department_map=department_map, inventory_sku_map=inventory_sku_map,
+                include_opening_command=include_opening_command,
             )
     except SQLAlchemyError as error:
         raise ValueError("Destination database could not be checked read-only") from error
@@ -105,7 +107,8 @@ async def preview_target(organization, package, currencies, *, department_map=No
         await engine.dispose()
 
 
-async def apply_cutover(organization, package, currencies, plan_sha256, *, department_map=None):
+async def apply_cutover(organization, package, currencies, plan_sha256, *, department_map=None,
+                        inventory_sku_map=None):
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -116,7 +119,7 @@ async def apply_cutover(organization, package, currencies, plan_sha256, *, depar
     try:
         async with async_sessionmaker(engine).begin() as session:
             return await book_cutover(session, organization, package, checksum(package), currencies, plan_sha256,
-                                      department_map=department_map)
+                                      department_map=department_map, inventory_sku_map=inventory_sku_map)
     except SQLAlchemyError as error:
         raise ValueError("Historical cutover transaction was not confirmed") from error
     finally:
@@ -190,6 +193,9 @@ def main():
     parser.add_argument("--department-map", type=Path,
                         help="Reviewed source_digest, organization_unp and 1C-reference-to-ERP departments map")
     parser.add_argument("--department-map-sha256")
+    parser.add_argument("--inventory-sku-map", type=Path,
+                        help="Reviewed source_digest, organization_unp, namespace and sku_ids from the target catalog")
+    parser.add_argument("--inventory-sku-map-sha256")
     parser.add_argument("--opening-command-out", type=Path,
                         help="Save the prepared opening import command to a new file in a private directory")
     parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
@@ -220,6 +226,9 @@ def main():
     if (bool(args.department_map) != bool(args.department_map_sha256)
             or (args.department_map is not None and args.rehearsal_currencies is None)):
         parser.error("--department-map requires its SHA-256 and --currencies in a posting or preview mode")
+    if (bool(args.inventory_sku_map) != bool(args.inventory_sku_map_sha256)
+            or (args.inventory_sku_map is not None and args.preview_org is None and args.apply_org is None)):
+        parser.error("--inventory-sku-map requires its SHA-256 and --preview-org or --apply-org")
     if args.opening_command_out is not None and args.preview_org is None:
         parser.error("--opening-command-out requires --preview-org")
     if bool(args.plan_sha256) != (args.apply_org is not None or args.finalize_org is not None):
@@ -253,6 +262,13 @@ def main():
         )
         if args.department_map and department_map is None:
             raise ValueError("An explicit department map must be a JSON object")
+        inventory_sku_map = None
+        if args.inventory_sku_map:
+            inventory_sku_map = load_verified(
+                args.inventory_sku_map, args.inventory_sku_map_sha256, object_pairs_hook=_unique_fields,
+            )
+            if not isinstance(inventory_sku_map, dict):
+                raise ValueError("An explicit inventory SKU map must be a JSON object")
         if opening and opening["organizationUNP"] != book["scope"]["authorizedUNP"]:
             raise ValueError("Opening balances and ledger represent different organizations")
         if organization is None:
@@ -273,6 +289,7 @@ def main():
             if args.preview_org is not None:
                 result = asyncio.run(preview_target(
                     organization, package, currencies, department_map=department_map,
+                    inventory_sku_map=inventory_sku_map,
                     include_opening_command=args.opening_command_out is not None,
                 ))
                 command = result.pop("opening_command", None)
@@ -287,7 +304,7 @@ def main():
                         raise
             else:
                 result = asyncio.run(apply_cutover(organization, package, currencies, args.plan_sha256,
-                                                   department_map=department_map))
+                                                   department_map=department_map, inventory_sku_map=inventory_sku_map))
         else:
             from modules.accounting.onec_ledger_close import HistoricalReportPending
 
