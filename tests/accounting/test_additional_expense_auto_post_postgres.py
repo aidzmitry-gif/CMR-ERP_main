@@ -5,11 +5,24 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from httpx import AsyncClient, MockTransport, Response
 from sqlalchemy import select, text
 
-from modules.accounting.additional_expense_auto_post import ACTOR, EVENT_TYPE
+from core.domain.models import OutboxEvent
+from core.domain.reference import Currency
+from core.services import nbrb
+from core.services.eventbus import OutboxEventBus
+from modules.accounting.additional_expense_auto_post import (
+    ACTOR,
+    EVENT_TYPE,
+    QUOTE_RECOVERY,
+    REGISTRATION_EVENT,
+    registration_recovery_tick,
+)
 from modules.accounting.closing_commands import checksum
+from modules.accounting.expense_models import ExpenseArticle, ExpenseGroup
 from modules.accounting.models import Audit, Entry, Line, Policy
+from modules.procurement.supplier_contracts import SupplierContract
 from tests.accounting.test_additional_expense_sources import expense
 from tests.accounting.test_postgres import pg_book, pg_factory  # noqa: F401
 from tests.accounting.test_procurement_receipt_drafts import source_options
@@ -141,3 +154,136 @@ async def test_fifo_ready_expense_auto_post_and_storno_are_quantity_neutral(issu
         ("60", "debit", Decimal("50.00")), ("41.2", "credit", Decimal("50.00")),
     }
     assert await inventory_quantity() == quantity_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", ["notification", "startup"])
+async def test_foreign_period_expense_waits_for_exact_nbrb_quote_and_posts_once(issuance_pg, pg_book, resume):
+    api, factory = issuance_pg
+    api.headers.update({"X-User": "tester", "X-Expected-Principal": "tester"})
+    org, _ = pg_book
+    services = api._transport.app.state.core.services
+    bus = services.event_bus
+    day = date(2026, 9, 10)
+    signed_on = date(2026, 9, 11)
+    async with factory.begin() as session:
+        await session.execute(text("""
+            SELECT setval(pg_get_serial_sequence('accounting.policy', 'id'), (SELECT max(id) FROM accounting.policy))
+        """))
+        session.add_all((Currency(code="USD", title="Synthetic USD"), Currency(code="EUR", title="Synthetic EUR")))
+        group = ExpenseGroup(organization_id=org, code="fx-period", title="Synthetic period expenses")
+        contract = SupplierContract(
+            organization_id=org, supplier_id=1, number="FX-QUOTE", title="Synthetic carrier agreement",
+            signed_on=date(2026, 1, 1), evidence="Synthetic agreement", is_active=True, created_by="tester",
+        )
+        session.add_all((group, contract))
+        await session.flush()
+        article = ExpenseArticle(organization_id=org, group_id=group.id, code="fx-delivery", title="Delivery")
+        session.add(article)
+        await session.flush()
+        session.add(Policy(
+            organization_id=org, effective_from=date(2026, 7, 1), reference="Synthetic currency expense automation",
+            inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
+            normative_reference="Synthetic only", normative_verified=True, approved_by="tester",
+            document_posting={"purchase": {"default_settlement_account": "60"}, "auto_post_additional_expenses": True,
+                              "additional_expense_accounts": {str(article.id): "90.4"}},
+            currency_revaluation={"monetary_accounts": ["60"], "gain_account": "90.1", "loss_account": "90.4",
+                                  "reference": "Synthetic monetary account policy"},
+        ))
+        article_id, contract_id = article.id, contract.id
+
+    expense_path = f"/procurement/organizations/{org}/additional-expenses"
+    command = {"key": "fx-period-expense", "document": expense(
+        invoice_reference="SYNTHETIC-FX-EXPENSE", document_date=signed_on.isoformat(), operation_date=day.isoformat(),
+        currency="USD", expense_scope="period", receipt_lines=[], supplier="supplier1", contract="FX-QUOTE",
+        expense_lines=[{"line_number": 1, "description": "Delivery", "evidence": "Synthetic carrier act",
+                        "net_amount": "100.00", "input_vat": "0.00"}],
+        registration={"supplier_id": 1, "supplier_unp": "190000001", "contract_id": contract_id,
+                      "expense_articles_by_line": {"1": article_id}},
+    )}
+    saved = await api.post(expense_path, json=command)
+    assert saved.status_code == 201 and saved.json()["automation"]["state"] == "queued", saved.text
+    expense_id = saved.json()["id"]
+    path = f"{expense_path}/{expense_id}"
+    expense_entries = select(Entry).where(
+        Entry.organization_id == org, Entry.source == f"procurement:additional-expense:{expense_id}",
+    )
+    expense_audits = select(Audit).where(Audit.organization_id == org, Audit.actor == ACTOR,
+                                        Audit.detail["expense_id"].as_integer() == expense_id)
+    registrations = select(OutboxEvent).where(OutboxEvent.event_type == REGISTRATION_EVENT,
+                                              OutboxEvent.payload["organization_id"].as_integer() == org,
+                                              OutboxEvent.payload["expense_id"].as_integer() == expense_id)
+
+    async def relay(*event_types):
+        return await bus.relay_pending(factory, services, event_types=set(event_types))
+
+    async def cache_quote(code, on):
+        def fake_provider(request):
+            assert request.url.params["ondate"] == on.isoformat() and request.url.path.endswith(f"/{code}")
+            return Response(200, json={"Cur_Abbreviation": code, "Date": on.isoformat(),
+                                       "Cur_OfficialRate": "320.00", "Cur_Scale": 100})
+
+        async with AsyncClient(transport=MockTransport(fake_provider)) as provider, factory.begin() as session:
+            await nbrb.quote(session, code, on, client=provider)
+            return (await nbrb.cached_quote(session, code, on))["audit_id"]
+
+    assert await relay(REGISTRATION_EVENT) == 1
+    waiting = await api.get(path)
+    assert waiting.status_code == 200 and waiting.json()["automation"]["state"] == "waiting", waiting.text
+    async with factory() as session:
+        assert await nbrb.quotes_requested(session, ["USD"], day)
+        hold = (await session.scalars(expense_audits.where(Audit.action == "additional_expense_auto_held"))).one()
+        assert hold.detail["dependency"] == {"kind": "nbrb_quote", "currency": "USD", "rate_date": day.isoformat()}
+        original_event = (await session.scalars(registrations)).one()
+        assert original_event.processed_at is not None
+        original_id = original_event.id
+        assert (await session.scalars(expense_entries)).all() == []
+
+    await cache_quote("EUR", day)
+    await cache_quote("USD", signed_on)
+    assert await relay(nbrb.QUOTE_AVAILABLE) == 2
+    assert await relay(REGISTRATION_EVENT) == 0
+    async with factory() as session:
+        assert await session.scalar(expense_entries) is None
+        assert (await session.scalars(registrations)).one().id == original_id
+    assert (await api.get(path)).json()["automation"]["state"] == "waiting"
+
+    quote_id = await cache_quote("USD", day)
+    if resume == "startup":
+        old_worker = OutboxEventBus()
+        assert await old_worker.relay_pending(factory, services, event_types={nbrb.QUOTE_AVAILABLE}) == 1
+        async with factory.begin() as session:
+            await registration_recovery_tick()(session, services)
+    else:
+        async with factory.begin() as session:
+            notification = await session.scalar(select(OutboxEvent).where(
+                OutboxEvent.event_type == nbrb.QUOTE_AVAILABLE,
+                OutboxEvent.payload["audit_id"].as_integer() == quote_id,
+            ))
+            bus.emit(session, nbrb.QUOTE_AVAILABLE, notification.payload)
+        assert await relay(nbrb.QUOTE_AVAILABLE) == 2
+    assert await relay(REGISTRATION_EVENT) == 1
+    repeated = await api.post(expense_path, json=command)
+    assert repeated.status_code == 201 and repeated.json()["id"] == expense_id, repeated.text
+    await relay(nbrb.QUOTE_AVAILABLE, REGISTRATION_EVENT)
+    posted = await api.get(path)
+    assert posted.status_code == 200 and posted.json()["automation"]["state"] == "posted", posted.text
+
+    async with factory() as session:
+        entry = (await session.scalars(expense_entries)).one()
+        assert entry.id == posted.json()["posting"]["entry_id"] and entry.posting_date == signed_on
+        lines = (await session.scalars(select(Line).where(Line.entry_id == entry.id))).all()
+        assert {(line.account_code, line.side, line.amount) for line in lines} == {
+            ("90.4", "debit", Decimal("320.00")), ("60", "credit", Decimal("320.00")),
+        }
+        settlement = next(line for line in lines if line.account_code == "60")
+        assert settlement.currency == "USD" and settlement.original_amount == Decimal("100.00")
+        assert settlement.rate_date == day and settlement.rate_scale == 100
+        assert settlement.rate_source == f"НБРБ (запись №{quote_id})"
+        applied = (await session.scalars(expense_audits.where(Audit.action == "additional_expense_auto_posted"))).one()
+        assert applied.detail["entry_id"] == entry.id
+        recovered = (await session.scalars(expense_audits.where(Audit.action == QUOTE_RECOVERY))).all()
+        assert [(row.detail["quote_audit_id"], row.detail["queued"]) for row in recovered] == (
+            [(quote_id, True)] if resume == "startup" else []
+        )
+        assert len((await session.scalars(registrations)).all()) == 2
