@@ -863,6 +863,125 @@ async def test_electronic_waybill_rejection_then_acceptance_allows_exact_issue(i
 
 
 @pytest.mark.asyncio
+async def test_stale_second_electronic_waybill_does_not_consume_number_or_issue(issuance_pg, monkeypatch):  # noqa: F811
+    from hashlib import sha256
+
+    from tests.integration._invoice_issue_quarter import (
+        _actor,
+        _cargo_issue_payload,
+        _one_native_partial,
+        _world,
+    )
+
+    api, factory = issuance_pg
+    world = await _world(api, factory, mode="wms", accountant=True)
+    _actor(api, world, "wms")
+    endpoint, first_shipment = await _one_native_partial(api, world)
+    _, stale_shipment = await _one_native_partial(api, world)
+
+    async def confirm_cargo(shipment):
+        preview = await api.post(endpoint + "/cargo-preview", json=shipment)
+        assert preview.status_code == 200, preview.text
+        response = await api.post(endpoint + "/cargo-confirm", json={
+            "shipment": shipment, "request_key": str(uuid4()), "expected_revision": 0,
+            "expected_cargo_digest": preview.json()["cargo_digest"], "gross_mass_kg": "12.550", "places": 2,
+        })
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    first_cargo = await confirm_cargo(first_shipment)
+    stale_cargo = await confirm_cargo(stale_shipment)
+    electronic_url = endpoint.replace("/wms/", "/accounting/", 1).replace(
+        "/physical-shipments", "/document-shipments",
+    ) + "/electronic-waybill"
+
+    class LocalOperator:
+        name = "synthetic-partial-issue"
+        training_only = True
+
+        def result(self, attempt):
+            return {
+                "organization_id": attempt["organization_id"], "attempt_key": attempt["request_key"],
+                "attempt_digest": attempt["digest"], "reference": f"TEST-{attempt['submission_id']}",
+                "decision": "accepted", "evidence": {
+                    "message_type": "BLRAPN", "code": "2550", "subject_type": "BLRWBL",
+                    "subject_document_id": attempt["snapshot"]["message_identity"]["document_id"],
+                    "message_sha256": sha256(
+                        f"Synthetic receipt for {attempt['snapshot']['message_identity']['document_id']}".encode()
+                    ).hexdigest(),
+                },
+            }
+
+        async def verified_reply(self, attempt):
+            return self.result(attempt)
+
+    operator = LocalOperator()
+    monkeypatch.setattr(api._transport.app.state.core.services, "electronic_waybill_operator", operator, raising=False)
+    _actor(api, world, "accounting")
+
+    async def submit(shipment, cargo, number):
+        request = {
+            **world["identity"], "source_key": shipment["source_key"], "request_key": str(uuid4()),
+            "cargo_confirmation_id": cargo["confirmation_id"],
+            "expected_cargo_confirmation_digest": cargo["digest"], "document_number": number,
+        }
+        return await api.post(electronic_url, json=request)
+
+    async def accept(staged, number):
+        assert staged.status_code == 201, staged.text
+        attempt = staged.json()
+        assert attempt["snapshot"]["document_number"] == number
+        checked = await api.post(f"{electronic_url}/{attempt['submission_id']}/check", json={
+            **world["identity"], "expected_attempt_digest": attempt["digest"],
+        })
+        assert checked.status_code == 200 and checked.json()["decision"] == "accepted"
+        return checked.json()["receipt_id"]
+
+    async def issue(shipment):
+        _actor(api, world, "wms")
+        cargo_url = f"{endpoint}/cargo/{shipment['source_key']}"
+        cargo_read = await api.get(cargo_url)
+        assert cargo_read.status_code == 200, cargo_read.text
+        payload = _cargo_issue_payload(cargo_read.json())
+        issued = await api.post(cargo_url + "/issue", json=payload)
+        assert issued.status_code == 201, issued.text
+        replay = await api.post(cargo_url + "/issue", json=payload)
+        assert replay.status_code == 200 and replay.json() == issued.json()
+
+    first_number = "EDO-PARTIAL-001"
+    first_receipt = await accept(await submit(first_shipment, first_cargo, first_number), first_number)
+    await issue(first_shipment)
+
+    _actor(api, world, "accounting")
+    second_number = "EDO-PARTIAL-002"
+    stale_response = await submit(stale_shipment, stale_cargo, second_number)
+    assert stale_response.status_code == 409, stale_response.text
+    assert stale_response.json()["detail"]["code"] == "electronic_waybill_stale_cargo"
+    assert "номер электронной ТТН‑1 не присвоен" in stale_response.json()["detail"]["message"]
+    async with factory() as session:
+        assert await session.scalar(text(
+            "SELECT count(*) FROM wms.electronic_waybill_submission WHERE cargo_confirmation_id=:id"
+        ), {"id": stale_cargo["confirmation_id"]}) == 0
+        assert await session.scalar(text(
+            "SELECT count(*) FROM wms.physical_shipment_act WHERE document_id=:id"
+        ), {"id": world["document_id"]}) == 1
+
+    _actor(api, world, "wms")
+    endpoint, fresh_shipment = await _one_native_partial(api, world)
+    fresh_cargo = await confirm_cargo(fresh_shipment)
+    _actor(api, world, "accounting")
+    fresh_receipt = await accept(await submit(fresh_shipment, fresh_cargo, second_number), second_number)
+    await issue(fresh_shipment)
+
+    async with factory() as session:
+        links = (await session.execute(text(
+            "SELECT electronic_waybill_receipt_id, paper_waybill_id FROM wms.physical_shipment_act "
+            "WHERE document_id=:id ORDER BY id"
+        ), {"id": world["document_id"]})).all()
+    assert links == [(first_receipt, None), (fresh_receipt, None)]
+
+
+@pytest.mark.asyncio
 async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance_pg):  # noqa: F811
     from tests.integration._invoice_issue_quarter import (
         _actor,
