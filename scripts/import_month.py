@@ -14,7 +14,7 @@
   python scripts/import_month.py load-prices  # цены SKU из строк реализаций (кэш)
   python scripts/import_month.py load-reviewed-deals # локальная загрузка с проверкой утверждённых этапов сделок
   python scripts/import_month.py verify-bitrix-open-scope # сверка состава открытых карточек без БД
-  python scripts/import_month.py load-reviewed-open-bitrix # репетиция загрузки сверенного пакета в SQLite
+  python scripts/import_month.py load-reviewed-open-bitrix # репетиция загрузки сверенного пакета
   python scripts/import_month.py reconcile-reviewed-open-bitrix # сверка той же репетиции с назначениями
   python scripts/import_month.py verify       # счётчики по таблицам
   python scripts/import_month.py reconcile    # агрегированная сверка кэша и БД
@@ -43,6 +43,11 @@ CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и so
 при загрузке сохраняются и связанные данные из этих групп.
 Назначение сохраняется по заранее настроенной активной учётной записи
 bitrix:<ID> с однозначным employee_id. Неразрешённое назначение блокирует запись.
+Для двух команд reviewed-open-bitrix возможна репетиция с
+IMPORT_BITRIX_POSTGRES_REHEARSAL=1 на локальной мигрированной PostgreSQL:
+адрес 127.0.0.1 с явным портом, база acc_test_<uuid> с маркером
+crm-acc-fixture:<имя базы> в комментарии к базе. Действует проверка dev и кэша.
+Файлы репетиции сохраняются рядом с кэшем в каталоге <имя базы>-bitrix-timeline.
 
 Идемпотентность load: контрагент — CounterpartyAlias(source, external_ref) + склейка по УНП;
 сделка — Deal.number = "BX-<id>"; звонок — CallLog.call_id; лид — служебный marker в message;
@@ -72,7 +77,9 @@ from pathlib import Path
 from types import MappingProxyType
 
 import requests
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -261,6 +268,49 @@ def _isolated_database_path() -> Path:
     return Path(db_path).expanduser().resolve()
 
 
+def _reviewed_open_postgres_target(*, reviewed_open_scope: bool) -> URL | None:
+    if not reviewed_open_scope or os.getenv("IMPORT_BITRIX_POSTGRES_REHEARSAL") != "1":
+        return None
+    try:
+        target = make_url(os.getenv("AIOS_DATABASE_URL", ""))
+    except (ArgumentError, ValueError):
+        raise ValueError("BITRIX_POSTGRES_REHEARSAL_TARGET") from None
+    if (
+        target.drivername != "postgresql+psycopg"
+        or target.host != "127.0.0.1"
+        or not target.port or not 1 <= target.port <= 65535
+        or not target.username or target.query
+        or not re.fullmatch(r"acc_test_[0-9a-f]{32}", target.database or "")
+    ):
+        raise ValueError("BITRIX_POSTGRES_REHEARSAL_TARGET")
+    # Pin the physical address even if libpq inherited PGHOSTADDR.
+    return target.update_query_dict({"hostaddr": "127.0.0.1"})
+
+
+async def _verify_reviewed_postgres_session(session, target: URL) -> None:
+    identity = (await session.execute(text("""
+        SELECT name.datname, pg_catalog.host(pg_catalog.inet_server_addr()),
+               pg_catalog.inet_server_port(), pg_catalog.shobj_description(name.oid, 'pg_database')
+        FROM pg_catalog.pg_database AS name
+        WHERE name.datname = pg_catalog.current_database()
+    """))).one()
+    if tuple(identity) != (
+        target.database, target.host, target.port, f"crm-acc-fixture:{target.database}",
+    ):
+        raise ValueError("BITRIX_POSTGRES_REHEARSAL_TARGET")
+    # Serialize reviewed loads and their reconciliation on this database.
+    await session.execute(text("SELECT pg_catalog.pg_advisory_xact_lock(684427045, 14970)"))
+
+
+def _reviewed_postgres_attachment_root(cache_dir: Path, target: URL | None) -> Path | None:
+    if target is None:
+        return None
+    root = cache_dir.parent / f"{target.database}-bitrix-timeline"
+    if root == cache_dir or root.resolve() != root:
+        raise ValueError("BITRIX_POSTGRES_REHEARSAL_STORAGE")
+    return root
+
+
 def _require_isolated_load() -> Path:
     """Fail-closed guard для операций, которые пишут только из локального кэша."""
     cache_dir = _load_cache_dir()
@@ -281,12 +331,13 @@ class _PrivateCacheSnapshot:
     comment_binary_bytes: int = 0
 
 
-def _require_isolated_cache_snapshot() -> _PrivateCacheSnapshot | None:
+def _require_isolated_cache_snapshot(*, postgres_target: URL | None = None) -> _PrivateCacheSnapshot | None:
     """Run the isolated-cache gate and retain its initial per-operation digests."""
     cache_dir = _load_cache_dir()
     if os.getenv("AIOS_ENVIRONMENT", "").strip().lower() != "dev":
         raise RuntimeError("load-only разрешён только при AIOS_ENVIRONMENT=dev")
-    _isolated_database_path()
+    if postgres_target is None:
+        _isolated_database_path()
     return _verify_private_cache(cache_dir)
 
 
@@ -819,9 +870,11 @@ def _same_existing_path(left: Path, right: Path) -> bool:
 
 def _guard_report_paths(
     cache_dir: Path,
-    db_path: Path,
+    db_path: Path | None,
     aggregate_path: Path | None,
     detail_path: Path | None,
+    *,
+    attachment_root: Path | None = None,
 ) -> None:
     report_paths = [
         ("IMPORT_RECONCILE_REPORT", aggregate_path),
@@ -833,7 +886,7 @@ def _guard_report_paths(
 
     cache_root = cache_dir.resolve()
     cache_entries = [cache_root, *cache_root.rglob("*")]
-    sqlite_targets = [
+    sqlite_targets = [] if db_path is None else [
         db_path.resolve(),
         *[Path(f"{db_path}{suffix}").resolve() for suffix in ("-wal", "-shm", "-journal")],
     ]
@@ -848,6 +901,8 @@ def _guard_report_paths(
             raise RuntimeError(f"{name} не должен совпадать с файлом кэша")
         if any(path == target or _same_existing_path(path, target) for target in sqlite_targets):
             raise RuntimeError(f"{name} не должен совпадать с SQLite DB или sidecar")
+        if attachment_root is not None and path.is_relative_to(attachment_root):
+            raise ValueError("BITRIX_POSTGRES_REHEARSAL_STORAGE")
 
     if len(report_paths) == 2:
         first_name, first_path = report_paths[0]
@@ -856,13 +911,17 @@ def _guard_report_paths(
             raise RuntimeError(f"{first_name} и {second_name} должны быть разными файлами")
 
 
-def _isolated_database():
+def _isolated_database(postgres_target: URL | None = None):
     """Создать Database без Settings: не читать корневой .env и не тянуть секреты."""
     from types import SimpleNamespace
 
     from core.services.db import Database
 
-    db = Database(SimpleNamespace(database_url=os.environ["AIOS_DATABASE_URL"]))
+    db_url = (
+        os.environ["AIOS_DATABASE_URL"] if postgres_target is None
+        else postgres_target.render_as_string(hide_password=False)
+    )
+    db = Database(SimpleNamespace(database_url=db_url))
     db.init_engine()
     return db
 
@@ -1442,7 +1501,7 @@ async def _validate_existing_bitrix_deal_item_rows(
         .join(Deal, Deal.id == DealItem.deal_id)
         .outerjoin(Sku, Sku.id == DealItem.sku_id)
         .where(DealItem.source_ref.like(f"{_BITRIX_DEAL_ITEM_PREFIX}%"))
-        .with_for_update()
+        .with_for_update(of=(DealItem, Deal))
     )).all()
     for item, owner_number, sku_code, sku_provenance, sku_is_active in imported_rows:
         source_ref = item.source_ref or ""
@@ -3417,6 +3476,7 @@ class _ReviewedBitrixRoutes:
 def _require_reviewed_deal_routes(
     snapshot: _PrivateCacheSnapshot | None, deals: list[dict],
     *, open_scope: bool = False, history: Iterable[dict] = (),
+    postgres_target: URL | None = None,
 ) -> _ReviewedBitrixRoutes:
     if snapshot is None:
         raise ValueError("BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED")
@@ -3510,7 +3570,7 @@ def _require_reviewed_deal_routes(
     by_number = {f"BX-{row['ID']}": approved[source_key(row)] for row in deals}
     if any(stage in _IMPORTED_TERMINAL_DEAL_STAGES for _, stage in by_number.values()):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
-    if approved:
+    if approved and postgres_target is None:
         destination = _isolated_database_path()
         if not destination.is_file() or not destination.stat().st_size:
             raise ValueError("BITRIX_DEAL_ROUTES_DESTINATION_STAGE")
@@ -4704,7 +4764,7 @@ def _attachment_file_chunks(path: Path):
 
 
 def _store_bitrix_timeline_attachment_blobs(
-    prepared: dict[str, object],
+    prepared: dict[str, object], *, root: Path | None = None,
 ) -> dict[str, object]:
     """Persist verified source files by streaming; no attachment bytes enter RAM."""
     from modules.sales import timeline_storage
@@ -4717,6 +4777,7 @@ def _store_bitrix_timeline_attachment_blobs(
         try:
             stored = timeline_storage.store_attachment(
                 _attachment_file_chunks(item["source_path"]),
+                root=root,
                 max_size_bytes=_MAX_PRIVATE_ATTACHMENT_BYTES,
             )
         except (OSError, TypeError, ValueError):
@@ -4730,7 +4791,7 @@ def _store_bitrix_timeline_attachment_blobs(
 
 
 async def _validate_existing_bitrix_timeline_attachments(
-    session, prepared: dict[str, object]
+    session, prepared: dict[str, object], *, root: Path | None = None,
 ) -> None:
     """Fail closed on stale or edited imported attachment rows before mutations."""
     from modules.sales import timeline_storage
@@ -4761,7 +4822,7 @@ async def _validate_existing_bitrix_timeline_attachments(
         if match is None:
             raise ValueError("BITRIX_TIMELINE_ATTACHMENTS_INVALID")
         try:
-            timeline_storage.verify_attachment(attachment)
+            timeline_storage.verify_attachment(attachment, root=root)
         except (OSError, TypeError, ValueError):
             raise ValueError("BITRIX_TIMELINE_ATTACHMENTS_INVALID") from None
         actual_semantic = (
@@ -4905,8 +4966,10 @@ async def _reviewed_bitrix_employee_ids(session, leads, deals, tasks, *, lock: b
 
 
 async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = False) -> None:
-    cache_snapshot = _require_isolated_cache_snapshot()
+    postgres_target = _reviewed_open_postgres_target(reviewed_open_scope=reviewed_open_scope)
+    cache_snapshot = _require_isolated_cache_snapshot(postgres_target=postgres_target)
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
+    attachment_root = _reviewed_postgres_attachment_root(cache_dir, postgres_target)
 
     def read_cache(name: str) -> list[dict]:
         return _load_jsonl(name, cache_snapshot)
@@ -4948,6 +5011,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             raise ValueError("BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED")
         reviewed_route_book = _require_reviewed_deal_routes(
             cache_snapshot, deal_source_rows, open_scope=reviewed_open_scope, history=history_source_rows,
+            postgres_target=postgres_target,
         )
         reviewed_routes = reviewed_route_book.by_number
         admitted_deal_ids = reviewed_route_book.admitted_ids
@@ -5036,13 +5100,15 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         referenced_company_ids=referenced_company_ids,
     )
 
-    db = _isolated_database()
+    db = _isolated_database() if postgres_target is None else _isolated_database(postgres_target)
     async with AsyncExitStack() as stack:
         stack.push_async_callback(db.disconnect)
         if db.is_sqlite:
             await db.connect()  # dev-режим: создаст таблицы
         assert db.session_factory is not None
         s = await stack.enter_async_context(db.session_factory())
+        if postgres_target is not None:
+            await _verify_reviewed_postgres_session(s, postgres_target)
         if db.is_sqlite:
             # sqlite3's legacy transaction control does not begin a database
             # transaction for SELECT.  Without a real outer transaction, a
@@ -5102,11 +5168,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             )
         if prepared_bitrix_timeline_attachments is not None:
             await _validate_existing_bitrix_timeline_attachments(
-                s, prepared_bitrix_timeline_attachments
+                s, prepared_bitrix_timeline_attachments, root=attachment_root,
             )
         stored_bitrix_timeline_attachments = (
             _store_bitrix_timeline_attachment_blobs(
-                prepared_bitrix_timeline_attachments
+                prepared_bitrix_timeline_attachments, root=attachment_root,
             )
             if prepared_bitrix_timeline_attachments is not None
             else {}
@@ -5769,6 +5835,8 @@ async def _destination_reconciliation(
     *,
     reviewed_open_scope: bool = False,
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
+    postgres_target: URL | None = None,
+    attachment_root: Path | None = None,
 ) -> dict:
     from core.domain.models import Contact, Counterparty, CounterpartyAlias, Sku, User
     from modules.finance.models import Payment, PaymentAllocation
@@ -5802,6 +5870,8 @@ async def _destination_reconciliation(
     destination_task_semantic_rows = []
     admitted_deal_ids = reviewed_routes.admitted_ids if reviewed_routes is not None else None
     async with db.session_factory() as session:
+        if postgres_target is not None:
+            await _verify_reviewed_postgres_session(session, postgres_target)
         if reviewed_routes is not None and reviewed_routes.by_source_stage is not None:
             await _validate_reviewed_bitrix_target_stages(session, reviewed_routes, lock=False)
         if reviewed_open_scope and source_semantic_rows is not None:
@@ -6244,7 +6314,7 @@ async def _destination_reconciliation(
                     orphan_attachment_rows += 1
                 storage_valid = True
                 try:
-                    timeline_storage.verify_attachment(attachment)
+                    timeline_storage.verify_attachment(attachment, root=attachment_root)
                 except (OSError, TypeError, ValueError):
                     storage_valid = False
                 semantics = (
@@ -6928,7 +6998,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     """Сверить локальный кэш с изолированной БД и вывести только агрегаты."""
     aggregate_path = _resolve_report_path("IMPORT_RECONCILE_REPORT")
     detail_path = _resolve_report_path("IMPORT_RECONCILE_DETAIL_REPORT")
-    cache_snapshot = _require_isolated_cache_snapshot()
+    postgres_target = _reviewed_open_postgres_target(reviewed_open_scope=reviewed_open_scope)
+    cache_snapshot = _require_isolated_cache_snapshot(postgres_target=postgres_target)
     reviewed_routes = None
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
@@ -6938,13 +7009,16 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
         reviewed_routes = _require_reviewed_deal_routes(
             cache_snapshot, source_cards["bx_deals"], open_scope=True,
             history=_load_jsonl("bx_stage_history", cache_snapshot),
+            postgres_target=postgres_target,
         )
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
+    attachment_root = _reviewed_postgres_attachment_root(cache_dir, postgres_target)
     _guard_report_paths(
         cache_dir,
-        _isolated_database_path(),
+        _isolated_database_path() if postgres_target is None else None,
         aggregate_path,
         detail_path,
+        attachment_root=attachment_root,
     )
     detail_rows = [] if detail_path is not None else None
     source_report = _source_reconciliation(
@@ -7001,7 +7075,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     bitrix_task_expected_semantics = source_report.pop(
         "_bitrix_task_expected_semantics", None
     )
-    db = _isolated_database()
+    db = _isolated_database() if postgres_target is None else _isolated_database(postgres_target)
     if db.is_sqlite:
         await db.connect()
     assert db.session_factory is not None
@@ -7025,6 +7099,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             bitrix_task_expected_semantics,
             reviewed_open_scope=reviewed_open_scope,
             reviewed_routes=reviewed_routes,
+            postgres_target=postgres_target,
+            attachment_root=attachment_root,
         )
     finally:
         await db.disconnect()
@@ -7604,7 +7680,8 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
-        "BITRIX_TASK_LEAD_UNRESOLVED",
+        "BITRIX_TASK_LEAD_UNRESOLVED", "BITRIX_POSTGRES_REHEARSAL_TARGET",
+        "BITRIX_POSTGRES_REHEARSAL_STORAGE",
     }:
         code = str(exc)
     else:

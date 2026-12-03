@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.accounting.test_postgres import pg_factory as pg_factory
+
 
 def _write_jsonl(root: Path, name: str, rows: list[dict]) -> None:
     (root / f"{name}.jsonl").write_text(
@@ -1866,6 +1868,179 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                          "bitrix_timeline_comments", "bitrix_timeline_attachments"):
                 assert gaps[area]["source_ref_semantic_match"] is True
                 assert not gaps[area]["blocker"]
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql+psycopg://user@192.0.2.1:5432/acc_test_00000000000000000000000000000000",
+    "postgresql+psycopg://user@127.0.0.1:5432/accounting_test",
+    "postgresql+psycopg://user@127.0.0.1:5432/acc_test_00000000000000000000000000000000?hostaddr=192.0.2.1",
+])
+def test_reviewed_open_bitrix_rejects_an_unsafe_postgres_url(monkeypatch, url):
+    module = _module()
+    monkeypatch.setenv("IMPORT_BITRIX_POSTGRES_REHEARSAL", "1")
+    monkeypatch.setenv("AIOS_DATABASE_URL", url)
+    with pytest.raises(ValueError, match="^BITRIX_POSTGRES_REHEARSAL_TARGET$"):
+        module._reviewed_open_postgres_target(reviewed_open_scope=True)
+    assert module._reviewed_open_postgres_target(reviewed_open_scope=False) is None
+
+
+@pytest.mark.asyncio
+async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, monkeypatch, tmp_path, capsys):
+    import asyncio
+
+    from sqlalchemy import func, select, text
+
+    from core.domain.models import User
+    from modules.leads.models import Lead
+    from modules.sales import timeline_storage
+    from modules.sales.models import (
+        CallLog,
+        CrmTimelineAttachment,
+        CrmTimelineComment,
+        Deal,
+        DealItem,
+        DealStageEvent,
+        DealTask,
+        DealTaskCrmLink,
+        Stage,
+    )
+
+    tmp_path = tmp_path.resolve()
+    module = _module()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    _make_cache(cache)
+    lead, = _load_jsonl_for_test(cache, "bx_leads")
+    deal = _load_source_deal(cache)
+    category, funnel, source_stage = "21", "purchase_import", "C21:QUEUE"
+    _write_jsonl(cache, "bx_leads", [{**lead, "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}])
+    _write_jsonl(cache, "bx_deals", [{
+        **deal, "CATEGORY_ID": category, "STAGE_ID": source_stage, "STAGE_SEMANTIC_ID": "P",
+        "OPENED": "Y", "DATE_CREATE": "2024-11-02T10:00:00+03:00",
+    }])
+    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "L_40"])])
+    _set_call_primary_deal(cache)
+    _write_bitrix_product_sources(cache, [{
+        "ID": "61", "OWNER_ID": "30", "OWNER_TYPE": "D", "PRODUCT_ID": "501",
+        "QUANTITY": "2.25", "PRICE": "999.99",
+    }])
+    _write_bitrix_stage_history(cache, [
+        _stage_history_row("62", stage="C21:START", category=category),
+        _stage_history_row("63", stage=source_stage, category=category, created="2024-11-02T14:00:00+03:00"),
+    ])
+    _write_bitrix_timeline_comments(cache, [_timeline_comment_row(files={"901": {"id": "901"}})])
+    attachment = b"synthetic PostgreSQL attachment"
+    _write_comment_binary_bundle(cache, [("30", "77", "901", attachment, "fixture.pdf", "application/pdf")])
+    monkeypatch.setattr(timeline_storage, "storage_root", lambda: pytest.fail("used shared attachment storage"))
+    _seal_private_cache_for_test(cache, include_tasks=True, binary_v2=True)
+    manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
+    digests = {name: entry["sha256"] for name, entry in manifest.items()}
+    _set_reviewed_route_approval(monkeypatch, tmp_path, {
+        "format": "CRM-FIN-Q3-001-deal-routes-v2", "deal_source_sha256": digests["bx_deals"],
+        "routes": [
+            {"category": category, "source_stage": code, "target_funnel": funnel, "target_stage": stage}
+            for code, stage in (("C21:START", "xi_start"), (source_stage, "xi_queue"))
+        ],
+    })
+    captured_at = "2026-11-30T12:00:00+00:00"
+    scope_file = tmp_path / "verified-open.json"
+    scope_bytes = json.dumps({
+        "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests,
+        "source": {"format": 1, "capturedAt": captured_at, "cards": [
+            {"entityType": 1, "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
+                                         "assignedById": 1, "opened": "N"}},
+            {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
+                                         "categoryId": 21, "assignedById": 1, "opened": "Y"}},
+        ]},
+    }).encode()
+    scope_file.write_bytes(scope_bytes)
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE", str(scope_file))
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", hashlib.sha256(scope_bytes).hexdigest())
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", captured_at)
+    monkeypatch.setenv("IMPORT_CACHE_DIR", str(cache))
+    monkeypatch.setenv("AIOS_ENVIRONMENT", "dev")
+    monkeypatch.setenv("IMPORT_BITRIX_POSTGRES_REHEARSAL", "1")
+    target = pg_factory.kw["bind"].url
+    assert target.database.startswith("acc_test_") and target.host == "127.0.0.1"
+    attachment_root = tmp_path / f"{target.database}-bitrix-timeline"
+    monkeypatch.setenv("AIOS_DATABASE_URL", target.render_as_string(hide_password=False))
+    monkeypatch.setattr(module, "_connector_config", lambda: pytest.fail("opened external connector"))
+    async with pg_factory.begin() as session:
+        for portal_id, employee_id in ((1, 901), (7001, 902)):
+            session.add(User(username=f"bitrix:{portal_id}", full_name="Synthetic seller",
+                             employee_id=employee_id, department="Продажи", role="sales", status="active"))
+        session.add_all([Stage(code=code, title=code, funnel=funnel) for code in ("xi_start", "xi_queue")])
+
+    async def set_marker(marker):
+        async with pg_factory.begin() as session:
+            await session.execute(text(f'COMMENT ON DATABASE "{target.database}" IS \'{marker}\''))
+
+    models = (Lead, Deal, DealItem, DealTask, DealTaskCrmLink, CallLog, DealStageEvent,
+              CrmTimelineComment, CrmTimelineAttachment)
+
+    async def rows_snapshot(session):
+        rows = [tuple(await session.scalars(select(model.id).order_by(model.id))) for model in models]
+        return tuple(rows)
+
+    async with pg_factory() as session:
+        initial = await rows_snapshot(session)
+    await set_marker("unrelated test fixture")
+    try:
+        for operation in (module.load, module.reconcile):
+            with pytest.raises(ValueError, match="^BITRIX_POSTGRES_REHEARSAL_TARGET$"):
+                await operation(reviewed_open_scope=True)
+        assert not attachment_root.exists()
+    finally:
+        await set_marker(f"crm-acc-fixture:{target.database}")
+
+    async def fail_late(session, *_):
+        await session.flush()
+        for model in (Lead, Deal, DealItem, DealTask):
+            assert await session.scalar(select(func.count()).select_from(model)) == 1
+        raise RuntimeError("synthetic late failure")
+
+    with monkeypatch.context() as late:
+        late.setattr(module, "_load_sales_prices", fail_late)
+        with pytest.raises(RuntimeError, match="^synthetic late failure$"):
+            await module.load(reviewed_open_scope=True)
+    async with pg_factory() as session:
+        assert await rows_snapshot(session) == initial
+    digest = hashlib.sha256(attachment).hexdigest()
+    recovered_blob = attachment_root / digest[:2] / digest[2:4] / digest
+    assert recovered_blob.read_bytes() == attachment
+
+    monkeypatch.setattr(sys, "argv", ["import_month.py", "load-reviewed-open-bitrix"])
+    await asyncio.to_thread(module._run_cli)
+    async with pg_factory() as session:
+        imported = await rows_snapshot(session)
+        saved_lead = (await session.scalars(select(Lead))).one()
+        saved_deal = (await session.scalars(select(Deal))).one()
+        saved_task = (await session.scalars(select(DealTask))).one()
+        assert (saved_lead.owner_id, saved_deal.owner_id, saved_task.assignee_id) == (901, 901, 902)
+        assert saved_deal.crm_client_id is not None and saved_deal.crm_contact_id is not None
+        links = (await session.execute(select(DealTaskCrmLink.raw_binding, DealTaskCrmLink.deal_id,
+                                              DealTaskCrmLink.lead_id).order_by(DealTaskCrmLink.ordinal))).all()
+        assert links == [("D_30", saved_deal.id, None), ("L_40", None, saved_lead.id)]
+    await asyncio.to_thread(module._run_cli)
+    async with pg_factory() as session:
+        assert await rows_snapshot(session) == imported
+    assert [path for path in attachment_root.rglob("*") if path.is_file()] == [recovered_blob]
+
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
+    await asyncio.to_thread(module._run_cli)
+    report = json.loads(capsys.readouterr().out)
+    assert all(report["destination"]["fidelity"][area]["match"] for area in (
+        "bitrix_deals", "bitrix_leads", "bitrix_tasks",
+    ))
+    gaps = {gap["area"]: gap for gap in report["gaps"]}
+    for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
+                 "bitrix_timeline_comments", "bitrix_timeline_attachments"):
+        assert gaps[area]["source_ref_semantic_match"] and not gaps[area]["blocker"]
+    monkeypatch.setenv("IMPORT_RECONCILE_REPORT", str(recovered_blob))
+    with pytest.raises(ValueError, match="^BITRIX_POSTGRES_REHEARSAL_STORAGE$"):
+        await module.reconcile(reviewed_open_scope=True)
+    assert recovered_blob.read_bytes() == attachment
 
 
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
