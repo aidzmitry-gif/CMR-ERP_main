@@ -2328,6 +2328,7 @@ def _source_reconciliation(
     *, include_semantic_rows: bool = False, detail_rows: list[dict] | None = None,
     cache_snapshot: _PrivateCacheSnapshot | None = None,
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
+    known_task_links: set[tuple[str, str]] | None = None,
 ) -> dict:
     """Собрать безопасную агрегированную сверку кэша без вывода исходных значений."""
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
@@ -2359,6 +2360,14 @@ def _source_reconciliation(
         except ValueError:
             prepared_bitrix_tasks = None
             task_source_invalid = True
+    missing_known_task_links = None
+    if known_task_links is not None and not task_source_invalid:
+        imported_task_links = {
+            (task["source_ref"], link["raw_binding"])
+            for task in (prepared_bitrix_tasks or {}).get("tasks", [])
+            for link in task["links"]
+        }
+        missing_known_task_links = len(known_task_links - imported_task_links)
     call_deal_source_available = "bx_calls" in files
     call_deal_source_invalid = False
     call_deal_expected_links = None
@@ -3005,6 +3014,8 @@ def _source_reconciliation(
             "source_available": task_source_available,
             "source_rows": len(task_rows),
             "invalid_source": task_source_invalid,
+            "captured_activity_links": len(known_task_links) if known_task_links is not None else None,
+            "missing_captured_activity_links": missing_known_task_links,
         },
         "files": {
             "dedicated_source_available": bool(dedicated_file_names & files.keys()),
@@ -3622,7 +3633,7 @@ def _verify_bitrix_open_scope(
     card_rows: dict[str, list[dict]],
     *,
     for_load: bool = False,
-) -> dict:
+) -> tuple[dict, set[tuple[str, str]] | None]:
     path = Path(os.getenv("IMPORT_BITRIX_OPEN_SCOPE", ""))
     expected_sha = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", "")
     since_value = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", "")
@@ -3658,6 +3669,7 @@ def _verify_bitrix_open_scope(
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
 
     expected = {}
+    known_task_links = None
     for card in capture["cards"]:
         try:
             row = card["source"]
@@ -3670,6 +3682,15 @@ def _verify_bitrix_open_scope(
         if key in expected:
             raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
         expected[key] = values
+        if "taskIds" in card:
+            task_ids = card["taskIds"]
+            if not isinstance(task_ids, list) or any(type(task_id) is not int or task_id <= 0 for task_id in task_ids):
+                raise ValueError("BITRIX_OPEN_SCOPE_APPROVAL_INVALID")
+            if known_task_links is None:
+                known_task_links = set()
+            entity_type, card_id = key
+            binding = f"{'L' if entity_type == 1 else 'D'}_{card_id}"
+            known_task_links.update((f"{_BITRIX_TASK_PREFIX}{task_id}", binding) for task_id in task_ids)
 
     counts = {}
     for name, (entity_type, stage_prefix) in _BITRIX_OPEN_CARD_GROUPS.items():
@@ -3689,7 +3710,7 @@ def _verify_bitrix_open_scope(
         for row in card_rows["bx_leads"]
     ):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
-    return {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts}
+    return {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts}, known_task_links
 
 
 def verify_bitrix_open_scope() -> dict:
@@ -3697,9 +3718,10 @@ def verify_bitrix_open_scope() -> dict:
     snapshot = _verify_private_cache(_load_cache_dir())
     if snapshot is None:
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
-    return _verify_bitrix_open_scope(
+    report, _ = _verify_bitrix_open_scope(
         snapshot, {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
     )
+    return report
 
 
 def _bitrix_stage_datetime(value: object) -> datetime | None:
@@ -7001,9 +7023,10 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     postgres_target = _reviewed_open_postgres_target(reviewed_open_scope=reviewed_open_scope)
     cache_snapshot = _require_isolated_cache_snapshot(postgres_target=postgres_target)
     reviewed_routes = None
+    known_task_links = None
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-        _verify_bitrix_open_scope(
+        _, known_task_links = _verify_bitrix_open_scope(
             cache_snapshot, source_cards, for_load=True,
         )
         reviewed_routes = _require_reviewed_deal_routes(
@@ -7026,6 +7049,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
         detail_rows=detail_rows,
         cache_snapshot=cache_snapshot,
         reviewed_routes=reviewed_routes,
+        known_task_links=known_task_links,
     )
     source_semantic_rows = source_report.pop("_semantic_rows")
     source_identity_ids = source_report.pop("_source_identity_ids", {})
@@ -7239,6 +7263,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                     if task_source["source_available"] and bitrix_task_source_invalid
                     else "source_unavailable"
                     if not task_source["source_available"]
+                    else "captured_activity_link_missing"
+                    if task_source["missing_captured_activity_links"]
                     else "destination_unavailable"
                     if task_ref_audit is None
                     else "source_ref_mismatch"
@@ -7248,6 +7274,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                     else "source_available"
                 ),
                 "source_rows": task_source["source_rows"],
+                "captured_activity_links": task_source["captured_activity_links"],
+                "missing_captured_activity_links": task_source["missing_captured_activity_links"],
                 "source_ref_expected_keys": (
                     task_ref_audit["expected_keys"]
                     if task_ref_audit is not None else None
@@ -7277,6 +7305,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                     if not task_source["source_available"]
                     else (
                         bitrix_task_source_invalid
+                        or bool(task_source["missing_captured_activity_links"])
                         or task_ref_audit is None
                         or not task_ref_audit["set_match"]
                         or not task_ref_audit["semantic_match"]
@@ -7285,6 +7314,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                 "reason": (
                     "Reviewed open-card reconciliation requires a task dataset"
                     if reviewed_open_scope and not task_source["source_available"]
+                    else "Known CRM activity task links are missing from the task dataset"
+                    if task_source["missing_captured_activity_links"]
                     else "Task metadata is source-keyed; task attachments and mail fields remain blocked"
                 ),
             },

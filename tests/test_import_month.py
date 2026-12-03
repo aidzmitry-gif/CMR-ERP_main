@@ -1571,6 +1571,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         (None, None),
         ("mid-run-reseal", None),
         ("missing-task-source", None),
+        ("missing-captured-task-link", None),
         ("closed-card", "CARDS_MISMATCH"),
         ("duplicate-deal", "CARDS_MISMATCH"),
         ("unmapped-lead", "DESTINATION_STAGE"),
@@ -1620,7 +1621,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
     linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
     if change != "missing-task-source":
-        _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", linked_lead])])
+        bindings = ["D_30"] if change == "missing-captured-task-link" else ["D_30", linked_lead]
+        _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=bindings)])
     if explicit:
         from modules.sales import timeline_storage
 
@@ -1663,6 +1665,9 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                                           "stageSemanticId": "P", "assignedById": 1, "opened": "Y"}},
         ],
     }
+    if change in {None, "missing-captured-task-link"}:
+        for card in source["cards"]:
+            card["taskIds"] = [101]
     scope = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests, "source": source,
     }).encode()
@@ -1764,6 +1769,18 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         return
 
     module._run_cli()
+    if change == "missing-captured-task-link":
+        capsys.readouterr()
+        monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
+        module._run_cli()
+        report = json.loads(capsys.readouterr().out)
+        assert report["destination"]["fidelity"]["bitrix_tasks"]["match"]
+        task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
+        assert task_gap["status"] == "captured_activity_link_missing"
+        assert task_gap["captured_activity_links"] == 2
+        assert task_gap["missing_captured_activity_links"] == 1
+        assert task_gap["blocker"] is True
+        return
     if change is None or explicit:
         module._run_cli()
     lead_binding_sql = """
@@ -1877,6 +1894,11 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         report = reconcile_task_links()
         fidelity = report["destination"]["fidelity"]
         assert fidelity["bitrix_tasks"]["match"] is (change != "manual-assignee")
+        if change is None:
+            task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
+            assert task_gap["captured_activity_links"] == 2
+            assert task_gap["missing_captured_activity_links"] == 0
+            assert not task_gap["blocker"]
         if explicit:
             stages = report["source"]["stages"]
             assert stages["supported_deal_rows"] == 1
