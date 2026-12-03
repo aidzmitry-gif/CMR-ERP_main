@@ -782,6 +782,15 @@ async def test_return_intake_from_deal_handoff_task_is_bound_and_replayed_once(i
         f"{world['document_id']}/shipment-acts/{act['source_key']}/return-tasks"
     )
     seller_headers = context["seller_headers"]
+    progress_path = context["progress_path"]
+    fulfillment = await api.get(progress_path, headers=seller_headers)
+    assert fulfillment.status_code == 200, fulfillment.text
+    progress = fulfillment.json()
+    assert (progress["document_id"], progress["status"]) == (world["document_id"], "confirmed")
+    assert sorted(progress["act_ids"]) == sorted(act["act_id"] for act in context["acts"])
+    line, = progress["lines"]
+    assert (line["ordered"], line["issued"], line["remaining"]) == ("15.00", "8.00", "7.00")
+
     before = await api.get(handoff_path, headers=seller_headers)
     assert before.status_code == 200 and before.json() == {"tasks": []}, before.text
 
@@ -828,6 +837,12 @@ async def test_return_intake_from_deal_handoff_task_is_bound_and_replayed_once(i
     after = await api.get(handoff_path, headers=seller_headers)
     assert after.status_code == 200, after.text
     assert after.json()["tasks"] == [{"id": task["id"], "warehouse": lot["warehouse"], "status": "done"}]
+
+    fulfillment_after = await api.get(progress_path, headers=seller_headers)
+    assert fulfillment_after.status_code == 200, fulfillment_after.text
+    progress_after = fulfillment_after.json()
+    for field in ("document_id", "status", "lines", "act_ids"):
+        assert progress_after[field] == progress[field]
 
     async with factory() as session:
         stored_task = await session.get(Task, task["id"])
