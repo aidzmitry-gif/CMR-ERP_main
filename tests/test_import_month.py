@@ -1933,16 +1933,20 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     deal = _load_source_deal(cache)
     category, funnel, source_stage = "21", "purchase_import", "C21:QUEUE"
     _write_jsonl(cache, "bx_leads", [{**lead, "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}])
-    _write_jsonl(cache, "bx_deals", [{
+    open_deal = {
         **deal, "CATEGORY_ID": category, "STAGE_ID": source_stage, "STAGE_SEMANTIC_ID": "P",
         "OPENED": "Y", "DATE_CREATE": "2024-11-02T10:00:00+03:00",
-    }])
-    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "L_40"])])
+    }
+    _write_jsonl(cache, "bx_deals", [open_deal, {**open_deal, "ID": "31", "TITLE": "Synthetic second deal"}])
+    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "D_31", "L_40"])])
     _set_call_primary_deal(cache)
     _write_bitrix_product_sources(cache, [{
         "ID": "61", "OWNER_ID": "30", "OWNER_TYPE": "D", "PRODUCT_ID": "501",
         "QUANTITY": "2.25", "PRICE": "999.99",
     }])
+    _write_jsonl(cache, "bx_product_rows", [
+        *_load_jsonl_for_test(cache, "bx_product_rows"), {"deal_id": "31", "rows": []},
+    ])
     _write_bitrix_stage_history(cache, [
         _stage_history_row("62", stage="C21:START", category=category),
         _stage_history_row("63", stage=source_stage, category=category, created="2024-11-02T14:00:00+03:00"),
@@ -1969,6 +1973,8 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
             {"entityType": 1, "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
                                          "assignedById": 1, "opened": "N"}},
             {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
+                                         "categoryId": 21, "assignedById": 1, "opened": "Y"}},
+            {"entityType": 2, "source": {"id": 31, "stageId": source_stage, "stageSemanticId": "P",
                                          "categoryId": 21, "assignedById": 1, "opened": "Y"}},
         ]},
     }).encode()
@@ -2015,7 +2021,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     async def fail_late(session, *_):
         await session.flush()
         for model in (Lead, Deal, DealItem, DealTask):
-            assert await session.scalar(select(func.count()).select_from(model)) == 1
+            assert await session.scalar(select(func.count()).select_from(model)) == (2 if model is Deal else 1)
         raise RuntimeError("synthetic late failure")
 
     with monkeypatch.context() as late:
@@ -2030,19 +2036,28 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
 
     monkeypatch.setattr(sys, "argv", ["import_month.py", "load-reviewed-open-bitrix"])
     await asyncio.to_thread(module._run_cli)
+    task_links = select(DealTaskCrmLink.raw_binding, DealTaskCrmLink.deal_id, DealTaskCrmLink.lead_id).order_by(
+        DealTaskCrmLink.ordinal,
+    )
     async with pg_factory() as session:
         imported = await rows_snapshot(session)
         saved_lead = (await session.scalars(select(Lead))).one()
-        saved_deal = (await session.scalars(select(Deal))).one()
+        first_deal, second_deal = (await session.scalars(select(Deal).order_by(Deal.number))).all()
+        assert (first_deal.number, second_deal.number) == ("BX-30", "BX-31")
         saved_task = (await session.scalars(select(DealTask))).one()
-        assert (saved_lead.owner_id, saved_deal.owner_id, saved_task.assignee_id) == (901, 901, 902)
-        assert saved_deal.crm_client_id is not None and saved_deal.crm_contact_id is not None
-        links = (await session.execute(select(DealTaskCrmLink.raw_binding, DealTaskCrmLink.deal_id,
-                                              DealTaskCrmLink.lead_id).order_by(DealTaskCrmLink.ordinal))).all()
-        assert links == [("D_30", saved_deal.id, None), ("L_40", None, saved_lead.id)]
+        assert saved_task.deal_id is None and saved_task.assignee_id == 902
+        assert saved_lead.owner_id == first_deal.owner_id == second_deal.owner_id == 901
+        assert first_deal.crm_client_id is not None and first_deal.crm_contact_id is not None
+        assert second_deal.crm_client_id == first_deal.crm_client_id
+        assert second_deal.crm_contact_id == first_deal.crm_contact_id
+        expected_links = [
+            ("D_30", first_deal.id, None), ("D_31", second_deal.id, None), ("L_40", None, saved_lead.id),
+        ]
+        assert (await session.execute(task_links)).all() == expected_links
     await asyncio.to_thread(module._run_cli)
     async with pg_factory() as session:
         assert await rows_snapshot(session) == imported
+        assert (await session.execute(task_links)).all() == expected_links
     assert [path for path in attachment_root.rglob("*") if path.is_file()] == [recovered_blob]
 
     capsys.readouterr()
