@@ -167,12 +167,13 @@ class BitrixReadOnly:
                 raise ExportError("BAD_NEXT_OFFSET")
             start = next_start
 
-    def task_ids(self) -> Iterator[str]:
+    def task_ids(self, *, pagination: dict[str, Any] | None = None) -> Iterator[str]:
         """Read every visible task ID from the legacy 50-row REST API."""
         start = 0
         fetched = 0
         expected: int | None = None
         seen: set[str] = set()
+        page_sizes: list[int] = []
         while True:
             data = self.call("tasks.task.list", {
                 "order": {"ID": "asc"}, "filter": {}, "select": ["ID"], "start": start,
@@ -183,23 +184,47 @@ class BitrixReadOnly:
             rows = result.get("tasks")
             total = data.get("total")
             if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
-                    or not isinstance(total, int) or total < 0 or len(rows) > 50):
+                    or type(total) is not int or total < 0 or len(rows) > 50):
                 raise ExportError("BAD_TASK_PAGE")
             if expected is not None and total != expected:
                 raise ExportError("SOURCE_CHANGED_DURING_EXPORT")
             expected = total
             for row in rows:
                 task_id = str(row.get("id") or row.get("ID") or "")
-                if not task_id.isdigit() or task_id in seen:
+                if not re.fullmatch(r"[1-9][0-9]*", task_id) or task_id in seen:
                     raise ExportError("MISSING_OR_DUPLICATE_ID_tasks")
                 seen.add(task_id)
                 yield task_id
             fetched += len(rows)
+            page_sizes.append(len(rows))
             if fetched == expected:
+                if pagination is not None:
+                    pagination.update({"scope": "visible_to_connection", "api_total": expected,
+                                       "page_sizes": page_sizes, "task_ids_sha256": _task_ids_digest(seen)})
                 break
             if not rows or fetched > expected or len(rows) != 50:
                 raise ExportError("INCOMPLETE_TASK_PAGE_SET")
             start += 50
+
+
+def _task_ids_digest(task_ids: set[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(task_ids)).encode("ascii")).hexdigest()
+
+
+def _verified_task_pagination(evidence: Any, task_ids: set[str]) -> dict[str, Any]:
+    total = len(task_ids)
+    full_pages, remainder = divmod(total, 50)
+    expected_pages = [50] * full_pages + ([remainder] if remainder or not total else [])
+    if (not isinstance(evidence, dict)
+            or set(evidence) != {"scope", "api_total", "page_sizes", "task_ids_sha256"}
+            or evidence["scope"] != "visible_to_connection"
+            or type(evidence["api_total"]) is not int or evidence["api_total"] != total
+            or not isinstance(evidence["page_sizes"], list)
+            or any(type(size) is not int for size in evidence["page_sizes"])
+            or evidence["page_sizes"] != expected_pages
+            or evidence["task_ids_sha256"] != _task_ids_digest(task_ids)):
+        raise ExportError("TASK_PAGINATION_EVIDENCE_MISMATCH")
+    return evidence
 
 
 class Dataset:
@@ -239,16 +264,17 @@ def _json_object_without_duplicate_keys(pairs):
     return result
 
 
-def _staged_rows(root: Path, name: str) -> Iterator[dict[str, Any]]:
+def _staged_rows(root: Path, name: str, *, expected: dict | None = None) -> Iterator[dict[str, Any]]:
     """Verify the private metadata digest before trusting source references."""
     try:
         if root.is_symlink() or (root / name).is_symlink():
             raise ExportError("BAD_STAGED_DATASET")
-        manifest = json.loads(
-            (root / "manifest.json").read_text(encoding="utf-8"),
-            object_pairs_hook=_json_object_without_duplicate_keys,
-        )
-        expected = manifest[name]
+        if expected is None:
+            manifest = json.loads(
+                (root / "manifest.json").read_text(encoding="utf-8"),
+                object_pairs_hook=_json_object_without_duplicate_keys,
+            )
+            expected = manifest[name]
         folder = root / name
         if not folder.is_dir() or any(path.suffix != ".json" for path in folder.iterdir()):
             raise ExportError("BAD_STAGED_DATASET")
@@ -764,7 +790,7 @@ def stage_import_cache(
     known_deal_ids, catalog_product_ids = _private_product_source_context(
         bitrix_root
     )
-    cache: dict[str, dict[str, int | str]] = {}
+    cache: dict[str, dict[str, Any]] = {}
     blocked: dict[str, int] = {}
     recording_refs = 0
     timeline_attachment_refs = 0
@@ -780,7 +806,7 @@ def stage_import_cache(
             count = 0
             stream = (output / f"{cache_name}.jsonl").open("xb") if cache_name else None
             try:
-                for row in _staged_rows(root, source_name):
+                for row in _staged_rows(root, source_name, expected=manifest[source_name]):
                     count += 1
                     if stream is None:
                         continue
@@ -885,6 +911,10 @@ def stage_import_cache(
             if cache_name:
                 cache[cache_name] = {"records": count, "bytes": size,
                                      "sha256": fingerprint.hexdigest()}
+                if source_name == "tasks" and "pagination" in manifest[source_name]:
+                    cache[cache_name]["pagination"] = _verified_task_pagination(
+                        manifest[source_name]["pagination"], seen,
+                    )
             elif count and source_name != "field_schemas":
                 blocked[source_name] = count
     if task_attachment_rows:
@@ -1339,7 +1369,7 @@ def export_binaries(
     return summary
 
 
-def export(webhook: str, output: Path, *, session: requests.Session | None = None) -> dict[str, dict[str, int | str]]:
+def export(webhook: str, output: Path, *, session: requests.Session | None = None) -> dict[str, dict[str, Any]]:
     client = BitrixReadOnly(webhook, session)
     output.mkdir(mode=0o700 if os.name == "posix" else 0o777, parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -1514,7 +1544,8 @@ def export(webhook: str, output: Path, *, session: requests.Session | None = Non
     datasets[comments.name] = comments
 
     tasks = Dataset(output, "tasks")
-    for task_id in client.task_ids():
+    task_pagination: dict[str, Any] = {}
+    for task_id in client.task_ids(pagination=task_pagination):
         result = client.call("tasks.task.get", {
             "taskId": int(task_id),
             "select": ["*", "UF_CRM_TASK", "UF_TASK_WEBDAV_FILES", "UF_MAIL_MESSAGE"],
@@ -1525,7 +1556,8 @@ def export(webhook: str, output: Path, *, session: requests.Session | None = Non
         tasks.add(task_id, task)
     datasets[tasks.name] = tasks
 
-    summary = {name: dataset.summary() for name, dataset in datasets.items()}
+    summary: dict[str, dict[str, Any]] = {name: dataset.summary() for name, dataset in datasets.items()}
+    summary["tasks"]["pagination"] = task_pagination
     manifest = output / "manifest.json"
     with manifest.open("x", encoding="utf-8") as stream:
         json.dump(summary, stream, ensure_ascii=False, sort_keys=True, indent=2)

@@ -101,6 +101,10 @@ def test_server_staging_requests_only_company_name_evidence_and_prints_no_rows(t
     assert any(method == "crm.deal.contact.items.get" for method, _ in session.calls)
     assert summary["company_name_evidence"]["records"] == 1
     assert summary["tasks"]["records"] == 1
+    assert summary["tasks"]["pagination"] == {
+        "scope": "visible_to_connection", "api_total": 1, "page_sizes": [1],
+        "task_ids_sha256": module.hashlib.sha256(b"101").hexdigest(),
+    }
     assert summary["unresolved_company_ids"]["records"] == 0
     assert not (output / "companies").exists()
     assert "SECRET_PHONE" not in capsys.readouterr().out
@@ -288,7 +292,20 @@ def test_task_list_paginates_all_ids_and_rejects_drift():
                                  "total": 51})
             return super().post(url, json=json, timeout=timeout, allow_redirects=allow_redirects)
 
-    assert list(module.BitrixReadOnly(WEBHOOK, TaskPages()).task_ids()) == [str(i) for i in range(1, 52)]
+    pagination = {}
+    assert list(module.BitrixReadOnly(WEBHOOK, TaskPages()).task_ids(pagination=pagination)) == [
+        str(i) for i in range(1, 52)
+    ]
+    assert pagination["api_total"] == 51
+    assert pagination["page_sizes"] == [50, 1]
+
+    class NoVisibleTasks(TaskPages):
+        def post(self, url, *, json, timeout, allow_redirects):
+            return Response({"result": {"tasks": []}, "total": 0})
+
+    empty_pagination = {}
+    assert not list(module.BitrixReadOnly(WEBHOOK, NoVisibleTasks()).task_ids(pagination=empty_pagination))
+    assert empty_pagination["api_total"] == 0 and empty_pagination["page_sizes"] == [0]
 
     class ChangedTotal(TaskPages):
         def post(self, url, *, json, timeout, allow_redirects):
@@ -297,8 +314,10 @@ def test_task_list_paginates_all_ids_and_rejects_drift():
                 response.data["total"] = 52
             return response
 
+    failed_pagination = {}
     with pytest.raises(module.ExportError, match="SOURCE_CHANGED_DURING_EXPORT"):
-        list(module.BitrixReadOnly(WEBHOOK, ChangedTotal()).task_ids())
+        list(module.BitrixReadOnly(WEBHOOK, ChangedTotal()).task_ids(pagination=failed_pagination))
+    assert failed_pagination == {}
 
 
 def test_task_detail_id_mismatch_fails_without_value_leak(tmp_path):
@@ -1334,7 +1353,8 @@ def test_private_stage_seals_deal_comment_binary_subset_with_empty_tasks(tmp_pat
     assert import_month._verify_private_cache(output) is not None
 
 
-def test_private_stage_preserves_full_unique_task_payload_in_sealed_cache(tmp_path, capsys):
+@pytest.mark.parametrize("has_pagination", [False, True], ids=["legacy", "source-pagination"])
+def test_private_stage_preserves_full_unique_task_payload_in_sealed_cache(tmp_path, capsys, has_pagination):
     tmp_path = tmp_path.resolve()
     bitrix_root, onec_root = tmp_path / "bitrix", tmp_path / "onec"
     task = {
@@ -1346,6 +1366,15 @@ def test_private_stage_preserves_full_unique_task_payload_in_sealed_cache(tmp_pa
         "unknownSourceField": {"kept": ["raw", 17]},
     }
     _private_stage_sources(bitrix_root, onec_root, with_products=False, tasks=[task])
+    pagination = {
+        "scope": "visible_to_connection", "api_total": 1, "page_sizes": [1],
+        "task_ids_sha256": module.hashlib.sha256(b"41").hexdigest(),
+    }
+    if has_pagination:
+        source_manifest_path = bitrix_root / "manifest.json"
+        source_manifest = json.loads(source_manifest_path.read_bytes())
+        source_manifest["tasks"]["pagination"] = pagination
+        source_manifest_path.write_text(json.dumps(source_manifest), encoding="utf-8")
     output = tmp_path / "cache"
 
     summary = module.stage_import_cache(bitrix_root, onec_root, output)
@@ -1363,6 +1392,7 @@ def test_private_stage_preserves_full_unique_task_payload_in_sealed_cache(tmp_pa
     assert summary["cache"]["bx_tasks"]["records"] == 1
     assert summary["cache"]["bx_tasks"]["bytes"] == len(task_bytes)
     assert summary["cache"]["bx_tasks"]["sha256"] == module.hashlib.sha256(task_bytes).hexdigest()
+    assert summary["cache"]["bx_tasks"].get("pagination") == (pagination if has_pagination else None)
     assert manifest == summary
     assert marker == expected_marker
     assert summary["ready_for_load"] is True
@@ -1370,7 +1400,37 @@ def test_private_stage_preserves_full_unique_task_payload_in_sealed_cache(tmp_pa
     assert not (output / "PRIVATE_CACHE_INCOMPLETE").exists()
     assert "PRIVATE_TASK_TITLE" not in manifest_body.decode("utf-8") + capsys.readouterr().out
     from scripts import import_month
-    assert import_month._verify_private_cache(output) is not None
+
+    snapshot = import_month._verify_private_cache(output)
+    assert snapshot is not None and import_month._load_jsonl("bx_tasks", snapshot) == [task]
+
+
+@pytest.mark.parametrize("tasks, page_sizes", [
+    ([], [1]),
+    ([{"id": "42"}], [1]),
+    ([{"id": "41"}], [1, 0]),
+], ids=["removed-task", "replaced-task", "wrong-pages"])
+def test_private_stage_rejects_task_pagination_that_disagrees_with_verified_rows(tmp_path, tasks, page_sizes):
+    tmp_path = tmp_path.resolve()
+    bitrix_root, onec_root = tmp_path / "bitrix", tmp_path / "onec"
+    _private_stage_sources(bitrix_root, onec_root, tasks=tasks)
+    source_manifest_path = bitrix_root / "manifest.json"
+    source_manifest = json.loads(source_manifest_path.read_bytes())
+    source_manifest["tasks"]["pagination"] = {
+        "scope": "visible_to_connection", "api_total": 1, "page_sizes": page_sizes,
+        "task_ids_sha256": module.hashlib.sha256(b"41").hexdigest(),
+    }
+    source_manifest_path.write_text(json.dumps(source_manifest), encoding="utf-8")
+
+    output = tmp_path / "cache"
+    with pytest.raises(module.ExportError, match="TASK_PAGINATION_EVIDENCE_MISMATCH"):
+        module.stage_import_cache(bitrix_root, onec_root, output)
+    assert (output / "PRIVATE_CACHE_INCOMPLETE").exists()
+    assert not (output / "private-source-manifest.json").exists()
+    from scripts import import_month
+
+    with pytest.raises(RuntimeError, match="PRIVATE_CACHE_INCOMPLETE"):
+        import_month._verify_private_cache(output)
 
 
 @pytest.mark.parametrize(
