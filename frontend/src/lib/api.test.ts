@@ -324,6 +324,24 @@ describe("api client — сделки/доска/KPI", () => {
     stubFetch({ ...apiDeal, edit_token: "a".repeat(64), items: [{ title: "Лист", last_price: 1500, min_price: 1450 }] });
     const detail = await fetchDealDetail("9");
     expect(detail).toMatchObject({ company: "ООО Доска", editToken: "a".repeat(64), items: [{ title: "Лист", minPrice: 1450 }] });
+    expect(detail?.stage?.title).toBe("Новая заявка");
+  });
+
+  it("использует динамическое название стадии в новой нетендерной воронке", async () => {
+    stubFetch({
+      ...apiDeal,
+      funnel: "purchase_import",
+      stage: "xi_queue",
+      stage_info: { id: "xi_queue", title: "Очередь закупки", color: "#2A7A56" },
+    });
+
+    const detail = await fetchDealDetail("9");
+
+    expect(detail?.stage).toMatchObject({
+      id: "xi_queue",
+      title: "Очередь закупки",
+      color: "#2A7A56",
+    });
   });
 
   it("пустая карточка не выдумывает шаг, ответственного, время и переписку", async () => {

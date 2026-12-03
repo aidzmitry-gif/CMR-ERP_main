@@ -465,7 +465,7 @@ export async function fetchDealDetail(
       // «дней в стадии»/«протухает» (SALES-43) из stage_changed_at.
       stage: isTender
         ? dealStage(d.stage, d.stage_entered_at ?? d.stage_changed_at, d.stage_info, tenderStages)
-        : dealStage(d.stage, d.stage_changed_at),
+        : dealStage(d.stage, d.stage_changed_at, d.stage_info),
       // Вероятность/прогноз (SALES-44): явный override; нет — UI возьмёт дефолт по стадии.
       probability: d.probability ?? undefined,
       expectedCloseDate: d.expected_close_date ?? undefined,

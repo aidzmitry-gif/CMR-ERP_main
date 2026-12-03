@@ -4112,13 +4112,29 @@ def _prepare_bitrix_stage_history(
         })
 
     previous_stage: dict[str, str] = {}
+    current_stage_entered_at: dict[str, datetime] = {}
     chronological_events = sorted(
         prepared_events,
         key=lambda item: (item["deal_id"], item["changed_at"], int(item["row_id"])),
     )
     for event in chronological_events:
-        event["from_stage"] = previous_stage.get(event["deal_id"])
-        previous_stage[event["deal_id"]] = event["to_stage"]
+        deal_id = event["deal_id"]
+        event["from_stage"] = previous_stage.get(deal_id)
+        previous_stage[deal_id] = event["to_stage"]
+        if reviewed_stage_routes is None:
+            continue
+
+        deal = deals_by_id[deal_id]
+        if (
+            event["source_category_id"] != str(deal.get("CATEGORY_ID"))
+            or event["source_stage_id"] != deal.get("STAGE_ID")
+            or event["source_semantic_id"] != "P"
+        ):
+            current_stage_entered_at.pop(deal_id, None)
+        elif event["from_stage"] != event["to_stage"]:
+            created_at = _bitrix_stage_datetime(deal.get("DATE_CREATE"))
+            if created_at is not None and event["changed_at"] >= created_at:
+                current_stage_entered_at[deal_id] = event["changed_at"]
     prepared_events = chronological_events
 
     expected_semantics = {
@@ -4139,6 +4155,7 @@ def _prepare_bitrix_stage_history(
         "events": prepared_events,
         "scope_deal_ids": scope_deal_ids,
         "expected_semantics": expected_semantics,
+        "current_stage_entered_at": current_stage_entered_at,
     }
 
 
@@ -5453,6 +5470,15 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             created = _dt_or_nov1(d.get("DATE_CREATE"))
             closed = _naive(d.get("CLOSEDATE"))
             terminal = stage in _IMPORTED_TERMINAL_DEAL_STAGES
+            stage_entered_at = created
+            if (
+                reviewed_route_book is not None
+                and reviewed_route_book.by_source_stage is not None
+                and prepared_bitrix_stage_history is not None
+            ):
+                stage_entered_at = prepared_bitrix_stage_history["current_stage_entered_at"].get(
+                    str(d["ID"]), created,
+                )
             s.add(Deal(
                 number=number, title=(d.get("TITLE") or number)[:255],
                 counterparty=cp_name[:255] or "Не указан",
@@ -5463,7 +5489,8 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                 crm_contact_id=expected_contact_id,
                 deal_date=str(created.date()),
                 closed_date=str(closed.date()) if (terminal and closed) else None,
-                created_at=created, stage_changed_at=(closed if terminal and closed else created),
+                created_at=created,
+                stage_changed_at=(closed if terminal and closed else stage_entered_at),
                 lost_comment=lost_comment,
             ))
             stats["deal"] += 1

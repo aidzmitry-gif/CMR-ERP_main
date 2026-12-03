@@ -1589,6 +1589,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     import asyncio
     import sqlite3
     from contextlib import closing
+    from datetime import datetime
 
     module = _module()
     cache = tmp_path / "cache"
@@ -1607,6 +1608,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}
     deal = {**_load_source_deal(cache), "CATEGORY_ID": category, "STAGE_ID": source_stage,
             "STAGE_SEMANTIC_ID": "S" if change == "closed-card" else "P", "OPENED": "Y"}
+    if explicit:
+        deal["DATE_CREATE"] = "2024-11-02T10:00:00+03:00"
     _write_jsonl(cache, "bx_leads", [lead])
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
@@ -1623,7 +1626,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         _write_bitrix_stage_history(cache, [
             _stage_history_row("62", stage="C21:START", category=category),
             _stage_history_row("63", stage=source_stage, category=category,
-                               created="2024-11-02T11:00:00+03:00"),
+                               created="2024-11-02T14:00:00+03:00"),
         ])
         _write_bitrix_timeline_comments(cache, [_timeline_comment_row(files={"901": {"id": "901"}})])
         attachment = b"synthetic extra funnel attachment"
@@ -1770,6 +1773,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                 "SELECT id, crm_client_id, crm_contact_id FROM deal"
             ).fetchone()
             assert crm_client_id is not None and crm_contact_id is not None
+            entered_at, = db.execute("SELECT stage_changed_at FROM deal").fetchone()
+            assert datetime.fromisoformat(entered_at) == datetime(2024, 11, 2, 11, 0)
             assert db.execute("SELECT deal_id FROM deal_item").fetchall() == [(deal_id,)]
             assert db.execute("SELECT raw_binding, deal_id FROM deal_task_crm_link ORDER BY ordinal").fetchall() == [
                 ("D_30", deal_id), ("L_40", None),
@@ -1844,6 +1849,69 @@ def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
     assert by_id["701"]["source_category_id"] == "0"
     assert by_id["701"]["source_type_id"] == 5
     assert by_id["702"]["source_category_id"] == "7"
+
+
+def test_reviewed_stage_history_uses_latest_entry_after_lost_and_won_return():
+    from datetime import datetime
+
+    module = _module()
+    routes = {
+        ("0", "LOSE"): ("new_clients", "lost"),
+        ("0", "WON"): ("new_clients", "won"),
+        ("21", "C21:START"): ("purchase_import", "xi_start"),
+        ("21", "C21:QUEUE"): ("purchase_import", "xi_queue"),
+    }
+    deal = {
+        "ID": "70", "CATEGORY_ID": "21", "STAGE_ID": "C21:QUEUE",
+        "DATE_CREATE": "2024-11-02T10:00:00+03:00",
+    }
+    history = [
+        _stage_history_row(
+            "801", stage="C21:START", category="21", owner="70",
+            created="2024-11-02T11:00:00+03:00",
+        ),
+        _stage_history_row(
+            "802", stage="LOSE", semantic="F", type_id="5", owner="70", category="0",
+            created="2024-11-02T12:00:00+03:00",
+        ),
+        _stage_history_row(
+            "803", stage="WON", semantic="S", type_id="5", owner="70", category="0",
+            created="2024-11-02T13:00:00+03:00",
+        ),
+        _stage_history_row(
+            "804", stage="C21:QUEUE", category="21", owner="70",
+            created="2024-11-02T14:00:00+03:00",
+        ),
+    ]
+
+    prepared = module._prepare_bitrix_stage_history(
+        [deal], history, reviewed_stage_routes=routes,
+    )
+
+    assert prepared["current_stage_entered_at"] == {"70": datetime(2024, 11, 2, 11, 0)}
+    repeated_stage = [*history, _stage_history_row(
+        "805", stage="C21:QUEUE", category="21", owner="70",
+        created="2024-11-02T15:00:00+03:00",
+    )]
+    stale_current = module._prepare_bitrix_stage_history(
+        [deal], repeated_stage, reviewed_stage_routes=routes,
+    )
+    assert stale_current["current_stage_entered_at"] == {"70": datetime(2024, 11, 2, 11, 0)}
+
+    left_current_stage = [*repeated_stage, _stage_history_row(
+        "806", stage="C21:START", category="21", owner="70",
+        created="2024-11-02T16:00:00+03:00",
+    )]
+    stale_current = module._prepare_bitrix_stage_history(
+        [deal], left_current_stage, reviewed_stage_routes=routes,
+    )
+    assert stale_current["current_stage_entered_at"] == {}
+
+    for date_create in ("2024-11-02T16:00:00+03:00", "2024-11-02T10:00:00"):
+        unverified_entry = module._prepare_bitrix_stage_history(
+            [{**deal, "DATE_CREATE": date_create}], history, reviewed_stage_routes=routes,
+        )
+        assert unverified_entry["current_stage_entered_at"] == {}
 
 
 @pytest.mark.parametrize("repeat_stage", ["C7:PREPARATION", "C7:FINAL_INVOICE"])
