@@ -17,6 +17,7 @@ from modules.accounting import (
     onec_ledger_replay,
     onec_report_documents,
     onec_vat_rehearsal,
+    opening_import,
     service,
 )
 from modules.accounting.closing_commands import checksum
@@ -26,13 +27,17 @@ from modules.accounting.models import (
     Account,
     Audit,
     Entry,
+    Line,
     Organization,
     Period,
     Policy,
 )
+from modules.accounting.onec_balance_rehearsal import MEASURES
 from modules.accounting.onec_cash_source import ACCOUNTS, ARTICLE_DIMENSION, BANK_DIMENSION
 from modules.accounting.onec_ledger_source import CLOSING_CLASSES
 from modules.accounting.onec_vat_source import REGISTERS, RETURN_TYPE
+from modules.accounting.schemas import ImportInput
+from scripts.verify_onec_ledger_import import apply_cutover, close_cutover, preview_target
 from scripts.verify_onec_report_documents import expected_scope, verify_target
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
@@ -182,6 +187,137 @@ def _cash_register(posting, *, customer_refund=False):
         },
         "primary": {"format": 1, "documents": documents, "linkedLineKeys": linked_line_keys},
     }
+
+
+def _quarter_trial_inputs(unp):
+    package = _quarter_source(unp, historical_cash=True)
+    book = package["book"]["source"]
+    bank_posting = book["ledger"][-1]
+    bank_dimensions = bank_posting["sides"]["Dr"]["dimensions"]
+    cash = _cash_register(bank_posting)
+    vat = _sales_register(bank_posting)
+    for register in vat["registers"]["registers"].values():
+        register.update(rawCount=0, rows=[])
+    # Keep the certified closing operations, with no income or expense in this trial.
+    for posting in book["ledger"][:-1]:
+        posting["sides"]["Cr"].update(account="62.01", accountRef="source-customer")
+    chart = book["accountMetaByRef"]
+    for account in chart.values():
+        account["ExtDimensionTypes"] = []
+    chart["source-bank"]["ExtDimensionTypes"] = [
+        {"ExtDimensionType_Key": kind, "TurnoversOnly": label == ARTICLE_DIMENSION}
+        for kind, label, _ in bank_dimensions
+    ]
+    package["opening"]["accounts"] = {"84": {
+        "Code": "84", "Ref_Key": "source-equity", "OffBalance": False, "ExtDimensionTypes": [],
+    }}
+    references = {"41": "source-inventory", "84": "source-equity", "51": "source-bank", "62.01": "source-customer"}
+    trial = {"format": 1, "organizationUNP": unp, "months": {}}
+    for index, month in enumerate(sorted(package["closing"]["months"])):
+        inventory = 100 + index * 500
+        bank = 100 if index else 0
+        customer = -(index * 500 + bank)
+        credit = 500 if index else 600
+        amounts = {
+            "41": (inventory, 500, 0, inventory + 500), "84": (-100, 0, 0, -100),
+            "51": (bank, 100 - bank, 0, 100), "62.01": (customer, 0, credit, customer - credit),
+            "99.01": (0, 0, 0, 0),
+        }
+        account_controls = {
+            code: {"offBalance": False, **{key: [value, 0, 0] for key, value in zip(MEASURES, values, strict=True)}}
+            for code, values in amounts.items()
+        }
+        analytics = [
+            {**deepcopy(account_controls[code]), "accountCode": code,
+             "key": [reference, None, None, None, bank_dimensions[:1] if code == "51" else []]}
+            for code, reference in references.items()
+        ]
+        trial["months"][month] = {"accounts": account_controls, "analyticalRows": analytics}
+    return package, vat, cash, trial
+
+
+async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, monkeypatch):  # noqa: F811
+    api, factory = issuance_pg
+    unp = "123456789"
+    start = date(2026, 7, 1)
+    actor = "cutover-quarter-reviewer"
+    api.headers["X-User"] = actor
+    async with factory.begin() as session:
+        org = Organization(name="Operator trial rehearsal", unp=unp)
+        session.add_all((org, User(username=actor, full_name="Trial reviewer", role="director")))
+        await session.flush()
+        org_id = org.id
+        session.add_all((
+            AccessGrant(organization_id=org_id, subject=actor, role="chief"),
+            Policy(organization_id=org_id, effective_from=start, reference="Rehearsal", inventory_method="specific",
+                   allocation_basis="direct_cost", depreciation_method="straight_line", normative_reference="Fixture",
+                   normative_verified=True, approved_by=actor),
+        ))
+        for code, category in (("41", "asset"), ("51", "asset"), ("62.01", "asset"), ("84", "equity")):
+            session.add(Account(
+                organization_id=org_id, code=code, valid_from=start, title=code, category=category,
+                cash=code == "51", currency_tracking=False, quantity_tracking=False,
+                required_dimensions=[], normative_ref="Fixture",
+            ))
+    db_url = factory.kw["bind"].url.render_as_string(hide_password=False)
+    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", db_url)
+    monkeypatch.setenv("ONEC_PREFLIGHT_DB_URL", db_url)
+    package, vat, cash, trial = _quarter_trial_inputs(unp)
+    draft = await preview_target(org_id, package, {}, include_opening_command=True)
+    async with factory.begin() as session:
+        await opening_import.confirm(session, org_id, ImportInput.model_validate(draft["opening_command"]), actor)
+    reviewed = await preview_target(org_id, package, {})
+    assert reviewed["opening_already_confirmed"]
+    plan = reviewed["plan_sha256"]
+    booked = await apply_cutover(org_id, package, {}, plan)
+
+    async def close(control):
+        return await close_cutover(
+            org_id, package, "2026-Q3", booked["receipt_id"], plan, vat=vat, cash=cash, trial=control,
+        )
+
+    async def ledger_state():
+        async with factory() as session:
+            return (
+                await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org_id)),
+                await session.scalar(select(func.count(Line.id)).join(Entry).where(Entry.organization_id == org_id)),
+            )
+
+    controls = (onec_ledger_close.ACTION, onec_vat_rehearsal.ACTION)
+    before = await ledger_state()
+    mismatched = deepcopy(trial)
+    mismatched["months"]["2026-08"]["analyticalRows"][0]["key"][2] = str(uuid4())
+    with pytest.raises(service.AccountingError, match=r"2026-08: .*balance analytics differ"):
+        await close(mismatched)
+    assert await ledger_state() == before
+    async with factory() as session:
+        assert not await session.scalar(select(Audit.id).where(Audit.organization_id == org_id, Audit.action.in_(controls)))
+        periods = await session.scalars(select(Period).where(Period.organization_id == org_id))
+        assert {period.month: period.closed for period in periods} == dict.fromkeys(trial["months"], False)
+
+    closed = await close(trial)
+    assert await close(trial) == closed
+    with pytest.raises(service.AccountingError, match="другой контрольной ОСВ"):
+        await close(mismatched)
+    assert await ledger_state() == before
+    archived = await api.get(closed["report_path"])
+    assert archived.status_code == 200 and archived.json()["digest"] == closed["digest"]
+    report = archived.json()["report"]
+    assert report["status"] == "closed_periods"
+    assert report["historical_pnl"]["totals"]["net_profit"] == 0
+    assert [month["month"] for month in report["historical_account_reconciliation"]] == list(trial["months"])
+    balances = report["historical_balance_reconciliation"]
+    assert [month["analytical_rows"] for month in balances] == [4, 4, 4]
+    assert [month["closing"] for month in balances] == [
+        {"debit_cents": amount, "credit_cents": amount} for amount in (700, 1200, 1700)
+    ]
+    async with factory() as session:
+        receipts = (await session.scalars(select(Audit).where(
+            Audit.organization_id == org_id, Audit.action.in_(controls),
+        ))).all()
+        assert sorted(row.action for row in receipts) == sorted(controls)
+        saved = next(row for row in receipts if row.action == onec_ledger_close.ACTION)
+        assert saved.detail["snapshot"]["historical_trial_digest"] == checksum(trial)
 
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
