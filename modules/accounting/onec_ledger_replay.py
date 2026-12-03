@@ -25,11 +25,35 @@ SIDES = {"Dr": "debit", "Cr": "credit"}
 OPPOSITE = {"debit": "credit", "credit": "debit"}
 
 
-def _dimensions(row):
+def _department_names(payload, digest, department_map):
+    if department_map is None:
+        return {}
+    if (not isinstance(department_map, dict)
+            or set(department_map) != {"source_digest", "organization_unp", "departments"}
+            or department_map["source_digest"] != digest
+            or department_map["organization_unp"] != payload["opening"]["organizationUNP"]):
+        raise service.AccountingError("Карта подразделений относится к другому пакету или юрлицу 1С.")
+    departments = department_map["departments"]
+    refs = {row["departmentRef"] for row in payload["opening"]["positions"]}
+    refs.update(side["departmentRef"] for row in payload["book"]["source"]["ledger"]
+                for side in row["sides"].values() if side is not None)
+    refs.difference_update({None, "", EMPTY_REF})
+    if not isinstance(departments, dict) or not departments or any(
+        ref not in refs or not isinstance(name, str) or not 1 <= len(name) <= 200
+        or name != name.strip() or not name.isprintable()
+        for ref, name in departments.items()
+    ):
+        raise service.AccountingError("Карта подразделений содержит ссылку вне пакета или недопустимое значение ERP.")
+    return dict(departments)
+
+
+def _dimensions(row, departments=None):
     refs = {name: row[key] for name, key in (
         ("onec_currency", "currencyRef"), ("onec_department", "departmentRef"),
         ("onec_activity", "activityRef"), ("onec_account", "accountRef"),
     ) if row[key] and row[key] != EMPTY_REF}
+    if departments and (department := departments.get(refs.get("onec_department"))):
+        refs["department"] = department
     aliases = {"Catalog_Номенклатура": "sku", "Catalog_Склады": "warehouse"}
     for index, (kind, label, value) in enumerate(row["dimensions"], 1):
         if kind is not None and kind != EMPTY_REF:
@@ -39,7 +63,7 @@ def _dimensions(row):
     return refs
 
 
-def _opening_command(opening, policy_id, currencies):
+def _opening_command(opening, policy_id, currencies, departments=None):
     cutover = opening["cutover"]
     source_digest = checksum(opening)
     lines, totals = [], Counter()
@@ -50,7 +74,7 @@ def _opening_command(opening, policy_id, currencies):
             raise service.AccountingError("Стороны суммы, валютного номинала и количества в остатках 1С различаются.")
         side = "debit" if (cents or nominal or quantity) >= 0 else "credit"
         line = {"account": row["accountCode"], "side": side, "amount": Decimal(abs(cents)).scaleb(-2),
-                "dimensions": _dimensions(row)}
+                "dimensions": _dimensions(row, departments)}
         if nominal:
             currency = currencies.get(row["currencyRef"], "")
             if not re.fullmatch(r"[A-Z]{3}", currency) or currency == "BYN":
@@ -89,7 +113,7 @@ def _decimal(value, scale):
     return result
 
 
-def _line_fields(row, direction, side, currencies):
+def _line_fields(row, direction, side, currencies, departments):
     native_side = SIDES[direction]
     cents = row["bynCents"]
     factor = -1 if cents < 0 else 1
@@ -106,18 +130,18 @@ def _line_fields(row, direction, side, currencies):
         "currency": currency,
         "original_amount": nominal * factor if nominal is not None else None,
         "rate_source": "onec-ledger-v1:recorded-value" if nominal is not None else None,
-        "dimensions": _dimensions(side),
+        "dimensions": _dimensions(side, departments),
     }
 
 
-def _plan(book, currencies):
+def _plan(book, currencies, departments=None):
     indexed, _ = source_register(book)
     for (kind, recorder), numbered in sorted(indexed.items()):
         by_day = defaultdict(list)
         for number, row in sorted(numbered.items()):
             day = date.fromisoformat(row["period"][:10])
             by_day[day].extend(
-                (number, direction, _line_fields(row, direction, row["sides"][direction], currencies))
+                (number, direction, _line_fields(row, direction, row["sides"][direction], currencies, departments))
                 for direction in SIDES if row["sides"][direction] is not None
             )
         for day, expected in sorted(by_day.items()):
@@ -238,7 +262,7 @@ async def booked_source(session, org_id, receipt_id, digest):
     return booked.detail
 
 
-async def _prepare_entries(session, org_id, payload, cutover, digest, currencies):
+async def _prepare_entries(session, org_id, payload, cutover, digest, currencies, departments):
     book = payload["book"]["source"]
     accounts = defaultdict(list)
     for account in await session.scalars(select(Account).where(
@@ -253,7 +277,7 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
         raise service.AccountingError("В книге репетиции отсутствует применимая подтверждённая учётная политика.")
 
     pending = []
-    for source, day, fields in _plan(book, currencies):
+    for source, day, fields in _plan(book, currencies, departments):
         policy = next((policy for policy in policies if policy.effective_from <= day), None)
         if policy is None or not policy.normative_verified:
             raise service.AccountingError("В книге репетиции отсутствует применимая подтверждённая учётная политика.")
@@ -275,10 +299,10 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
                       opening=False, digest=checksum([source, day.isoformat(), digest]), actor=onec_ledger_intake.ACTOR)
         pending.append((entry, lines))
 
-    return _opening_command(payload["opening"], initial.id, currencies), pending
+    return _opening_command(payload["opening"], initial.id, currencies, departments), pending
 
 
-async def _prepare_destination(session, org, payload, cutover, through, digest, currencies):
+async def _prepare_destination(session, org, payload, cutover, through, digest, currencies, departments):
     org_id = org.id
     posted, historical = (await session.execute(select(
         func.count(), func.count().filter(Entry.operation == OPERATION),
@@ -299,7 +323,7 @@ async def _prepare_destination(session, org, payload, cutover, through, digest, 
     if blockers:
         return {**result, "status": "blocked", "blockers": blockers}, None
 
-    opening, pending = await _prepare_entries(session, org_id, payload, cutover, digest, currencies)
+    opening, pending = await _prepare_entries(session, org_id, payload, cutover, digest, currencies, departments)
     opening_review = await opening_import.preview(session, org_id, opening)
     opening_id = opening_review.get("receipt_id")
     if opening_id is not None:
@@ -312,34 +336,42 @@ async def _prepare_destination(session, org, payload, cutover, through, digest, 
     """))).one()
     chart = {line["account_id"]: [line["account_code"], line["account_title"], line["category"], line["cash"]]
              for _, lines in pending for line in lines}
-    plan = checksum({"version": 1, "destination": list(destination), "organization_id": org.id,
-                     "organization_generation": org.generation, "source_digest": digest,
-                     "currencies": currencies, "opening_command": opening_review["command_digest"],
-                     "opening_receipt": opening_id,
-                     "entry_policies": [entry.policy_id for entry, _ in pending], "account_snapshots": chart})
-    result.update(status="compatible", blockers=[], plan_sha256=plan,
+    plan = {"version": 1, "destination": list(destination), "organization_id": org.id,
+            "organization_generation": org.generation, "source_digest": digest,
+            "currencies": currencies, "opening_command": opening_review["command_digest"],
+            "opening_receipt": opening_id,
+            "entry_policies": [entry.policy_id for entry, _ in pending], "account_snapshots": chart}
+    if departments:
+        plan["departments"] = departments
+    result.update(status="compatible", blockers=[], plan_sha256=checksum(plan),
                   opening_rows=opening_review["control_totals"]["line_count"],
                   opening_already_confirmed=opening_review.get("already_confirmed", False),
                   source_entries=len(pending), source_lines=sum(len(lines) for _, lines in pending))
     return result, (opening, pending)
 
 
-async def preview_destination(session, org_id, payload, digest, currencies):
+async def preview_destination(session, org_id, payload, digest, currencies, *, department_map=None,
+                              include_opening_command=False):
     """Check compatibility with a new historical import on a stable read-only snapshot."""
     if session.get_bind().dialect.name != "postgresql" or not session.info.get("accounting_read_only_snapshot"):
         raise service.AccountingError("Для проверки книги требуется снимок PostgreSQL только для чтения.")
     org = await service.lock_organization(session, org_id)
     payload, cutover, through, _ = onec_ledger_intake.verified_payload(payload, digest, org.unp)
-    result, _ = await _prepare_destination(session, org, payload, cutover, through, digest, currencies)
+    departments = _department_names(payload, digest, department_map)
+    result, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies,
+                                                  departments)
+    if include_opening_command and prepared is not None:
+        result["opening_command"] = prepared[0].model_dump(mode="json")
     return {**result, "read_only": True}
 
 
-async def book_cutover(session, org_id, payload, digest, currencies, expected_plan):
+async def book_cutover(session, org_id, payload, digest, currencies, expected_plan, *, department_map=None):
     """Post a reviewed cutover under the operator's PostgreSQL account in one transaction."""
     if session.get_bind().dialect.name != "postgresql" or not re.fullmatch(r"[0-9a-f]{64}", expected_plan):
         raise service.AccountingError("Нужна точная контрольная сумма проверенного плана переноса PostgreSQL.")
     org = await service.lock_organization(session, org_id)
     payload, cutover, through, summary = onec_ledger_intake.verified_payload(payload, digest, org.unp)
+    departments = _department_names(payload, digest, department_map)
     existing = await onec_ledger_intake._admission_for_period(session, org_id, cutover, through)
     if existing is not None:
         if existing.detail.get("cutover_plan_sha256") != expected_plan or existing.detail["digest"] != digest:
@@ -348,9 +380,12 @@ async def book_cutover(session, org_id, payload, digest, currencies, expected_pl
         booked = await booked_source(session, org_id, existing.id, digest)
         if booked["currencies"] != currencies:
             raise service.AccountingError("В повторе переноса изменилось соответствие валют.")
+        if booked.get("departments", {}) != departments:
+            raise service.AccountingError("В повторе переноса изменилась карта подразделений 1С.")
         return booked["result"]
 
-    preview, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies)
+    preview, prepared = await _prepare_destination(session, org, payload, cutover, through, digest, currencies,
+                                                      departments)
     if prepared is None or preview["plan_sha256"] != expected_plan:
         raise service.AccountingError("Состояние книги изменилось. Нужна повторная проверка плана переноса.")
     if not preview["opening_already_confirmed"]:
@@ -358,7 +393,7 @@ async def book_cutover(session, org_id, payload, digest, currencies, expected_pl
     receipt = await onec_ledger_intake._record_admission(
         session, org_id, payload, cutover, through, summary, digest, cutover_plan=expected_plan,
     )
-    result = await _post_prepared(session, org, receipt, digest, currencies, prepared)
+    result = await _post_prepared(session, org, receipt, digest, currencies, prepared, departments)
     actor = await session.scalar(text("SELECT current_user"))
     service.audit(session, org_id, actor, onec_ledger_intake.CUTOVER_BOOKED_ACTION, {
         "plan_sha256": expected_plan, "source_digest": digest, "receipt_id": receipt["receipt_id"],
@@ -367,13 +402,16 @@ async def book_cutover(session, org_id, payload, digest, currencies, expected_pl
     return result
 
 
-async def book_source(session, org_id, receipt_id, digest, currencies):
+async def book_source(session, org_id, receipt_id, digest, currencies, *, department_map=None):
     receipt, payload = await onec_ledger_intake.read_source(session, org_id, receipt_id, digest)
     org = await service.lock_organization(session, org_id)
+    departments = _department_names(payload, digest, department_map)
     previous = await _receipt_for(session, org_id, receipt_id)
     if previous is not None:
         if previous.detail["source_digest"] != digest or previous.detail["currencies"] != currencies:
             raise service.AccountingError("Повтор переноса книги 1С содержит другие исходные данные.")
+        if previous.detail.get("departments", {}) != departments:
+            raise service.AccountingError("В повторе переноса изменилась карта подразделений 1С.")
         return previous.detail["result"]
     cutover = date.fromisoformat(receipt["cutover"])
     await service.require_open_posting_period(session, org_id, cutover)
@@ -381,11 +419,11 @@ async def book_source(session, org_id, receipt_id, digest, currencies):
         Entry.organization_id == org_id, Entry.posting_date >= cutover, Entry.opening.is_(False),
     ).limit(1)) is not None:
         raise service.AccountingError("Для репетиции требуется книга без операций с даты переноса.")
-    prepared = await _prepare_entries(session, org_id, payload, cutover, digest, currencies)
-    return await _post_prepared(session, org, receipt, digest, currencies, prepared)
+    prepared = await _prepare_entries(session, org_id, payload, cutover, digest, currencies, departments)
+    return await _post_prepared(session, org, receipt, digest, currencies, prepared, departments)
 
 
-async def _post_prepared(session, org, receipt, digest, currencies, prepared):
+async def _post_prepared(session, org, receipt, digest, currencies, prepared, departments):
     org_id = org.id
     receipt_id = receipt["receipt_id"]
     command, pending = prepared
@@ -404,9 +442,12 @@ async def _post_prepared(session, org, receipt, digest, currencies, prepared):
     result = {"receipt_id": receipt_id, "digest": digest, "opening_receipt_id": opening["receipt_id"],
               "opening_lines": opening["control_totals"]["line_count"], "entries": len(pending),
               "lines": sum(len(lines) for _, lines in pending)}
-    service.audit(session, org_id, onec_ledger_intake.ACTOR, ACTION, {
+    detail = {
         "receipt_id": receipt_id, "source_digest": digest, "currencies": dict(currencies), "result": result,
-    })
+    }
+    if departments:
+        detail["departments"] = departments
+    service.audit(session, org_id, onec_ledger_intake.ACTOR, ACTION, detail)
     await session.flush()
     return result
 
@@ -430,7 +471,7 @@ async def verified_lines(session, org_id, rows, through):
         _, payload = await onec_ledger_intake.read_booked_source(
             session, org_id, proof["receipt_id"], proof["source_digest"],
         )
-        for source, day, expected in _plan(payload["book"]["source"], proof["currencies"]):
+        for source, day, expected in _plan(payload["book"]["source"], proof["currencies"], proof.get("departments")):
             if day > through:
                 continue
             if source not in entries:

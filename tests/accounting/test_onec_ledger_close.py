@@ -185,7 +185,7 @@ def _cash_register(posting, *, customer_refund=False):
 
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
-                                   "bank-cashflow", "historical-customer-refund", "historical-fx"))
+                                   "bank-cashflow", "historical-customer-refund", "historical-fx", "department-map"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
@@ -207,7 +207,9 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                                ("51", "asset"), ("62.01", "asset")):
             session.add(Account(
                 organization_id=org_id, code=code, valid_from=start, title=code, category=category, cash=False,
-                currency_tracking=False, quantity_tracking=False, required_dimensions=[], normative_ref="Fixture",
+                currency_tracking=False, quantity_tracking=False,
+                required_dimensions=["department"] if case == "department-map" and code == "41" else [],
+                normative_ref="Fixture",
             ))
         if case == "historical-fx":
             session.add(Currency(code="USD", title="Fixture USD"))
@@ -231,13 +233,24 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             "amountBynCents": 300, "foreignAmountCents": 100, "currencyRef": currency_ref,
         })
         positions[1]["amountBynCents"] -= 300
+    if case == "department-map":
+        department_ref = str(uuid4())
+        package["opening"]["positions"][0]["departmentRef"] = department_ref
+        for posting in package["book"]["source"]["ledger"]:
+            posting["sides"]["Dr"]["departmentRef"] = department_ref
     digest = checksum(package)
+    department_map = None
+    if case == "department-map":
+        department_map = {"source_digest": digest, "organization_unp": unp,
+                          "departments": {department_ref: "Учебное подразделение"}}
     async with factory.begin() as session:
         source = await onec_ledger_intake.admit(session, org_id, package, digest)
         key = source["receipt_id"]
         with pytest.raises(service.AccountingError, match="проведите"):
             await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
-        booked = await onec_ledger_replay.book_source(session, org_id, key, digest, currencies)
+        booked = await onec_ledger_replay.book_source(
+            session, org_id, key, digest, currencies, department_map=department_map,
+        )
         if case == "historical-fx":
             assert "blocker" in await closing_review(session, org_id, "2026-07")
 
@@ -332,6 +345,19 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     assert saved_report["balance"]["difference"] == "0.00"
     assert {row["period_bucket"] for row in saved_report["balance_movements"]} == {"opening", "movement"}
     assert all(row["entry_id"] > 0 and row["line_id"] > 0 for row in saved_report["balance_movements"])
+    if case == "department-map":
+        inventory = [row for row in saved_report["balance_movements"] if row["account"] == "41"]
+        assert len(inventory) == 16
+        assert sum(row["period_bucket"] == "opening" for row in inventory) == 1
+        assert all(row["dimensions"]["department"] == "Учебное подразделение" for row in inventory)
+        assert all(row["dimensions"]["onec_department"] == department_ref for row in inventory)
+        assert all("department" not in row["dimensions"]
+                   for row in saved_report["balance_movements"] if row["account"] != "41")
+        async with factory.begin() as session:
+            replay = await onec_ledger_replay.book_source(
+                session, org_id, key, digest, currencies, department_map=department_map,
+            )
+        assert replay == booked
     if case == "historical-evidence":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         assert vat_receipt["signed_cents"] == {"output_accrual": 100}

@@ -15,18 +15,27 @@ if str(ROOT) not in sys.path:
 from modules.accounting.onec_ledger_source import review  # noqa: E402
 
 
-def load_verified(path, expected_digest):
-    return parse_verified_json(path.read_bytes(), expected_digest, source=path.name)
+def load_verified(path, expected_digest, *, object_pairs_hook=None):
+    return parse_verified_json(
+        path.read_bytes(), expected_digest, source=path.name, object_pairs_hook=object_pairs_hook,
+    )
 
 
-def parse_verified_json(contents, expected_digest, *, source):
+def parse_verified_json(contents, expected_digest, *, source, object_pairs_hook=None):
     if hashlib.sha256(contents).hexdigest() != expected_digest:
         raise ValueError(f"Incorrect SHA-256 for {source}")
-    return json.loads(contents)
+    return json.loads(contents, object_pairs_hook=object_pairs_hook)
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("The department map contains repeated fields")
+    return result
 
 
 async def stage_in_rehearsal(organization, package, currencies=None, *, close_quarter=None, historical_vat=None,
-                             historical_cash=None, historical_trial=None):
+                             historical_cash=None, historical_trial=None, department_map=None):
     from sqlalchemy.engine import make_url
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -36,6 +45,8 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
     from modules.accounting.onec_ledger_replay import book_source
     from modules.accounting.onec_vat_rehearsal import register
 
+    if department_map is not None and currencies is None:
+        raise ValueError("A department map requires rehearsal posting")
     target = make_url(os.environ["ONEC_REHEARSAL_DB_URL"])
     if target.drivername != "postgresql+psycopg" or target.host != "127.0.0.1":
         raise ValueError("The rehearsal database must use local PostgreSQL")
@@ -46,7 +57,8 @@ async def stage_in_rehearsal(organization, package, currencies=None, *, close_qu
             receipt = await admit(session, organization, package, checksum(package))
             if currencies is None:
                 return receipt
-            booked = await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies)
+            booked = await book_source(session, organization, receipt["receipt_id"], receipt["digest"], currencies,
+                                       department_map=department_map)
         if close_quarter is None:
             return booked
         if historical_vat is not None:
@@ -70,7 +82,7 @@ def _postgres_target(variable):
     return target
 
 
-async def preview_target(organization, package, currencies):
+async def preview_target(organization, package, currencies, *, department_map=None, include_opening_command=False):
     from sqlalchemy import text
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -83,14 +95,17 @@ async def preview_target(organization, package, currencies):
         async with async_sessionmaker(engine).begin() as session:
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
             session.info["accounting_read_only_snapshot"] = True
-            return await preview_destination(session, organization, package, checksum(package), currencies)
+            return await preview_destination(
+                session, organization, package, checksum(package), currencies,
+                department_map=department_map, include_opening_command=include_opening_command,
+            )
     except SQLAlchemyError as error:
         raise ValueError("Destination database could not be checked read-only") from error
     finally:
         await engine.dispose()
 
 
-async def apply_cutover(organization, package, currencies, plan_sha256):
+async def apply_cutover(organization, package, currencies, plan_sha256, *, department_map=None):
     from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -100,7 +115,8 @@ async def apply_cutover(organization, package, currencies, plan_sha256):
     engine = create_async_engine(_postgres_target("ONEC_CUTOVER_DB_URL"), hide_parameters=True)
     try:
         async with async_sessionmaker(engine).begin() as session:
-            return await book_cutover(session, organization, package, checksum(package), currencies, plan_sha256)
+            return await book_cutover(session, organization, package, checksum(package), currencies, plan_sha256,
+                                      department_map=department_map)
     except SQLAlchemyError as error:
         raise ValueError("Historical cutover transaction was not confirmed") from error
     finally:
@@ -171,6 +187,11 @@ def main():
     parser.add_argument("--plan-sha256", help="Exact plan_sha256 from the read-only preview after opening balances")
     parser.add_argument("--rehearsal-currencies", "--currencies", type=Path, help="Verified 1C reference-to-ISO map")
     parser.add_argument("--rehearsal-currencies-sha256", "--currencies-sha256")
+    parser.add_argument("--department-map", type=Path,
+                        help="Reviewed source_digest, organization_unp and 1C-reference-to-ERP departments map")
+    parser.add_argument("--department-map-sha256")
+    parser.add_argument("--opening-command-out", type=Path,
+                        help="Save the prepared opening import command to a new file in a private directory")
     parser.add_argument("--close-quarter", help="Certify the booked 1C quarter and save its ERP trial balance")
     parser.add_argument("--historical-vat", type=Path, help="Record reconciled 1C VAT registers before closing")
     parser.add_argument("--historical-vat-sha256")
@@ -196,6 +217,11 @@ def main():
         parser.error("--currencies requires its SHA-256 and an organization using a ledger mode")
     if (args.preview_org is not None or args.apply_org is not None) and args.rehearsal_currencies is None:
         parser.error("--preview-org and --apply-org require --currencies")
+    if (bool(args.department_map) != bool(args.department_map_sha256)
+            or (args.department_map is not None and args.rehearsal_currencies is None)):
+        parser.error("--department-map requires its SHA-256 and --currencies in a posting or preview mode")
+    if args.opening_command_out is not None and args.preview_org is None:
+        parser.error("--opening-command-out requires --preview-org")
     if bool(args.plan_sha256) != (args.apply_org is not None or args.finalize_org is not None):
         parser.error("Use --plan-sha256 with --apply-org or --finalize-org")
     if args.finalize_org is not None:
@@ -221,6 +247,12 @@ def main():
         certificate = load_verified(args.closing, args.closing_sha256)
         replay = load_verified(args.replay, args.replay_sha256)["source"] if args.replay else None
         opening = load_verified(args.opening, args.opening_sha256) if args.opening else None
+        department_map = (
+            load_verified(args.department_map, args.department_map_sha256, object_pairs_hook=_unique_fields)
+            if args.department_map else None
+        )
+        if args.department_map and department_map is None:
+            raise ValueError("An explicit department map must be a JSON object")
         if opening and opening["organizationUNP"] != book["scope"]["authorizedUNP"]:
             raise ValueError("Opening balances and ledger represent different organizations")
         if organization is None:
@@ -239,9 +271,23 @@ def main():
             currencies = load_verified(args.rehearsal_currencies, args.rehearsal_currencies_sha256)
             package = {"book": book, "closing": certificate, "opening": opening}
             if args.preview_org is not None:
-                result = asyncio.run(preview_target(organization, package, currencies))
+                result = asyncio.run(preview_target(
+                    organization, package, currencies, department_map=department_map,
+                    include_opening_command=args.opening_command_out is not None,
+                ))
+                command = result.pop("opening_command", None)
+                if command is not None:
+                    data = json.dumps(command, ensure_ascii=False, indent=2) + "\n"
+                    file = os.open(args.opening_command_out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    try:
+                        with os.fdopen(file, "w", encoding="utf-8") as output:
+                            output.write(data)
+                    except OSError:
+                        args.opening_command_out.unlink(missing_ok=True)
+                        raise
             else:
-                result = asyncio.run(apply_cutover(organization, package, currencies, args.plan_sha256))
+                result = asyncio.run(apply_cutover(organization, package, currencies, args.plan_sha256,
+                                                   department_map=department_map))
         else:
             from modules.accounting.onec_ledger_close import HistoricalReportPending
 
@@ -267,6 +313,7 @@ def main():
                         args.stage_org, package, currencies,
                         close_quarter=args.close_quarter, historical_vat=historical_vat,
                         historical_cash=historical_cash, historical_trial=historical_trial,
+                        department_map=department_map,
                     ))
             except HistoricalReportPending as error:
                 parser.exit(1, f"{error}\n")

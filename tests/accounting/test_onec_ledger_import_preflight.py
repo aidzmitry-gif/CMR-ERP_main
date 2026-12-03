@@ -1,4 +1,8 @@
 import asyncio
+import hashlib
+import json
+import sys
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import date
 
@@ -26,11 +30,78 @@ from modules.accounting.models import (
     Policy,
 )
 from modules.accounting.onec_ledger_source import EMPTY_REF, review
-from modules.accounting.schemas import AccountInput, LineInput
-from scripts.verify_onec_ledger_import import register_cutover_chart
+from modules.accounting.schemas import AccountInput, ImportInput, LineInput
+from scripts import verify_onec_ledger_import
+from scripts.verify_onec_ledger_import import preview_target, register_cutover_chart
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
 SOURCE_DEPARTMENT = "00000000-0000-0000-0000-000000000033"
+
+
+def test_preview_cli_checks_map_and_keeps_opening_command_private(
+    ledger_package, tmp_path, monkeypatch, capsys,
+):
+    args = ["verify_onec_ledger_import.py", "--preview-org", "42"]
+
+    def stage(name, data):
+        path = tmp_path / (name + ".json")
+        path.write_bytes(data)
+        args.extend(("--" + name, str(path), "--" + name + "-sha256", hashlib.sha256(data).hexdigest()))
+
+    for name in ("book", "closing", "opening", "currencies"):
+        stage(name, json.dumps(ledger_package.get(name, {})).encode())
+    output = tmp_path / "prepared-opening.json"
+    args.extend(("--opening-command-out", str(output)))
+    department_map = {
+        "source_digest": checksum(ledger_package),
+        "organization_unp": ledger_package["opening"]["organizationUNP"],
+        "departments": {SOURCE_DEPARTMENT: "Учебное подразделение"},
+    }
+    command = {"positions": ["Проверочные данные"]}
+    calls = []
+
+    async def preview(organization, package, currencies, *, department_map, include_opening_command):
+        assert organization == 42 and package == ledger_package and currencies == {} and include_opening_command
+        calls.append(department_map)
+        return {"status": "compatible", "opening_command": command}
+
+    monkeypatch.setattr(verify_onec_ledger_import, "preview_target", preview)
+    monkeypatch.setattr(sys, "argv", args)
+
+    stage("department-map", b'{"departments":{"ref":"one","ref":"two"}}')
+    with pytest.raises(SystemExit) as duplicate:
+        verify_onec_ledger_import.main()
+    assert duplicate.value.code == 1 and calls == [] and not output.exists()
+
+    del args[-4:]
+    stage("department-map", json.dumps(department_map).encode())
+    verify_onec_ledger_import.main()
+    assert calls == [department_map]
+    assert json.loads(capsys.readouterr().out) == {"status": "compatible"}
+    assert json.loads(output.read_text(encoding="utf-8")) == command
+
+    with pytest.raises(SystemExit) as overwrite:
+        verify_onec_ledger_import.main()
+    assert overwrite.value.code == 1
+    assert json.loads(output.read_text(encoding="utf-8")) == command
+    output.unlink()
+
+    fdopen = verify_onec_ledger_import.os.fdopen
+
+    @contextmanager
+    def failed_output(*args, **kwargs):
+        with fdopen(*args, **kwargs) as file:
+            yield file
+            file.truncate(1)
+            raise OSError("Synthetic write failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(verify_onec_ledger_import.os, "fdopen", failed_output)
+        with pytest.raises(SystemExit) as incomplete:
+            verify_onec_ledger_import.main()
+    assert incomplete.value.code == 1 and not output.exists()
+    verify_onec_ledger_import.main()
+    assert json.loads(output.read_text(encoding="utf-8")) == command
 
 
 @pytest.fixture
@@ -266,8 +337,9 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, le
         assert "выполненные операции закрытия" in hold.value.message
 
 
+@pytest.mark.parametrize("department", [None, "Учебное подразделение"], ids=["legacy", "department-map"])
 async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurrent_retry(
-    pg_factory, ledger_package, monkeypatch,  # noqa: F811
+    pg_factory, ledger_package, monkeypatch, department,  # noqa: F811
 ):
     package = ledger_package
     digest = checksum(package)
@@ -281,11 +353,21 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
 
     chart = historical_chart(package)
     version, = chart["accounts"]
+    department_map = None
+    changed_map = None
+    if department is not None:
+        version["required_dimensions"] = ["department"]
+        department_map = {"source_digest": digest, "organization_unp": package["opening"]["organizationUNP"],
+                          "departments": {SOURCE_DEPARTMENT: department}}
+        # This source reference appears only in movements, so the opening command alone cannot bind it.
+        changed_map = {**department_map, "departments": {SOURCE_DEPARTMENT: "Другое подразделение"}}
     with pytest.raises(ValidationError, match="code"):
         AccountInput.model_validate({key: value for key, value in version.items() if key != "source_ref"})
     with pytest.raises(ValidationError, match="account"):
         LineInput(account=version["code"], side="debit", amount="1.00")
-    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", pg_factory.kw["bind"].url.render_as_string(hide_password=False))
+    db_url = pg_factory.kw["bind"].url.render_as_string(hide_password=False)
+    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", db_url)
+    monkeypatch.setenv("ONEC_PREFLIGHT_DB_URL", db_url)
     with pytest.raises(service.AccountingError, match="другого пакета"):
         await register_cutover_chart(org_id, package, {**chart, "source_digest": "0" * 64})
     trimmed = {**chart, "accounts": [{**version, "code": version["code"].rstrip()}]}
@@ -309,28 +391,39 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
     with pytest.raises(service.AccountingError, match="Действующая версия"):
         await register_cutover_chart(org_id, package, changed)
 
-    async def preview():
-        async with pg_factory.begin() as session:
-            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            session.info["accounting_read_only_snapshot"] = True
-            return await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
+    async def preview(mapping=department_map, *, include_opening=False):
+        return await preview_target(org_id, package, {}, department_map=mapping,
+                                    include_opening_command=include_opening)
 
-    async def apply(plan, payload=package):
+    async def apply(plan, payload=package, *, mapping=department_map):
         async with pg_factory.begin() as session:
-            return await onec_ledger_replay.book_cutover(session, org_id, payload, checksum(payload), {}, plan)
+            return await onec_ledger_replay.book_cutover(session, org_id, payload, checksum(payload), {}, plan,
+                                                        department_map=mapping)
 
-    initial = await preview()
+    if department_map is not None:
+        with pytest.raises(service.AccountingError, match="другому пакету или юрлицу"):
+            await preview({**department_map, "organization_unp": "987654321"})
+        with pytest.raises(service.AccountingError, match="другому пакету или юрлицу"):
+            await preview({**department_map, "source_digest": "0" * 64})
+        with pytest.raises(service.AccountingError, match="ссылку вне пакета"):
+            await preview({**department_map, "departments": {EMPTY_REF: department}})
+    initial = await preview(include_opening=True)
     assert initial["status"] == "compatible" and not initial["opening_already_confirmed"]
     with pytest.raises(service.AccountingError, match="примите начальные остатки"):
         await apply(initial["plan_sha256"])
 
     async with pg_factory.begin() as session:
-        command = onec_ledger_replay._opening_command(package["opening"], policy_id, {})
+        command = ImportInput.model_validate(initial["opening_command"])
+        assert command == onec_ledger_replay._opening_command(package["opening"], policy_id, {})
         opening = await opening_import.confirm(session, org_id, command, "tester")
     prepared = await preview()
     assert prepared["opening_already_confirmed"]
     plan = prepared["plan_sha256"]
     assert plan != initial["plan_sha256"]
+    if changed_map is not None:
+        assert (await preview(changed_map))["plan_sha256"] != plan
+        with pytest.raises(service.AccountingError, match="Состояние книги изменилось"):
+            await apply(plan, mapping=changed_map)
     with pytest.raises(service.AccountingError, match="Состояние книги изменилось"):
         await apply(initial["plan_sha256"])
 
@@ -358,12 +451,16 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
     assert first["opening_receipt_id"] == opening["receipt_id"]
     assert (first["entries"], first["lines"], first["opening_lines"]) == (2, 4, 2)
     assert await register_cutover_chart(org_id, package, chart) == registered
+    if changed_map is not None:
+        with pytest.raises(service.AccountingError, match="изменилась карта подразделений"):
+            await apply(plan, mapping=changed_map)
 
     revised = deepcopy(package)
     revised["book"]["scope"]["source_revision"] = "re-exported"
     assert checksum(revised) != digest
+    revised_map = {**department_map, "source_digest": checksum(revised)} if department_map else None
     with pytest.raises(service.AccountingError, match="уже зарегистрирован другой перенос 1С"):
-        await apply(plan, revised)
+        await apply(plan, revised, mapping=revised_map)
     with pytest.raises(service.AccountingError, match="уже зарегистрирован другой перенос 1С"):
         await apply(initial["plan_sha256"])
 
@@ -378,9 +475,11 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
             item.account_code == version["code"]
             and item.dimensions["onec_account"] == version["source_ref"]
             and item.dimensions["onec_department"] == SOURCE_DEPARTMENT
-            and "department" not in item.dimensions
+            and item.dimensions.get("department") == department
             for item in historical_lines
         )
+        booked = await onec_ledger_replay.booked_source(session, org_id, first["receipt_id"], digest)
+        assert booked.get("departments") == (department_map["departments"] if department_map else None)
         assert await session.scalar(select(func.count(Audit.id)).where(Audit.action == onec_historical_chart.ACTION)) == 1
         receipts = (await session.execute(select(Audit.action, func.count()).where(Audit.action.in_(actions))
                                           .group_by(Audit.action))).all()
