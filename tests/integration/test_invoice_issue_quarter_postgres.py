@@ -127,6 +127,79 @@ async def test_mixed_warehouse_reconciliation_is_read_only_after_issue(issuance_
 
 
 @pytest.mark.asyncio
+async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipment_lot(issuance_pg):  # noqa: F811
+    from tests.integration._invoice_issue_quarter import (
+        _accepted_origin,
+        _one_native_partial,
+        _post_receipt_lot_costs,
+        _q3_policy,
+        _slice,
+        _world,
+        seed_shipment_accounts,
+    )
+
+    api, factory = issuance_pg
+    early_date, late_date = date(2026, 9, 1), date(2026, 9, 2)
+    later = await _world(api, factory, mode="wms", arrival_date=late_date.isoformat(), purchase_net_amount="200.00")
+    ids = later["ids"]
+    org = ids["org"]
+    async with factory() as session:
+        earlier_origin = await _accepted_origin(
+            api, session, ids, "10.00", arrival_date=early_date.isoformat(), net_amount="100.00", wms_enabled=True,
+            source_dates=(early_date.isoformat(), early_date.isoformat()),
+        )
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(api, factory, org, inventory_method="weighted_average")
+    early_lots = await _post_receipt_lot_costs(api, factory, org, policy_id,
+                                             [{"ids": ids, "origin": earlier_origin}], on=early_date)
+    late_lots = await _post_receipt_lot_costs(api, factory, org, policy_id, [later], on=late_date)
+    earlier_lot = early_lots[earlier_origin["receipt_line_id"]]
+    later_lot = late_lots[later["origin"]["receipt_line_id"]]
+    assert earlier_lot != later_lot
+
+    endpoint, command = await _one_native_partial(api, later, "4.00")
+    command["operation_date"] = "2026-09-03"
+    assert command["lines"][0]["origin_slices"] == [_slice(later["origin"], "4.00")]
+    issued = await api.post(endpoint, json=command)
+    assert issued.status_code == 201, issued.text
+
+    async def ledger_state():
+        async with factory() as session:
+            entries = await session.scalar(select(func.count()).select_from(Entry).where(Entry.organization_id == org))
+            receipts = await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt).where(
+                ShipmentAccountingReceipt.organization_id == org,
+            ))
+            return entries, receipts
+
+    before = await ledger_state()
+    url = f"/accounting/organizations/{org}/shipments/{command['source_key']}/source-valuation"
+    preview = await api.get(url)
+    assert preview.status_code == 200 and preview.headers["cache-control"] == "private, no-store", preview.text
+    report = preview.json()
+    assert report["act_id"] == issued.json()["act_id"]
+    cost = report["cost_basis"]
+    assert (cost["status"], cost["code"], cost["method"], cost["total_byn"]) == (
+        "preview", "weighted_average_posting_unavailable", "weighted_average", "60.00",
+    )
+    pool, = cost["pools"]
+    assert (pool["pool_quantity"], pool["pool_value_byn"], pool["quantity"]) == ("20.000000", "300.00", "4.000000")
+    lot, = pool["lots"]
+    assert (lot["lot"], lot["quantity"], lot["amount_byn"]) == (later_lot, "4", "60.00")
+    assert (await api.get(url)).json() == report
+    assert await ledger_state() == before and before[1] == 0
+
+    earlier_endpoint, earlier_command = await _one_native_partial(api, later, "1.00")
+    earlier_command["operation_date"] = late_date.isoformat()
+    earlier_issued = await api.post(earlier_endpoint, json=earlier_command)
+    assert earlier_issued.status_code == 201, earlier_issued.text
+    held = await api.get(url)
+    assert held.status_code == 200 and held.json()["cost_basis"] == {
+        "status": "blocked", "code": "earlier_shipment_pending",
+    }, held.text
+    assert await ledger_state() == before
+
+
+@pytest.mark.asyncio
 async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(issuance_pg):  # noqa: F811
     from tests.integration._invoice_issue_quarter import (
         _accepted_origin,

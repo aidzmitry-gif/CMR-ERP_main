@@ -2036,7 +2036,7 @@ async def accounting_shipment_source_valuation(
     try:
         cost_basis = await shipment_source_cost.calculate(
             session, org_id, receipt, facts["allocations"], getattr(core.services, "procurement_source", None),
-            allow_fifo=invoice["currency"] == "BYN",
+            allow_fifo=invoice["currency"] == "BYN", preview_weighted_average=invoice["currency"] == "BYN",
         )
     except shipment_source_cost.CostBasisBlocked as exc:
         cost_basis = {"status": "blocked", "code": str(exc)}

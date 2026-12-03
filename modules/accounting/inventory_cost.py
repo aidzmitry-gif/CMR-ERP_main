@@ -760,7 +760,7 @@ def _lot_balance(rows, target, posting_date, *, verified_value_lines=frozenset()
         return quantity, amount, inventory_dimensions, evidence
 
 
-async def preview_issue(session, org_id, data, *, procurement=None, source_allocations=False):
+async def preview_issue(session, org_id, data, *, procurement=None, source_allocations=False, physical_origins=None):
     from modules.accounting.late_cost_receipts import verified_value_lines
 
     policy, rows, output_lines, finished_goods = await _inventory_rows(session, org_id, data)
@@ -775,11 +775,12 @@ async def preview_issue(session, org_id, data, *, procurement=None, source_alloc
     allocations = await load_authenticated_inventory_dispositions(session, org_id, procurement=procurement,
                                                                   inventory_account=data.account)
     shipment_credits = await load_shipment_quantity_credits(session, org_id, data.account)
-    explicit = source_allocations and policy.inventory_method in {"fifo", "weighted_average"}
+    explicit = physical_origins is None and source_allocations and policy.inventory_method in {"fifo", "weighted_average"}
     cost = issue_result(policy, rows, org_id, data, verified_value_lines=verified,
                         verified_output_lines=output_lines, finished_goods=finished_goods,
                         zero_value_disposals=receipts, authenticated_dispositions=allocations,
-                        include_source_identity=explicit, shipment_quantity_credits=shipment_credits)
+                        include_source_identity=explicit or physical_origins is not None,
+                        shipment_quantity_credits=shipment_credits, physical_origins=physical_origins)
     if explicit:
         cost["source_allocation_version"] = 1
     return cost
@@ -809,7 +810,7 @@ async def replay_issue_result(session, policy, rows, org_id, data, *, verified_v
 def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset(),
                  verified_output_lines=frozenset(), finished_goods=False, zero_value_disposals=(),
                  authenticated_dispositions=(), before_registration_token=None, include_source_identity=False,
-                 shipment_quantity_credits=()):
+                 shipment_quantity_credits=(), physical_origins=None):
     """Same calculation for live preview and verification of original history."""
     target = {"warehouse": data.warehouse, "sku": data.sku, "lot": data.lot}
     # Older internal reconstruction callers do not carry the policy method;
@@ -819,6 +820,8 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
         raise AccountingError("Explicit source allocation replay requires FIFO or weighted-average policy")
     if include_source_identity and method not in {"fifo", "weighted_average"}:
         raise AccountingError("Explicit source allocation requires FIFO or weighted-average layer selection")
+    if physical_origins is not None and (method != "weighted_average" or data.lot or not include_source_identity):
+        raise AccountingError("Shipment cost requires a complete weighted-average inventory pool")
     with localcontext() as context:
         context.prec = 64
         inventory_layers = []
@@ -852,7 +855,10 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
             method_target = {"warehouse": data.warehouse, "sku": data.sku}
             if method not in {"fifo", "weighted_average"}:
                 raise AccountingError("The selected inventory valuation method is not supported")
-            _, _, _, selected = _select_policy_layers(layers, data.quantity, method)
+            if physical_origins is None:
+                _, _, _, selected = _select_policy_layers(layers, data.quantity, method)
+            else:
+                selected = _select_weighted_shipment_layers(layers, physical_origins, data.quantity, quantity, amount)
             inventory_layers = [_layer_payload(layer, take, layer_cost,
                                                include_source_identity=include_source_identity)
                                 for layer, take, layer_cost in selected]
@@ -861,7 +867,9 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
         basis = {"organization_id": org_id, "request": data.model_dump(mode="json"), "evidence": evidence}
         basis["valuation_method"] = method
         basis["inventory_layers"] = inventory_layers
-        if include_source_identity:
+        if physical_origins is not None:
+            basis["selection"] = "confirmed_shipment_origins"
+        elif include_source_identity:
             basis["source_allocation_version"] = 1
         basis_digest = hashlib.sha256(json.dumps(basis, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         return {"organization_id": org_id, "policy_id": policy.id, "method": method, "basis_digest": basis_digest,
@@ -873,6 +881,19 @@ def issue_result(policy, rows, org_id, data, *, verified_value_lines=frozenset()
                 "remaining_value_byn": format(amount - cost, ".2f"), "inventory_layers": inventory_layers, "evidence": evidence,
                 "status": "preview", "stock_reserved": False, "posted": False,
                 "final_cost_certified": False, "normative_verified": policy.normative_verified}
+
+
+def _select_weighted_shipment_layers(layers, physical_origins, quantity, pool_quantity, pool_amount):
+    from modules.accounting.shipment_preview import shipment_cost_shares
+
+    selected = [(layer, physical_origins[(layer["entry_id"], layer["line_id"])])
+                for layer in layers if (layer["entry_id"], layer["line_id"]) in physical_origins]
+    if (len(selected) != len(physical_origins) or sum(taken for _, taken in selected) != quantity
+            or any(taken <= 0 or taken > layer["quantity"] for layer, taken in selected)):
+        raise AccountingError("Confirmed shipment quantities exceed or differ from the inventory origins")
+    amount = (pool_amount * quantity / pool_quantity).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    shares = shipment_cost_shares(int(amount * 100), [taken for _, taken in selected])
+    return [(layer, taken, Decimal(cents) / 100) for (layer, taken), cents in zip(selected, shares, strict=True)]
 
 
 async def available_lots(session, org_id, data, *, procurement=None):
