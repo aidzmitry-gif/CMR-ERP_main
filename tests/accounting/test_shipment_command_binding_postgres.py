@@ -21,7 +21,7 @@ from tests.integration.test_invoice_physical_shipments_postgres import physical_
 async def test_consistent_page_hash_cannot_replace_confirmed_command(
     physical_pg, monkeypatch, field
 ):
-    factory, org, act, data = await prepare_accounting(physical_pg)
+    factory, org, act, data = await prepare_accounting(physical_pg, on=date(2026, 9, 15))
     async with factory() as session:
         old_policy = models.Policy(
             organization_id=org,
@@ -45,8 +45,6 @@ async def test_consistent_page_hash_cannot_replace_confirmed_command(
             "policy_id": old_policy.id,
             "correction_of": 1,
         }[field]
-        if field == "posting_date" and value[:7] != data.posting_date.isoformat()[:7]:
-            pytest.skip("Requires a second open day within the same month")
         for page in plan["postings"]:
             page["posting"][field] = value
             page["digest"] = service.digest(PostingInput(**page["posting"]))
@@ -67,7 +65,11 @@ async def test_consistent_page_hash_cannot_replace_confirmed_command(
                 return await original_validate(session, org_id, original, **kwargs)
 
             monkeypatch.setattr(service, "validate_posting", validate_original_header)
-        with pytest.raises(DBAPIError, match="Shipment|shipment"):
+        expected_error = (
+            "Shipment receipt does not match its complete ledger pages"
+            if field == "posting_date" else "Shipment|shipment"
+        )
+        with pytest.raises(DBAPIError, match=expected_error):
             await shipment_commands.confirm(
                 session, org, act, data, plan["basis_digest"], "allocator"
             )

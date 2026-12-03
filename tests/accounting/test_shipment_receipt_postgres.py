@@ -17,13 +17,15 @@ from tests.integration.test_invoice_physical_shipments_postgres import physical_
 from tests.test_invoice_physical_shipments import endpoint, request
 
 
-async def prepare_accounting(physical_pg, *, full=False, stock_cost="10.00", normative_verified=False, act=None):
+async def prepare_accounting(physical_pg, *, full=False, stock_cost="10.00", normative_verified=False, act=None, on=None):
     api, factory, org, facts = physical_pg
+    on = on or date.today()
     physical_lines = [{"line_no": 1, "warehouse": "W", "qty": "1.00"}]
     if full:
         physical_lines.append({"line_no": 2, "warehouse": "W", "qty": "2.00"})
     if act is None:
         body = await request(api, org, facts, physical_lines)
+        body["operation_date"] = on.isoformat()
         response = await api.post(endpoint(org), json=body)
         assert response.status_code == 201, response.text
         act = response.json()
@@ -73,9 +75,9 @@ async def prepare_accounting(physical_pg, *, full=False, stock_cost="10.00", nor
                     source="synthetic-stock",
                     source_version=1,
                     operation="manual",
-                    document_date=date.today(),
-                    operation_date=date.today(),
-                    posting_date=date.today(),
+                    document_date=on,
+                    operation_date=on,
+                    posting_date=on,
                     policy_id=policy_id,
                     rule_version="synthetic",
                     explanation="Synthetic stock",
@@ -96,8 +98,8 @@ async def prepare_accounting(physical_pg, *, full=False, stock_cost="10.00", nor
     data = shipment_preview.ShipmentPlanInput(
         expected_act_digest=act["digest"],
         policy_id=policy_id,
-        document_date=date.today(),
-        posting_date=date.today(),
+        document_date=on,
+        posting_date=on,
         explanation="Synthetic shipment",
         recognition="sale_on_shipment",
         recognition_basis="Synthetic decision",
