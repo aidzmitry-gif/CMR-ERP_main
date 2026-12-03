@@ -59,6 +59,135 @@ async def issuance_pg(pg_factory):  # noqa: F811
         yield client, factory
 
 
+async def test_pg_repeat_order_uses_current_catalog_price_and_keeps_original_invoice(issuance_pg):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from core.domain.installation import CrmRepeatOrderSource
+    from core.domain.models import Counterparty, User
+    from modules.hr.models import Employee
+    from modules.sales.models import CrmClient
+    from tests.test_catalog_invoice_issuance import (
+        _catalog_body,
+        _grant_invoice_access,
+        _publish_catalog_price,
+    )
+
+    api, factory = issuance_pg
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    async with factory() as session:
+        ids, base = await seed(api, session)
+        old_price = await _publish_catalog_price(session, ids, gross_unit="100.00")
+    await _grant_invoice_access(api, ids)
+    original_command, preview = await command(api, ids, _catalog_body(base, old_price))
+    assert preview["amount"] == "200.00"
+    issued = await create(api, ids, original_command)
+    assert issued.status_code == 201, issued.text
+    invoice_id = issued.json()["document"]["id"]
+
+    seller = "repeat-order-seller"
+    async with factory() as session:
+        document = await session.get(DealDocument, invoice_id)
+        original = deepcopy(document.snapshot_json), document.original_html, document.content_sha256
+        current_price = await _publish_catalog_price(
+            session, ids, expected_revision=1, gross_unit="125.00", effective_from=today,
+        )
+        employee = Employee(full_name="Synthetic repeat order seller", department="Продажи", status="active")
+        session.add(employee)
+        await session.flush()
+        buyer = await session.get(Counterparty, ids["buyer"])
+        client = CrmClient(
+            name=buyer.name, name_key=buyer.name.casefold(), unp=buyer.unp, counterparty_id=buyer.id,
+            owner_id=employee.id, request_key=str(uuid4()), request_hash="0" * 64, created_by=seller,
+        )
+        session.add_all([
+            client,
+            User(
+                username=seller, full_name=employee.full_name, employee_id=employee.id,
+                role="sales", department="Продажи", deal_visibility="own", status="active",
+            ),
+            AccessGrant(organization_id=ids["org"], subject=seller, role="reader"),
+        ])
+        await session.flush()
+        source = await session.get(Deal, ids["deal"])
+        source.crm_client_id = client.id
+        source.counterparty_id = buyer.id
+        source.owner_id = employee.id
+        client_id = client.id
+        await session.commit()
+
+    headers = {"X-User": seller, "X-User-Roles": "sales"}
+    source_path = f"/sales/deals/{ids['deal']}"
+    context = await api.get(source_path + "/repeat-order-context", headers=headers)
+    assert context.status_code == 200, context.text
+    scope = context.json()
+    body = {**scope, "request_key": str(uuid4())}
+    repeat_path = source_path + "/repeat-order"
+    created, replay = await asyncio.gather(
+        api.post(repeat_path, json=body, headers=headers),
+        api.post(repeat_path, json=body, headers=headers),
+    )
+    assert created.status_code == replay.status_code == 201, (created.text, replay.text)
+    target_id = created.json()["id"]
+    assert target_id != ids["deal"] and replay.json()["id"] == target_id
+    assert (created.json()["crm_client_id"], created.json()["funnel"], created.json()["stage"]) == (
+        client_id, "repeat_clients", "rp_request",
+    )
+
+    target_path = f"/sales/deals/{target_id}"
+    scope_query = {
+        "expected_organization_id": scope["organization_id"],
+        "expected_installation_revision": scope["installation_revision"],
+    }
+    history = await api.get(
+        target_path + "/repeat-last-order", params={**scope_query, "repeat_context_version": "1"}, headers=headers,
+    )
+    assert history.status_code == 200, history.text
+    envelope = history.json()
+    assert (envelope["source"]["id"], envelope["target"]["id"]) == (ids["deal"], target_id)
+    source_item, = envelope["items"]
+    assert (source_item["id"], source_item["sku_id"]) == (ids["item"], ids["sku"])
+    price_context = await api.get(
+        target_path + "/catalog-price-context", params={**scope_query, "context_version": "2"}, headers=headers,
+    )
+    assert price_context.status_code == 200, price_context.text
+    selection = {
+        "version_id": current_price.id, "content_digest": current_price.content_digest,
+        "currency": "BYN", "selected_on": today.isoformat(),
+    }
+    add_command = {
+        "sku_id": ids["sku"], "qty": source_item["qty"], "request_key": str(uuid4()),
+        "catalog_context": {
+            **envelope["catalog_context"], "version": 2, "expected_principal": price_context.json()["current_principal"],
+        },
+        "repeat_context": {
+            "version": 1, "source": envelope["source"], "target": envelope["target"], "source_item": source_item,
+        },
+        "catalog_price_selection": selection,
+    }
+    stale = await api.post(target_path + "/items/catalog-v2", headers=headers, json={
+        **add_command, "catalog_price_selection": {**selection, "version_id": old_price.id,
+                                                    "content_digest": old_price.content_digest},
+    })
+    assert stale.status_code == 409, stale.text
+    added = await api.post(target_path + "/items/catalog-v2", headers=headers, json=add_command)
+    assert added.status_code == 201, added.text
+    assert added.json()["catalog_price"]["gross_unit"] == "125.00"
+    assert added.json()["catalog_price"]["version_id"] == current_price.id
+    item_replay = await api.post(target_path + "/items/catalog-v2", headers=headers, json=add_command)
+    assert item_replay.status_code == 201 and item_replay.json() == added.json(), item_replay.text
+
+    async with factory() as session:
+        attempts = await session.scalars(select(CrmRepeatOrderSource.deal_id).where(
+            CrmRepeatOrderSource.source_deal_id == ids["deal"],
+        ))
+        assert attempts.all() == [target_id]
+        items = await session.scalars(select(DealItem.id).where(DealItem.deal_id == target_id))
+        assert items.all() == [added.json()["id"]]
+        document = await session.get(DealDocument, invoice_id)
+        assert (document.snapshot_json, document.original_html, document.content_sha256) == original
+
+
 async def test_pg_contract_invoice_selection_and_cancelled_approval(issuance_pg):
     api, factory = issuance_pg
     async with factory() as session:
