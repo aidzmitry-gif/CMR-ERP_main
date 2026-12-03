@@ -47,6 +47,7 @@ from modules.accounting.schemas import (
     PostingInput,
 )
 from modules.wms.models import WarehouseDirectory
+from scripts.stage_onec_cutover_archive import apply_archive
 from scripts.verify_onec_ledger_import import apply_cutover, close_cutover, preview_target
 from scripts.verify_onec_report_documents import expected_scope, verify_target
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
@@ -246,6 +247,15 @@ def _quarter_trial_inputs(unp):
     return package, vat, cash, trial
 
 
+def _held_revision(entity, header):
+    raw = json.dumps(header, ensure_ascii=False)
+    return {
+        "entity": entity, "source_guid": header["Ref_Key"], "data_version": header["DataVersion"],
+        "source_text": raw, "source_sha256": sha256(raw.encode()).hexdigest(), "source_scope": BOUND,
+        "status": "HELD_SOURCE_ONLY", "holds": sorted(REQUIRED_HOLDS),
+    }
+
+
 async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     unp = "123456789"
@@ -305,7 +315,45 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
         periods = await session.scalars(select(Period).where(Period.organization_id == org_id))
         assert {period.month: period.closed for period in periods} == dict.fromkeys(trial["months"], False)
 
+    cash_source = package["book"]["source"]["ledger"][-1]
+    entity = cash_source["recorderType"]
+    org_ref = cash["directory"]["bankCrosswalk"][0]["owner"]
+    cash_header = {
+        "Ref_Key": cash_source["recorder"], "DataVersion": "cutover-v1", "Date": cash_source["period"],
+        "Posted": True, "DeletionMark": False, "Организация_Key": org_ref,
+    }
+    moved_header = {**cash_header, "Ref_Key": str(uuid4())}
+    originals = [_held_revision(entity, header) for header in (cash_header, moved_header)]
+    entity_scopes = {entity: BOUND}
+    async with factory.begin() as session:
+        session.add(SyncLink(entity_type="organization", entity_id=org_id, system="1c", external_ref=org_ref,
+                             origin="1c", direction="in", state="synced"))
+        await session.flush()
+        await session.run_sync(lambda sync: stage_documents(
+            sync, "original-july", originals, actor=actor, entity_scopes=entity_scopes,
+            organization_sha256=sha256(org_ref.encode()).hexdigest(),
+            period_start=datetime(2026, 7, 1), period_end=datetime(2026, 8, 1),
+        ))
+    archive = {
+        "namespace": "cutover-july-september", "period_start": "2026-07-01", "period_end": "2026-10-01",
+        "organization_ref": org_ref, "entity_scopes": entity_scopes,
+        "rows": [
+            _held_revision(entity, {**cash_header, "DataVersion": "cutover-v2"}),
+            _held_revision(entity, {**moved_header, "DataVersion": "cutover-v2", "Date": "2026-08-03T00:00:00"}),
+        ],
+        "expected_previous": [
+            {"entity": entity, "source_guid": row["source_guid"], "sha256": row["source_sha256"]} for row in originals
+        ],
+    }
+    assert await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive) == {
+        "created": 0, "corrected": 1, "moved": 1, "replayed": 0, "held": 2,
+    }
+    assert await ledger_state() == before
+
     closed = await close(trial)
+    assert await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive) == {
+        "created": 0, "corrected": 0, "moved": 0, "replayed": 2, "held": 2,
+    }
     assert await close(trial) == closed
     with pytest.raises(service.AccountingError, match="другой контрольной ОСВ"):
         await close(mismatched)
@@ -342,13 +390,30 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     assert replayed_result["status"] == "closed"
     assert replayed_result["historical_cutover"] == historical_cutover
     assert replayed_result["basis_digest"] == result["basis_digest"]
-    async with factory() as session:
+    async with factory.begin() as session:
         receipts = (await session.scalars(select(Audit).where(
             Audit.organization_id == org_id, Audit.action.in_(controls),
         ))).all()
         assert sorted(row.action for row in receipts) == sorted(controls)
         saved = next(row for row in receipts if row.action == onec_ledger_close.ACTION)
         assert saved.detail["snapshot"]["historical_trial_digest"] == checksum(trial)
+        edition_proof = await onec_report_documents.record_document_revisions(
+            session, org_id, "2026-Q3", closed["receipt_id"], closed["digest"], {
+                "organization_ref": org_ref, "book_digest": booked["digest"],
+                "headers": {"source": {"sets": {entity: {"rows": [cash_header]}}}},
+            },
+        )
+        assert edition_proof["complete"]
+        binding, = edition_proof["bindings"]
+        assert binding["edition"] == {
+            "namespace": "original-july", "revision_no": 1, "data_version": cash_header["DataVersion"],
+            "source_sha256": originals[0]["source_sha256"],
+        }
+    document = await api.get(
+        f"{closed['report_path']}/sources/cashflow/{binding['line_id']}/document",
+        params={"digest": closed["digest"]},
+    )
+    assert document.status_code == 200 and document.json()["source_sha256"] == originals[0]["source_sha256"]
 
 
 @pytest.mark.parametrize("mapped", [True, False], ids=["confirmed-map", "unmapped"])
@@ -717,13 +782,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         header = {"Ref_Key": guid, "DataVersion": "cutover-v1", "Date": f"{row['date']}T00:00:00",
                   "Posted": True, "DeletionMark": False, "Организация_Key": org_ref}
 
-        def revision(value):
-            raw = json.dumps(value, ensure_ascii=False)
-            return {"entity": entity, "source_guid": guid, "data_version": value["DataVersion"], "source_text": raw,
-                    "source_sha256": sha256(raw.encode()).hexdigest(), "source_scope": BOUND,
-                    "status": "HELD_SOURCE_ONLY", "holds": sorted(REQUIRED_HOLDS)}
-
-        first_revision = revision({**header, "Number": "Archived document", "PrivateField": "never expose"})
+        first_revision = _held_revision(entity, {**header, "Number": "Archived document", "PrivateField": "never expose"})
         archive_scope = {"actor": "historical-reviewer", "entity_scopes": {entity: BOUND},
                          "organization_sha256": sha256(org_ref.encode()).hexdigest(),
                          "period_start": datetime(2026, 7, 1), "period_end": datetime(2026, 10, 1)}
@@ -735,7 +794,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                                  origin="1c", direction="in", state="synced"))
             await session.flush()
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [first_revision], **archive_scope))
-            updated = revision({**header, "DataVersion": "current-v2", "Number": "Changed after cutover"})
+            updated = _held_revision(entity, {**header, "DataVersion": "current-v2", "Number": "Changed after cutover"})
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [updated], **archive_scope,
                                    expected_previous={(entity, guid): first_revision["source_sha256"]}))
 
