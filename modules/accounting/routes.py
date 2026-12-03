@@ -516,12 +516,15 @@ async def create_policy(org_id: int, data: PolicyInput, ctx=Depends(member), cor
         await fx_revaluation.validate_policy(ctx[0], org_id, data.effective_from, data.currency_revaluation)
     if data.document_posting is not None:
         if data.document_posting.auto_post_shipments and (
-            data.inventory_method not in {"specific", "fifo"} or data.document_posting.sales is None
+            data.inventory_method not in {"specific", "fifo", "weighted_average"} or data.document_posting.sales is None
         ):
-            raise HTTPException(422, "Для автопроведения нужны счета реализации и метод FIFO или учёт по конкретным партиям.")
+            raise HTTPException(422, "Для автопроведения нужны счета реализации и поддерживаемый метод списания запасов.")
         if data.document_posting.auto_post_shipments and data.inventory_method == "fifo":
             if not await physical_fifo_available(ctx[0]):
                 raise HTTPException(422, "Для автопроведения FIFO требуется обновление схемы учёта отгрузок.")
+        if (data.document_posting.auto_post_shipments and data.inventory_method == "weighted_average"
+                and not await shipment_source_cost.weighted_posting_available(ctx[0])):
+            raise HTTPException(422, "Для автопроведения по средней стоимости требуется обновление схемы учёта отгрузок.")
         await automatic_receipts.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting)
         try:
             await additional_expense_auto_post.validate_settings(ctx[0], org_id, data.effective_from, data.document_posting)
@@ -2037,7 +2040,7 @@ async def accounting_shipment_source_valuation(
     try:
         cost_basis = await shipment_source_cost.calculate(
             session, org_id, receipt, facts["allocations"], getattr(core.services, "procurement_source", None),
-            allow_fifo=invoice["currency"] == "BYN", preview_weighted_average=invoice["currency"] == "BYN",
+            allow_fifo=invoice["currency"] == "BYN", weighted_average="preview" if invoice["currency"] == "BYN" else None,
         )
     except shipment_source_cost.CostBasisBlocked as exc:
         cost_basis = {"status": "blocked", "code": str(exc)}

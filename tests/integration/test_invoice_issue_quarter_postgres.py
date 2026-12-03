@@ -203,7 +203,7 @@ async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipmen
     assert report["act_id"] == issued.json()["act_id"]
     cost = report["cost_basis"]
     assert (cost["status"], cost["code"], cost["method"], cost["total_byn"]) == (
-        "preview", "weighted_average_posting_unavailable", "weighted_average", "60.00",
+        "preview", "weighted_average_preview", "weighted_average", "60.00",
     )
     pool, = cost["pools"]
     assert (pool["pool_quantity"], pool["pool_value_byn"], pool["quantity"]) == ("20.000000", "300.00", "4.000000")
@@ -245,7 +245,19 @@ async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipmen
 
 
 @pytest.mark.asyncio
-async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(issuance_pg):  # noqa: F811
+@pytest.mark.parametrize("method, cogs, gross_profit", [
+    ("specific", "80.00", "360.00"),
+    ("weighted_average", "60.00", "380.00"),
+])
+async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(issuance_pg, method, cogs, gross_profit):  # noqa: F811
+    import runpy
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.exc import DBAPIError
+
+    from modules.sales.accounting_ownership import DealOwnership
+    from modules.sales.client_document_register import DealClientBinding, preview_snapshot
     from tests.integration._invoice_issue_quarter import (
         _accepted_origin,
         _actor,
@@ -342,7 +354,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert saved_package.status_code == 200, saved_package.text
     assert package["invoice_number"] in saved_package.text and package["contract_number"] in saved_package.text
     await seed_shipment_accounts(factory, org)
-    policy = await _q3_policy(api, factory, org, auto_shipments=True, buyer_receipts=True)
+    policy = await _q3_policy(api, factory, org, auto_shipments=True, buyer_receipts=True, inventory_method=method)
     from modules.accounting.models import Account
 
     bank_provider = "synthetic-q3-buyer-bank"
@@ -374,7 +386,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     trusted_policy = await api.post(f"/accounting/organizations/{org}/policies", json=approved_policy)
     assert trusted_policy.status_code == 201, trusted_policy.text
     policy = trusted_policy.json()["id"]
-    await _post_receipt_lot_costs(api, factory, org, policy, [first, second], on=arrival)
+    posted_lots = await _post_receipt_lot_costs(api, factory, org, policy, [first, second], on=arrival)
 
     endpoint, shipment = await _one_native_partial(api, second)
     assert shipment["lines"][0]["origin_slices"] == [_slice(origin, "4.00")]
@@ -558,6 +570,16 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
             {"line_no": 1, "net_byn": "440.00", "vat_byn": "88.00", "gross_byn": "528.00"},
         ]
         lines = (await session.scalars(select(Line).where(Line.entry_id == saved.anchor_entry_id))).all()
+        inventory_credit, = [line for line in lines if line.account_code == "41.2" and line.side == "credit"]
+        assert inventory_credit.dimensions["lot"] == posted_lots[origin["receipt_line_id"]]
+        assert (inventory_credit.quantity, inventory_credit.amount) == (Decimal("4"), Decimal(cogs))
+        cost, = saved.snapshot["costs"]
+        assert cost["method"] == method
+        if method == "weighted_average":
+            assert (cost["book_quantity"], cost["book_value_byn"]) == ("20.000000", "300.00")
+            physical_source, = cost["warehouse_sources"]
+            assert physical_source["receipt_line_id"] == origin["receipt_line_id"]
+            assert physical_source["source_movement_id"] == origin["source_movement_id"]
         receivable, = [line for line in lines if line.account_code == "62"]
         assert receivable.dimensions["settlement_document"] == f"sales:document:{second_id}"
         assert receivable.dimensions["contract"] == contract["number"]
@@ -579,7 +601,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert profit.status_code == 200, profit.text
     row, = profit.json()["rows"]
     assert row["entry_id"] == entry_id and row["physical_act_id"] == act.json()["act_id"]
-    assert (row["revenue_net_byn"], row["cogs_byn"], row["gross_profit_byn"]) == ("440.00", "80.00", "360.00")
+    assert (row["revenue_net_byn"], row["cogs_byn"], row["gross_profit_byn"]) == ("440.00", cogs, gross_profit)
 
     from modules.accounting.models import BankImportReceipt
     from modules.sales.invoice_settlements import InvoiceSettlement
@@ -762,7 +784,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert closed.status_code == 201, closed.text
     receipt = closed.json()
     assert receipt["report"]["balance"]["difference"] == "0.00"
-    assert receipt["report"]["pnl"]["profit"] == "360.00"
+    assert receipt["report"]["pnl"]["profit"] == gross_profit
     assert receipt["report"]["cashflow"]["closing"] == "324.00"
 
     async def closing_counts():
@@ -811,7 +833,7 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert (balance_line["side"], balance_line["amount"]) == ("debit", "528.00")
     assert sorted((line["account"], line["category"], line["side"], line["amount"]) for line in sales_lines) == [
         ("90.1", "income", "credit", "528.00"), ("90.2", "income", "debit", "88.00"),
-        ("90.4", "expense", "debit", "80.00"),
+        ("90.4", "expense", "debit", cogs),
     ]
     assert (operating_line["side"], operating_line["amount"], operating_line["cash_activity"]) == (
         "debit", "264.00", "operating",
@@ -857,6 +879,98 @@ async def test_second_invoice_waybill_to_quarter_close_preserves_first_reserve(i
     assert reopened_sheet.status_code == 200, reopened_sheet.text
     assert reopened_sheet.content == before_close_sheet.content
     assert (await api.get(handoff_stock, headers=stock_headers["printer"])).status_code == 409
+
+    migration = runpy.run_path("migrations/versions/0388_weighted_shipment_cost.py")
+
+    def apply_migration(connection, action):
+        with Operations.context(MigrationContext.configure(connection)):
+            migration[action]()
+
+    definition = text("SELECT pg_get_functiondef('accounting.validate_shipment_costs(integer)'::regprocedure)")
+    weighted_validator = text("SELECT to_regprocedure('accounting.validate_weighted_shipment_costs(integer)') IS NOT NULL")
+    async with factory() as session:
+        connection = await session.connection()
+        installed = await session.scalar(definition)
+        assert await session.scalar(weighted_validator)
+        if method == "weighted_average":
+            with pytest.raises(DBAPIError, match="Cannot downgrade weighted-average shipment history"):
+                async with connection.begin_nested():
+                    await connection.run_sync(apply_migration, "downgrade")
+            assert await session.scalar(weighted_validator)
+        else:
+            await connection.run_sync(apply_migration, "downgrade")
+            assert not await session.scalar(weighted_validator)
+            await connection.run_sync(apply_migration, "upgrade")
+        assert await session.scalar(definition) == installed
+
+    if method == "weighted_average":
+        _actor(api, second, "wms")
+        october_day = "2026-10-01"
+        async with factory() as session:
+            october_deal = Deal(number="ERP-OCTOBER", title="Synthetic October shipment",
+                                counterparty="Synthetic buyer", counterparty_id=ids["buyer"])
+            session.add(october_deal)
+            await session.flush()
+            october_deal_id = october_deal.id
+            session.add_all([
+                DealOwnership(deal_id=october_deal_id, organization_id=org, snapshot={},
+                              evidence="Synthetic ownership", actor="issuer"),
+                DealClientBinding(deal_id=october_deal_id, organization_id=org, counterparty_id=ids["buyer"],
+                                  snapshot=await preview_snapshot(session, org, october_deal, ids["buyer"]),
+                                  evidence="Synthetic exact binding", actor="issuer"),
+            ])
+            await session.commit()
+        october_deal_path = f"/sales/deals/{october_deal_id}"
+        october_ids = {**ids, "deal": october_deal_id}
+        october_item = await api.post(october_deal_path + "/items", json={
+            "sku_id": ids["sku"], "qty": "2.00", "request_key": str(uuid4()),
+            "catalog_context": {"organization_id": org, "installation_revision": 1},
+            "catalog_price_selection": {"version_id": price.id, "content_digest": price.content_digest,
+                                        "currency": "BYN", "selected_on": october_day},
+        })
+        assert october_item.status_code == 201, october_item.text
+        october_base = _catalog_body({**first["base"], "document_date": october_day,
+                                      "pricing": [{"item_id": october_item.json()["id"]}]}, price)
+        october_invoice, _ = await invoice_command(api, october_ids, october_base, key="october-shipment-invoice")
+        october_invoice["allocations"] = [{
+            "line_no": 1, "warehouse": origin["warehouse_name"], "qty": "2.00",
+            "origin_slices": [_slice(origin, "2.00")],
+        }]
+        october_issued = await issue_invoice(api, october_ids, october_invoice)
+        assert october_issued.status_code == 201, october_issued.text
+        october_document = october_issued.json()
+        october_id = october_document["document"]["id"]
+        october_world = {**second, "ids": october_ids, "document_id": october_id, "identity": {
+            "expected_version": october_document["document_version"],
+            "expected_content_sha256": october_document["content_sha256"],
+        }}
+        october_contract = await api.post(october_deal_path + "/contract", json={
+            "template_code": "second-invoice", "contract_date": october_day,
+            "contract_invoice": {"document_id": october_id, "version": october_document["document_version"]},
+        })
+        assert october_contract.status_code == 201, october_contract.text
+        october_contract_id = october_contract.json()["id"]
+        october_approved = await api.post(f"/sales/documents/{october_contract_id}/decide", json={"approved": True})
+        assert october_approved.status_code == 200, october_approved.text
+        october_package = await api.post(october_deal_path + "/send-package", json={
+            "invoice_id": october_id, "contract_id": october_contract_id,
+        })
+        assert october_package.status_code == 200 and october_package.json()["invoice_id"] == october_id, october_package.text
+
+        october_endpoint, following_command = await _one_native_partial(api, october_world, "2.00")
+        following_command["operation_date"] = october_day
+        following_act = await api.post(october_endpoint, json=following_command)
+        assert following_act.status_code == 201, following_act.text
+        assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+        async with factory() as session:
+            following = await session.scalar(select(ShipmentAccountingReceipt).where(
+                ShipmentAccountingReceipt.act_digest == following_act.json()["digest"],
+            ))
+            assert following is not None
+            following_cost, = following.snapshot["costs"]
+            assert (following_cost["method"], following_cost["book_quantity"], following_cost["book_value_byn"],
+                    following_cost["issue_cost_byn"]) == ("weighted_average", "16.000000", "240.00", "30.00")
+            assert following_cost["inventory_dimensions"]["lot"] == posted_lots[origin["receipt_line_id"]]
 
 
 @pytest.mark.asyncio

@@ -91,14 +91,17 @@ def command_from_sources(receipt, invoice, value, cost, policy, settings):
     })
 
 
+def _weighted_lot_costs(cost):
+    return {(lot["account"], lot["warehouse"], lot["sku_code"], lot["lot"]): lot["valuation"] for lot in cost["lots"]}
+
+
 async def prepare_weighted_preview(session, org_id, receipt, invoice, value, cost):
     on = date.fromisoformat(receipt["snapshot"]["operation_date"])
     policy, settings = await automatic_shipments.effective_settings(session, org_id, on)
     if policy.id != cost["policy_id"] or policy.inventory_method != "weighted_average":
         raise service.AccountingError("Изменилась учётная политика отгрузки.")
     command = command_from_sources(receipt, invoice, value, cost, policy, settings)
-    lot_costs = {(lot["account"], lot["warehouse"], lot["sku_code"], lot["lot"]): lot["valuation"] for lot in cost["lots"]}
-    return await shipment_preview.prepare(session, org_id, receipt, command, weighted_costs=lot_costs)
+    return await shipment_preview.prepare(session, org_id, receipt, command, weighted_costs=_weighted_lot_costs(cost))
 
 
 async def _post(session, org_id, receipt, services, applicable_policy, *, allow_quantity_credits=None,
@@ -120,12 +123,14 @@ async def _post(session, org_id, receipt, services, applicable_policy, *, allow_
 
         return await confirm(session, org_id, receipt, None, ACTOR, services)
     facts = await services.wms_reservations.accounting_shipment_valuation_facts(session, org_id, receipt)
-    await require_lot_predecessors_posted(session, org_id, receipt, facts["allocations"], services.wms_reservations)
+    if applicable_policy.inventory_method != "weighted_average":
+        await require_lot_predecessors_posted(session, org_id, receipt, facts["allocations"], services.wms_reservations)
     value = shipment_source_valuation.calculate(invoice, snap["lines"], facts["previous_lines"])
     procurement = getattr(services, "procurement_source", None)
     cost = await shipment_source_cost.calculate(session, org_id, receipt, facts["allocations"], procurement,
                                                allow_fifo=True, allow_quantity_credits=allow_quantity_credits,
-                                               allow_quantity_return_credits=allow_quantity_return_credits)
+                                               allow_quantity_return_credits=allow_quantity_return_credits,
+                                               weighted_average="post")
     policy, settings = await automatic_shipments.effective_settings(session, org_id, date.fromisoformat(snap["operation_date"]))
     if cost["policy_id"] != policy.id or policy.id != applicable_policy.id:
         raise ShipmentHeld("accounting_policy_changed")
@@ -134,13 +139,14 @@ async def _post(session, org_id, receipt, services, applicable_policy, *, allow_
         (lot["account"], lot["warehouse"], lot["sku_code"], lot["lot"]): proof
         for lot in cost["lots"] if (proof := lot.get("quantity_origin") or lot.get("return_quantity_origin"))
     }
+    weighted_inputs = {"weighted_costs": _weighted_lot_costs(cost)} if cost.get("method") == "weighted_average" else {}
     plan = await shipment_preview.prepare(
-        session, org_id, receipt, command, procurement=procurement, quantity_origins=quantity_origins,
+        session, org_id, receipt, command, procurement=procurement, quantity_origins=quantity_origins, **weighted_inputs,
     )
     if sorted(x["basis_digest"] for x in cost["lots"]) != sorted(x["basis_digest"] for x in plan["costs"]):
         raise ShipmentHeld("lot_cost_changed")
     return await shipment_commands.confirm(session, org_id, receipt, command, plan["basis_digest"],
-        ACTOR, services.event_bus, procurement=procurement, quantity_origins=quantity_origins)
+        ACTOR, services.event_bus, procurement=procurement, quantity_origins=quantity_origins, **weighted_inputs)
 
 
 async def post_at_confirmed_issue(session, organization_id, receipt, services, *, quantity_return=False):

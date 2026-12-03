@@ -3,6 +3,7 @@
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from typing import Literal
 
 from sqlalchemy import or_, select, text, tuple_
 
@@ -105,7 +106,13 @@ async def physical_lot_cost(session, org_id, request, procurement, *, allow_fifo
             "physical_fifo_history": [row.id for row in rows]}
 
 
-async def _preview_weighted_pools(session, org_id, policy, on, buckets, procurement):
+async def weighted_posting_available(session):
+    return session.get_bind().dialect.name == "postgresql" and bool(await session.scalar(text(
+        "SELECT to_regprocedure('accounting.validate_weighted_shipment_costs(integer)') IS NOT NULL"
+    )))
+
+
+async def _weighted_pool_costs(session, org_id, policy, on, buckets, procurement, *, preview):
     pools = defaultdict(list)
     for (account, warehouse, sku, lot), bucket in sorted(buckets.items()):
         pools[(account, warehouse, sku)].append((lot, bucket))
@@ -130,6 +137,7 @@ async def _preview_weighted_pools(session, org_id, policy, on, buckets, procurem
             lot_previews.append({
                 "account": account, "warehouse": warehouse, "sku_code": sku, "lot": lot,
                 "quantity": layer["quantity"], "cost_byn": layer["amount_byn"], "allocations": bucket["allocations"],
+                "basis_digest": cost["basis_digest"],
                 "valuation": {"account": account, "policy_id": policy.id, "method": "weighted_average",
                               "issue_cost_byn": layer["amount_byn"], "issue_quantity": layer["quantity"],
                               "dimensions": layer["dimensions"], "inventory_dimensions": layer["dimensions"],
@@ -137,7 +145,8 @@ async def _preview_weighted_pools(session, org_id, policy, on, buckets, procurem
                               "warehouse_sources": bucket["allocations"], "acquisition": bucket["acquisition"],
                               "book_quantity": cost["book_quantity"], "book_value_byn": cost["book_value_byn"]},
             })
-    return {"status": "preview", "code": "weighted_average_posting_unavailable", "policy_id": policy.id,
+    return {"status": "preview" if preview else "verified", "policy_id": policy.id,
+            **({"code": "weighted_average_preview"} if preview else {}),
             "method": "weighted_average", "pools": pool_previews, "lots": lot_previews,
             "total_byn": format(sum((Decimal(item["cost_byn"]) for item in pool_previews), Decimal(0)), ".2f")}
 
@@ -167,7 +176,7 @@ async def _require_weighted_pool_predecessors(session, org_id, act, on, buckets)
 
 async def calculate(session, org_id, act, allocations, procurement, *, include_valuation=False, allow_fifo=False,
                     allow_quantity_credits=False, allow_quantity_return_credits=False,
-                    preview_weighted_average=False):
+                    weighted_average: Literal["preview", "post"] | None = None):
     # The same lock is taken by receipt posting, shipment posting and period close.
     await service.lock_organization(session, org_id)
     source = f"wms:physical-shipment:{org_id}:{act['source_key']}"
@@ -188,10 +197,13 @@ async def calculate(session, org_id, act, allocations, procurement, *, include_v
     allowed_methods = {"specific"}
     if allow_fifo:
         allowed_methods.add("fifo")
-    if preview_weighted_average:
+    if weighted_average is not None:
         allowed_methods.add("weighted_average")
     if policy is None or policy.inventory_method not in allowed_methods:
         raise CostBasisBlocked("specific_policy_required")
+    if (policy.inventory_method == "weighted_average" and weighted_average == "post"
+            and not await weighted_posting_available(session)):
+        raise CostBasisBlocked("weighted_average_shipment_schema_required")
 
     purchases, buckets, return_receipts, quantity_returns = {}, {}, {}, {}
     for row in allocations:
@@ -330,7 +342,8 @@ async def calculate(session, org_id, act, allocations, procurement, *, include_v
         if not buckets or quantity_returns:
             raise CostBasisBlocked("weighted_average_origin_unverified")
         await _require_weighted_pool_predecessors(session, org_id, act, on, buckets)
-        return await _preview_weighted_pools(session, org_id, policy, on, buckets, procurement)
+        return await _weighted_pool_costs(session, org_id, policy, on, buckets, procurement,
+                                          preview=weighted_average == "preview")
 
     if quantity_returns and not allow_quantity_return_credits:
         origin, quantity, _ = next(iter(quantity_returns.values()))

@@ -94,7 +94,7 @@ async def verify_saved(session, saved):
 
 
 async def confirm(session, org_id, receipt, data, expected_basis_digest, actor, event_bus=None, *, procurement=None,
-                  quantity_origins=None):
+                  quantity_origins=None, weighted_costs=None):
     """Post a verified act; the authorized caller owns the transaction boundary."""
     await service.lock_organization(session, org_id)
     source = f"wms:physical-shipment:{org_id}:{receipt['source_key']}"
@@ -121,6 +121,7 @@ async def confirm(session, org_id, receipt, data, expected_basis_digest, actor, 
     plan = await shipment_preview.prepare(
         session, org_id, receipt, data, procurement=procurement,
         **({"quantity_origins": quantity_origins} if quantity_origins else {}),
+        **({"weighted_costs": weighted_costs} if weighted_costs is not None else {}),
     )
     if plan["basis_digest"] != expected_basis_digest:
         raise service.AccountingError("Shipment cost basis changed; preview again")
