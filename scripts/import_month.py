@@ -13,6 +13,7 @@
   python scripts/import_month.py load-onec    # Sku + StockItem.price из кэша 1С
   python scripts/import_month.py load-prices  # цены SKU из строк реализаций (кэш)
   python scripts/import_month.py load-reviewed-deals # локальная загрузка с проверкой утверждённых этапов сделок
+  python scripts/import_month.py verify-bitrix-open-scope # сверка состава открытых карточек без БД
   python scripts/import_month.py verify       # счётчики по таблицам
   python scripts/import_month.py reconcile    # агрегированная сверка кэша и БД
   python scripts/import_month.py all
@@ -27,6 +28,11 @@ JSON с деталями расхождений; путь должен быть 
 IMPORT_BITRIX_DEAL_ROUTES_SHA256. JSON формата CRM-FIN-Q3-001-deal-routes-v1
 содержит deal_source_sha256 (bx_deals из манифеста) и routes с полями
 category, source_stage, target_funnel, target_stage для всех пар в срезе.
+Для verify-bitrix-open-scope также нужен абсолютный IMPORT_CACHE_DIR. Абсолютный
+IMPORT_BITRIX_OPEN_SCOPE и IMPORT_BITRIX_OPEN_SCOPE_SHA256 закрепляют JSON
+CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и source
+из prepare_bitrix_open_cutover. IMPORT_BITRIX_OPEN_SCOPE_SINCE — начало окна
+сверки с часовым поясом. Команда проверяет состав, не создавая базу данных.
 
 Идемпотентность load: контрагент — CounterpartyAlias(source, external_ref) + склейка по УНП;
 сделка — Deal.number = "BX-<id>"; звонок — CallLog.call_id; лид — служебный marker в message;
@@ -3402,6 +3408,82 @@ def _require_reviewed_deal_routes(
     if approved != expected:
         raise ValueError("BITRIX_DEAL_ROUTES_APPROVAL_MISMATCH")
     return by_deal
+
+
+def _reviewed_open_card(entity_type, card_id, stage, semantic, category, owner, opened):
+    if (
+        type(entity_type) is not int or entity_type not in (1, 2)
+        or not re.fullmatch(r"[1-9][0-9]*", str(card_id))
+        or not isinstance(stage, str) or not stage or semantic != "P"
+        or entity_type == 1 and category is not None
+        or entity_type == 2 and not re.fullmatch(r"0|[1-9][0-9]*", str(category))
+        or not re.fullmatch(r"0|[1-9][0-9]*", str(owner)) or opened not in ("Y", "N")
+    ):
+        raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+    return (entity_type, str(card_id)), (stage, str(category), str(owner), opened)
+
+
+def verify_bitrix_open_scope() -> dict:
+    """Match a pinned open-card capture with the actual bytes of a candidate cache."""
+    path = Path(os.getenv("IMPORT_BITRIX_OPEN_SCOPE", ""))
+    expected_sha = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", "")
+    since_value = os.getenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", "")
+    if not path.is_absolute() or not _SHA256_HEX_RE.fullmatch(expected_sha) or not since_value:
+        raise ValueError("BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED")
+    try:
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected_sha:
+            raise ValueError("approval checksum")
+        approval = json.loads(content, object_pairs_hook=_json_object_without_duplicate_keys)
+        if set(approval) != {"format", "cache_sha256", "source"} or (
+            approval["format"] != "CRM-FIN-Q3-001-open-card-scope-v1"
+        ):
+            raise ValueError("approval scope")
+        capture = approval["source"]
+        if type(capture["format"]) is not int or capture["format"] != 1 or not isinstance(capture["cards"], list):
+            raise ValueError("capture format")
+        since = datetime.fromisoformat(since_value)
+        observed = datetime.fromisoformat(capture["capturedAt"])
+        if since.utcoffset() is None or observed.utcoffset() is None:
+            raise ValueError("capture timezone")
+    except (OSError, KeyError, TypeError, ValueError):
+        raise ValueError("BITRIX_OPEN_SCOPE_APPROVAL_INVALID") from None
+    if not since <= observed <= datetime.now(timezone.utc):
+        raise ValueError("BITRIX_OPEN_SCOPE_STALE")
+
+    snapshot = _verify_private_cache(_load_cache_dir())
+    groups = {"bx_leads": (1, "STATUS"), "bx_deals": (2, "STAGE")}
+    if snapshot is None or approval["cache_sha256"] != {name: snapshot.entries[name][2] for name in groups}:
+        raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
+
+    expected = {}
+    for card in capture["cards"]:
+        try:
+            row = card["source"]
+            key, values = _reviewed_open_card(
+                card["entityType"], row.get("id"), row.get("stageId"), row.get("stageSemanticId"),
+                row.get("categoryId"), row.get("assignedById"), row.get("opened"),
+            )
+        except (KeyError, AttributeError, TypeError):
+            raise ValueError("BITRIX_OPEN_SCOPE_APPROVAL_INVALID") from None
+        if key in expected:
+            raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+        expected[key] = values
+
+    counts = {}
+    for name, (entity_type, stage_prefix) in groups.items():
+        rows = _load_jsonl(name, snapshot)
+        for row in rows:
+            key, values = _reviewed_open_card(
+                entity_type, row.get("ID"), row.get(f"{stage_prefix}_ID"), row.get(f"{stage_prefix}_SEMANTIC_ID"),
+                row.get("CATEGORY_ID"), row.get("ASSIGNED_BY_ID"), row.get("OPENED"),
+            )
+            if expected.pop(key, None) != values:
+                raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+        counts[name] = len(rows)
+    if expected:
+        raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+    return {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts}
 
 
 def _bitrix_stage_datetime(value: object) -> datetime | None:
@@ -7155,6 +7237,8 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_DEAL_ROUTES_SOURCE_UNVERIFIED", "BITRIX_DEAL_ROUTES_UNSUPPORTED",
         "BITRIX_DEAL_ROUTES_APPROVAL_REQUIRED", "BITRIX_DEAL_ROUTES_APPROVAL_INVALID",
         "BITRIX_DEAL_ROUTES_APPROVAL_MISMATCH", "BITRIX_DEAL_ROUTES_DESTINATION_MISMATCH",
+        "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
+        "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
     }:
         code = str(exc)
     else:
@@ -7182,6 +7266,8 @@ def _run_cli() -> None:
             asyncio.run(load())
         if phase == "load-reviewed-deals":
             asyncio.run(load(reviewed_deals=True))
+        if phase == "verify-bitrix-open-scope":
+            print(json.dumps(verify_bitrix_open_scope(), ensure_ascii=True))
         if phase == "load-onec":
             asyncio.run(load_onec())
         if phase == "load-prices":

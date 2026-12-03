@@ -1,3 +1,6 @@
+import hashlib
+import json
+
 import pytest
 
 from scripts.bitrix_open_cutover import prepare_bitrix_open_cutover, prepare_bitrix_open_tasks
@@ -218,6 +221,91 @@ def test_rejects_mixed_or_duplicate_source_evidence(capture, source, field, muta
     capture[source][field] = mutation(capture[source][field])
     with pytest.raises(ValueError, match=error):
         prepare_bitrix_open_cutover(**capture)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        (None, None),
+        ("stale", "STALE"),
+        ("bad-pin", "APPROVAL_INVALID"),
+        ("resealed-cache", "CACHE_MISMATCH"),
+        ("missing-lead", "CARDS_MISMATCH"),
+        ("extra-lead", "CARDS_MISMATCH"),
+        ("closed-deal", "CARDS_MISMATCH"),
+        ("missing-semantic", "CARDS_MISMATCH"),
+        ("stage-drift", "CARDS_MISMATCH"),
+        ("owner-drift", "CARDS_MISMATCH"),
+        ("duplicate-lead", "CARDS_MISMATCH"),
+    ],
+)
+def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, monkeypatch, tmp_path, capsys, change, code):
+    import sys
+
+    from scripts import import_month as importer
+    from tests.test_import_month import _make_cache, _seal_private_cache_for_test, _write_jsonl
+
+    cache = (tmp_path / "cache").resolve()
+    cache.mkdir()
+    _make_cache(cache)
+    source = prepare_bitrix_open_cutover(**capture)
+    lead = {"ID": "8", "STATUS_ID": "NEW", "STATUS_SEMANTIC_ID": "P", "ASSIGNED_BY_ID": "22",
+            "OPENED": "N", "TITLE": "Synthetic private title"}
+    deal = {"ID": "8", "STAGE_ID": "C21:NEW", "STAGE_SEMANTIC_ID": "P", "CATEGORY_ID": "21",
+            "ASSIGNED_BY_ID": "22", "OPENED": "Y"}
+    leads = [lead]
+    if change == "missing-lead":
+        leads = []
+    elif change == "extra-lead":
+        leads.append({**lead, "ID": "9"})
+    elif change == "duplicate-lead":
+        leads.append(lead)
+    elif change == "closed-deal":
+        deal["STAGE_SEMANTIC_ID"] = "S"
+    elif change == "missing-semantic":
+        deal.pop("STAGE_SEMANTIC_ID")
+    elif change == "stage-drift":
+        deal["STAGE_ID"] = "C21:FOLLOW_UP"
+    elif change == "owner-drift":
+        lead["ASSIGNED_BY_ID"] = "99"
+    _write_jsonl(cache, "bx_leads", leads)
+    _write_jsonl(cache, "bx_deals", [deal])
+    _seal_private_cache_for_test(cache)
+    approval_file = (tmp_path / "open-scope.json").resolve()
+    body = json.dumps({
+        "format": "CRM-FIN-Q3-001-open-card-scope-v1", "source": source,
+        "cache_sha256": {
+            name: hashlib.sha256((cache / f"{name}.jsonl").read_bytes()).hexdigest()
+            for name in ("bx_leads", "bx_deals")
+        },
+    }).encode()
+    approval_file.write_bytes(body)
+    if change == "resealed-cache":
+        _write_jsonl(cache, "bx_leads", [{**lead, "TITLE": "Changed after review"}])
+        _seal_private_cache_for_test(cache)
+    since = "2026-11-30T12:01:00+00:00" if change == "stale" else "2026-11-30T12:00:00+00:00"
+    monkeypatch.setenv("IMPORT_CACHE_DIR", str(cache))
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE", str(approval_file))
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SHA256", "0" * 64 if change == "bad-pin" else hashlib.sha256(body).hexdigest())
+    monkeypatch.setenv("IMPORT_BITRIX_OPEN_SCOPE_SINCE", since)
+    monkeypatch.delenv("AIOS_DATABASE_URL", raising=False)
+    monkeypatch.setattr(importer, "_isolated_database", lambda: pytest.fail("opened database"))
+    monkeypatch.setattr(importer, "extract", lambda: pytest.fail("called source"))
+    monkeypatch.setattr(sys, "argv", ["import_month.py", "verify-bitrix-open-scope"])
+
+    if code:
+        with pytest.raises(SystemExit) as failure:
+            importer._run_cli()
+        assert failure.value.code == 2
+        output = capsys.readouterr()
+        assert output.out == "" and output.err == f"import: failed; code=BITRIX_OPEN_SCOPE_{code}\n"
+    else:
+        importer._run_cli()
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert json.loads(output.out) == {
+            "captured_at_utc": "2026-11-30T12:00:00+00:00", "open_card_counts": {"bx_leads": 1, "bx_deals": 1},
+        }
 
 
 def test_open_task_keeps_bindings_to_each_explicitly_admitted_funnel(capture):
