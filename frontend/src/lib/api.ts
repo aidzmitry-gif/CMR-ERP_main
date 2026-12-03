@@ -1256,7 +1256,7 @@ export function parseDealTransitionSnapshot(raw: unknown, id: string): DealTrans
 }
 
 export type DealTransitionRead =
-  | { status: "found"; snapshot: DealTransitionSnapshot }
+  | { status: "found"; snapshot: DealTransitionSnapshot; winningStage?: string }
   | { status: "forbidden" | "unknown" };
 
 export async function fetchDealTransitionSnapshot(id: string): Promise<DealTransitionRead> {
@@ -1265,10 +1265,12 @@ export async function fetchDealTransitionSnapshot(id: string): Promise<DealTrans
     const res = await fetch(`/api/sales/deals/${id}`, { cache: "no-store" });
     if (res.status === 401 || res.status === 403 || res.status === 404) return { status: "forbidden" };
     if (!res.ok) return { status: "unknown" };
-    const deal = await res.json() as ApiDeal;
+    const deal = await res.json() as ApiDeal & { active_stages?: (SalesStage & { kind: string })[] };
     const snapshot = parseDealTransitionSnapshot(deal, id);
     if (!snapshot) return { status: "unknown" };
-    return { status: "found", snapshot };
+    const winners = Array.isArray(deal.active_stages) ? deal.active_stages.filter((stage) => stage?.kind === "won") : [];
+    const winningStage = winners.length === 1 && typeof winners[0].id === "string" ? winners[0].id : undefined;
+    return { status: "found", snapshot, ...(winningStage ? { winningStage } : {}) };
   } catch {
     return { status: "unknown" };
   }

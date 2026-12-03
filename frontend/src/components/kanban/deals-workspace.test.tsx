@@ -22,28 +22,33 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => mockSearchParams,
   usePathname: () => "/crm/deals",
 }));
-vi.mock("@/lib/api", () => ({
-  createDeal: vi.fn(),
-  getKpis: vi.fn().mockResolvedValue([]),
-  logActivity: vi.fn().mockResolvedValue(true),
-  updateDealStage: vi.fn().mockResolvedValue(true),
-  updateDeal: vi.fn().mockResolvedValue(true),
-  createDealTask: vi.fn().mockResolvedValue(true),
-  fetchChats: vi.fn().mockResolvedValue([]),
-  fetchCalls: vi.fn().mockResolvedValue([]), // цикл 11 — батч «клиент ждёт ответа» (пропущенные звонки)
-  lookupCounterpartyResult: vi.fn().mockResolvedValue({ status: "not_found", message: "По УНП ничего не найдено" }),
-  fetchLossReasons: vi.fn().mockResolvedValue([]),
-  fetchPlans: vi.fn().mockResolvedValue([]),
-  fetchLeadManagers: vi.fn().mockResolvedValue([]),
-  fetchDocuments: vi.fn().mockResolvedValue([]), // слайс 6 (C) — батч-статус счёта колонки «Счёт»
-  fetchContacts: vi.fn().mockResolvedValue([]), // ChannelButtons (drawer-preview) — FIX-R2 открывает drawer
-  fetchDealItems: vi.fn().mockResolvedValue([]), // слайс 9 — скидочный гейт (drawer-preview)
-  requestApproval: vi.fn(),
-  fetchApprovals: vi.fn().mockResolvedValue([]), // цикл 14 — батч статуса одобрения РОП
-  fetchLastOrder: vi.fn().mockResolvedValue([]), // цикл 14 — «Повторить заказ» (drawer-preview)
-  addDealItem: vi.fn().mockResolvedValue(true),
-  createPriceQuote: vi.fn().mockResolvedValue(true),
-}));
+vi.mock("@/lib/api", async (importOriginal) => {
+  const { fetchDealTransitionSnapshot, parseDealTransitionSnapshot } = await importOriginal<typeof import("@/lib/api")>();
+  return {
+    fetchDealTransitionSnapshot,
+    parseDealTransitionSnapshot,
+    createDeal: vi.fn(),
+    getKpis: vi.fn().mockResolvedValue([]),
+    logActivity: vi.fn().mockResolvedValue(true),
+    updateDealStage: vi.fn().mockResolvedValue(true),
+    updateDeal: vi.fn().mockResolvedValue(true),
+    createDealTask: vi.fn().mockResolvedValue(true),
+    fetchChats: vi.fn().mockResolvedValue([]),
+    fetchCalls: vi.fn().mockResolvedValue([]), // цикл 11 — батч «клиент ждёт ответа» (пропущенные звонки)
+    lookupCounterpartyResult: vi.fn().mockResolvedValue({ status: "not_found", message: "По УНП ничего не найдено" }),
+    fetchLossReasons: vi.fn().mockResolvedValue([]),
+    fetchPlans: vi.fn().mockResolvedValue([]),
+    fetchLeadManagers: vi.fn().mockResolvedValue([]),
+    fetchDocuments: vi.fn().mockResolvedValue([]), // слайс 6 (C) — батч-статус счёта колонки «Счёт»
+    fetchContacts: vi.fn().mockResolvedValue([]), // ChannelButtons (drawer-preview) — FIX-R2 открывает drawer
+    fetchDealItems: vi.fn().mockResolvedValue([]), // слайс 9 — скидочный гейт (drawer-preview)
+    requestApproval: vi.fn(),
+    fetchApprovals: vi.fn().mockResolvedValue([]), // цикл 14 — батч статуса одобрения РОП
+    fetchLastOrder: vi.fn().mockResolvedValue([]), // цикл 14 — «Повторить заказ» (drawer-preview)
+    addDealItem: vi.fn().mockResolvedValue(true),
+    createPriceQuote: vi.fn().mockResolvedValue(true),
+  };
+});
 const lossMocks = vi.hoisted(() => ({ gate: vi.fn(), stage: "lost" }));
 vi.mock("@/lib/deal-loss-api", () => ({ lossGate: lossMocks.gate }));
 vi.mock("@/components/kanban/lose-deal-modal", () => ({ LoseDealModal: ({ dealId, onPending, onFinalized }: {
@@ -94,6 +99,14 @@ import { nextStepPreset } from "@/lib/sales-stages";
 import type { Stage } from "@/lib/types";
 
 const mock = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+const authGeneration = "123e4567-e89b-42d3-a456-426614174000";
+const dealUrl = "/api/sales/deals/1";
+
+function dealStageResponse(stage: string, funnel = "new_clients", activeStages?: { id: string; kind: string }[]) {
+  return new Response(JSON.stringify({
+    id: 1, funnel, stage, next_step: "Срок согласован", next_step_at: null, active_stages: activeStages,
+  }));
+}
 
 /** Цикл 16: won-переход зовёт канонический `POST /win` через сырой `fetch` (winDeal в
  *  deals-workspace.tsx — НЕ через api.ts, поэтому не покрыт моком `@/lib/api` выше). Стаб
@@ -278,7 +291,7 @@ describe("DealsWorkspace (канбан)", () => {
     expect(within(screen.getByTestId("stage-column-won")).queryByText("ООО Доска")).toBeNull();
   });
 
-  it("false от /win (сеть/500, не 409) — откатывает карточку в исходную стадию и показывает ошибку (фикс адверсарной верификации)", async () => {
+  it("500 от /win без подтверждённого сеанса оставляет стадию прежней и показывает неопределённый результат", async () => {
     const fetchMock = stubWinFetch(500);
     render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
     fireEvent.click(screen.getByTestId("dnd-start"));
@@ -289,7 +302,140 @@ describe("DealsWorkspace (канбан)", () => {
       expect(within(screen.getByTestId("stage-column-new")).getByText("ООО Доска")).toBeInTheDocument(),
     );
     expect(within(screen.getByTestId("stage-column-won")).queryByText("ООО Доска")).toBeNull();
-    expect(screen.getByText(/Не удалось закрыть сделку как выигранную/)).toBeInTheDocument();
+    expect(await screen.findByText(/Результат закрытия пока не подтверждён/)).toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([url]) => url === dealUrl)).toBe(false);
+  });
+
+  it.each([false, true])("после потери ответа на закрытие перечитывает сделку без повторной записи (доска юрлица %s)", async (configured) => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    const winUrl = `${dealUrl}/${configured ? "win-stage" : "win"}`;
+    let committed = false;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === winUrl && init?.method === "POST") {
+        committed = true;
+        throw new TypeError("Connection lost after the write");
+      }
+      if (url === dealUrl) return dealStageResponse(committed ? "won" : "new");
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} organizationColumns={configured} />);
+    fireEvent.click(screen.getByTestId("dnd-end"));
+    const won = within(screen.getByTestId("stage-column-won"));
+    await won.findByText("ООО Доска");
+    expect(won.getByText("Срок согласован")).toBeInTheDocument();
+    const writes = fetchMock.mock.calls.filter(([url, init]) => url === winUrl && init?.method === "POST");
+    expect(writes).toHaveLength(1);
+    if (configured) expect(JSON.parse(String(writes[0][1]?.body))).toEqual({
+      expected_funnel: "new_clients", expected_stage: "new", target_stage: "won",
+    });
+    expect(fetchMock.mock.calls.filter(([url]) => url === dealUrl)).toHaveLength(configured ? 2 : 1);
+    expect(api.updateDeal).not.toHaveBeenCalled();
+  });
+
+  it("подтверждает этап кнопки «Выиграна» по справочнику текущей сделки", async () => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    const customStages = stages.map((stage) => stage.id === "won" ? { ...stage, id: "contract_signed" } : stage);
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === `${dealUrl}/win` && init?.method === "POST") throw new TypeError("Connection lost");
+      if (url === dealUrl) return dealStageResponse("contract_signed", "new_clients", [
+        { id: "new", kind: "normal" }, { id: "contract_signed", kind: "won" },
+      ]);
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={customStages} initialKpis={[]} />);
+    fireEvent.click(screen.getByTestId("deal-card-1"));
+    const drawer = await screen.findByRole("dialog", { name: "Превью сделки CRM-1" });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Выиграна" }));
+    await within(screen.getByTestId("stage-column-contract_signed")).findByText("ООО Доска");
+    expect(screen.queryByRole("dialog", { name: "Превью сделки CRM-1" })).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => url === `${dealUrl}/win`)).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => url === dealUrl)).toHaveLength(1);
+  });
+
+  it.each([
+    ["won", "repeat_clients"],
+    ["alternate_won", "new_clients"],
+  ])("не подтверждает закрытие по этапу %s воронки %s, если цель была другой", async (stage, funnel) => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === `${dealUrl}/win`) throw new TypeError("Connection lost");
+      if (url === dealUrl) return dealStageResponse(stage, funnel);
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
+    fireEvent.click(screen.getByTestId("dnd-end"));
+    await screen.findByText(/Результат закрытия пока не подтверждён/);
+    expect(within(screen.getByTestId("stage-column-new")).getByText("ООО Доска")).toBeInTheDocument();
+    expect(within(screen.getByTestId("stage-column-won")).queryByText("ООО Доска")).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => url === `${dealUrl}/win`)).toHaveLength(1);
+  });
+
+  it("не перечитывает результат после явного 409 на доске юрлица", async () => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === `${dealUrl}/win-stage`) return new Response(null, { status: 409 });
+      if (url === dealUrl) return dealStageResponse("new");
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} organizationColumns />);
+    fireEvent.click(screen.getByTestId("dnd-end"));
+    await screen.findByText(/Сделка изменилась во время перехода/);
+    expect(within(screen.getByTestId("stage-column-new")).getByText("ООО Доска")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => url === dealUrl)).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([url]) => url === `${dealUrl}/win-stage`)).toHaveLength(1);
+  });
+
+  it("игнорирует результат чтения, если за время запроса сменился сеанс", async () => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    let resolveRead!: (value: Response) => void;
+    const reading = new Promise<Response>((resolve) => { resolveRead = resolve; });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === `${dealUrl}/win`) throw new TypeError("Connection lost");
+      if (url === dealUrl) return reading;
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
+    fireEvent.click(screen.getByTestId("dnd-end"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(dealUrl, { cache: "no-store" }));
+    document.cookie = "aios_auth_generation=123e4567-e89b-42d3-a456-426614174001; Path=/";
+    await act(async () => resolveRead(dealStageResponse("won")));
+    expect(within(screen.getByTestId("stage-column-new")).getByText("ООО Доска")).toBeInTheDocument();
+    expect(within(screen.getByTestId("stage-column-won")).queryByText("ООО Доска")).toBeNull();
+    expect(screen.queryByText(/Результат закрытия пока не подтверждён/)).toBeNull();
+    expect(fetchMock.mock.calls.filter(([url]) => url === `${dealUrl}/win`)).toHaveLength(1);
+  });
+
+  it("переносит выигранную сделку и сохраняет следующий шаг, изменённый во время чтения", async () => {
+    document.cookie = `aios_auth_generation=${authGeneration}; Path=/`;
+    let resolveRead!: (value: Response) => void;
+    const reading = new Promise<Response>((resolve) => { resolveRead = resolve; });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === `${dealUrl}/win`) throw new TypeError("Connection lost");
+      if (url === dealUrl) return reading;
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<DealsWorkspace initialStages={stages} initialKpis={[]} />);
+    fireEvent.click(screen.getByTestId("dnd-end"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(dealUrl, { cache: "no-store" }));
+
+    fireEvent.click(screen.getByText("+ след. шаг"));
+    const newStep = nextStepPreset("new").label;
+    fireEvent.click(screen.getByText(newStep));
+    fireEvent.click(screen.getByRole("button", { name: "Сегодня" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+    expect(api.updateDeal).toHaveBeenCalledWith("1", expect.objectContaining({ next_step: newStep }));
+
+    await act(async () => resolveRead(dealStageResponse("won")));
+    const won = within(screen.getByTestId("stage-column-won"));
+    expect(won.getByText("ООО Доска")).toBeInTheDocument();
+    expect(won.getByText(newStep)).toBeInTheDocument();
+    expect(won.queryByText("Срок согласован")).toBeNull();
   });
 
   it("drag без цели не сохраняет стадию", () => {
@@ -1075,7 +1221,7 @@ describe("DealsWorkspace (канбан)", () => {
     fireEvent.click(screen.getByTestId("dnd-start"));
     fireEvent.click(screen.getByTestId("dnd-end"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-    expect(await screen.findByText(/Не удалось закрыть сделку как выигранную/)).toBeInTheDocument();
+    expect(await screen.findByText(/Результат закрытия пока не подтверждён/)).toBeInTheDocument();
   });
 
   // --- П1: развернуть/свернуть вторичные метрики скорборда + восстановление из localStorage ---

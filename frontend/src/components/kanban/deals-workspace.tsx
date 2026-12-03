@@ -156,6 +156,7 @@ function autoNextStepPatch(stageId: string): NextStepPatch {
  *  откат карточки после `winDeal → false` выглядел одинаково независимо от того, откуда
  *  пришло действие. */
 const WIN_FAILED_MSG = "Не удалось закрыть сделку как выигранную — попробуйте ещё раз.";
+const WIN_UNCONFIRMED_MSG = "Результат закрытия пока не подтверждён. Обновите доску и проверьте этап сделки.";
 
 const STAGE_FAILED_MSG = "Не удалось изменить стадию сделки. Повторите попытку.";
 const TRANSITION_PENDING_MSG = "Изменение сделки ещё сохраняется. Повторите действие после завершения.";
@@ -168,41 +169,7 @@ async function runTransition<T>(pending: RefObject<Set<string>>, id: string, act
   finally { pending.current.delete(id); }
 }
 
-async function winDeal(dealId: string): Promise<boolean> {
-  try {
-    const res = await fetch(`/api/sales/deals/${dealId}/win`, { method: "POST", cache: "no-store" });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-// Configured boards commit the stage and an optional new step in the same request.
-async function saveBoardStage(
-  dealId: string, source: { stageId: string; funnel: string } | undefined, target: string,
-  options: { configured: boolean; winning: boolean; allowAutomatic: boolean; isCurrent: () => boolean },
-): Promise<boolean | DealTransitionSnapshot> {
-  const { configured, winning, allowAutomatic, isCurrent } = options;
-  if (!configured) return winning ? winDeal(dealId) : updateDealStage(dealId, target);
-  if (!source) return false;
-  const read = await fetchDealTransitionSnapshot(dealId);
-  if (read.status !== "found" || !isCurrent()) return false;
-  const expected = read.snapshot;
-  if (expected.funnel !== source.funnel || expected.stage !== source.stageId) {
-    throw new Error("Стадия сделки изменилась. Обновите доску и проверьте переход.");
-  }
-  if (target === expected.stage) return expected;
-  const preset = nextStepPreset(target);
-  const nextStep = allowAutomatic && !expected.next_step && expected.next_step_at === null
-    ? { text: preset.label, at: minskPresetAt(preset.offsetDays, Date.now()) } : undefined;
-  const body = winning
-    ? { expected_funnel: expected.funnel, expected_stage: expected.stage, target_stage: target }
-    : { stage: target, expected_transition: expected, ...(nextStep && { next_step_if_empty: nextStep }) };
-  const response = await fetch(`/api/sales/deals/${dealId}${winning ? "/win-stage" : ""}`, {
-    method: winning ? "POST" : "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+async function checkStageRejection(response: Response) {
   if (response.status === 409) {
     throw new Error("Сделка изменилась во время перехода. Обновите доску и проверьте стадию и следующий шаг.");
   }
@@ -213,6 +180,81 @@ async function saveBoardStage(
       throw new Error("Укажите следующий шаг и его срок, затем повторите переход.");
     }
   }
+}
+
+async function winDeal(
+  dealId: string,
+  source: { stageId: string; funnel: string } | undefined,
+  target: string | undefined,
+  isCurrent: () => boolean,
+  selectStage = false,
+): Promise<boolean | DealTransitionSnapshot> {
+  const command = selectStage && source && target
+    ? { expected_funnel: source.funnel, expected_stage: source.stageId, target_stage: target }
+    : undefined;
+  if (!isCurrent() || (selectStage && !command)) return false;
+  const generation = captureAuthGeneration();
+  let response: Response | undefined;
+  try {
+    response = await fetch(`/api/sales/deals/${dealId}/${selectStage ? "win-stage" : "win"}`, {
+      method: "POST",
+      cache: "no-store",
+      ...(command && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(command),
+      }),
+    });
+  } catch {
+    // The stage may already be committed when the response is lost.
+  }
+  if (!isCurrent()) return false;
+  if (response?.ok && !selectStage) return true;
+  if (response && !response.ok && response.status < 500) {
+    if (selectStage) await checkStageRejection(response);
+    return false;
+  }
+  if (response?.ok) {
+    const confirmed = parseDealTransitionSnapshot(await response.json().catch(() => null), dealId);
+    if (!isCurrent()) return false;
+    if (confirmed && confirmed.funnel === source?.funnel && confirmed.stage === target) return confirmed;
+  }
+  if (generation && source) {
+    const read = await fetchDealTransitionSnapshot(dealId);
+    if (!isCurrent()) return false;
+    if (read.status === "found" && read.snapshot.funnel === source.funnel
+      && read.snapshot.stage === (target ?? read.winningStage)) return read.snapshot;
+  }
+  throw new Error(WIN_UNCONFIRMED_MSG);
+}
+
+// Configured boards commit the stage and an optional new step in the same request.
+async function saveBoardStage(
+  dealId: string, source: { stageId: string; funnel: string } | undefined, target: string,
+  options: {
+    configured: boolean; winning: boolean; allowAutomatic: boolean;
+    isCurrent: () => boolean; nextStepUnchanged: () => boolean;
+  },
+): Promise<boolean | DealTransitionSnapshot> {
+  const { configured, winning, allowAutomatic, isCurrent, nextStepUnchanged } = options;
+  if (!configured) return winning ? winDeal(dealId, source, target, isCurrent) : updateDealStage(dealId, target);
+  if (!source) return false;
+  const read = await fetchDealTransitionSnapshot(dealId);
+  if (read.status !== "found" || !isCurrent() || !nextStepUnchanged()) return false;
+  const expected = read.snapshot;
+  if (expected.funnel !== source.funnel || expected.stage !== source.stageId) {
+    throw new Error("Стадия сделки изменилась. Обновите доску и проверьте переход.");
+  }
+  if (target === expected.stage) return expected;
+  if (winning) return winDeal(dealId, source, target, isCurrent, true);
+  const preset = nextStepPreset(target);
+  const nextStep = allowAutomatic && !expected.next_step && expected.next_step_at === null
+    ? { text: preset.label, at: minskPresetAt(preset.offsetDays, Date.now()) } : undefined;
+  const response = await fetch(`/api/sales/deals/${dealId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ stage: target, expected_transition: expected, ...(nextStep && { next_step_if_empty: nextStep }) }),
+  });
+  await checkStageRejection(response);
   if (!response.ok) return false;
   const confirmed = parseDealTransitionSnapshot(await response.json().catch(() => null), dealId);
   if (confirmed?.funnel === expected.funnel && confirmed.stage === target) return confirmed;
@@ -718,7 +760,7 @@ function FunnelSection({
         if (!isCurrent() || needsLoss) return false;
         return saveBoardStage(dealId, source && { stageId: source.id, funnel }, targetStage, {
           configured: organizationColumns || funnel === "tenders", winning, allowAutomatic: shouldAutoFill,
-          isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+          isCurrent, nextStepUnchanged: () => nextStepEdits.current.get(dealId) === nextStepEdit,
         });
       });
       if (!isCurrent()) return;
@@ -1099,9 +1141,10 @@ export function DealsWorkspace({
   // A superseded preflight must never dispatch a stage write or roll back newer UI.
   const stageOperations = useRef(new Map<string, number>());
   function beginStageChange(dealId: string) {
+    const generation = captureAuthGeneration();
     const token = (stageOperations.current.get(dealId) ?? 0) + 1;
     stageOperations.current.set(dealId, token);
-    return () => stageOperations.current.get(dealId) === token;
+    return () => stageOperations.current.get(dealId) === token && captureAuthGeneration() === generation;
   }
   useEffect(() => {
     if (previousInitial.current.stages === initialStages && previousInitial.current.combined === initialCombinedStages) return;
@@ -1438,7 +1481,7 @@ export function DealsWorkspace({
         if (!isCurrent() || needsLoss) return false;
         return saveBoardStage(dealId, found ?? undefined, targetStage, {
           configured: organizationColumns || (found?.funnel ?? funnel) === "tenders", winning,
-          allowAutomatic: shouldAutoFill, isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+          allowAutomatic: shouldAutoFill, isCurrent, nextStepUnchanged: () => nextStepEdits.current.get(dealId) === nextStepEdit,
         });
       });
       if (!isCurrent()) return;
@@ -2510,7 +2553,7 @@ export function DealsWorkspace({
             if (!isCurrent() || needsLoss) return false;
             return saveBoardStage(dealId, found ?? undefined, stageId, {
               configured: organizationColumns || (found?.funnel ?? funnel) === "tenders", winning,
-              allowAutomatic: shouldAutoFill, isCurrent: () => isCurrent() && nextStepEdits.current.get(dealId) === nextStepEdit,
+              allowAutomatic: shouldAutoFill, isCurrent, nextStepUnchanged: () => nextStepEdits.current.get(dealId) === nextStepEdit,
             });
           });
           if (!isCurrent()) return;
@@ -2567,12 +2610,14 @@ export function DealsWorkspace({
         onWin={async (dealId) => {
           if (transitions.current.has(dealId)) { setBoardMsg(TRANSITION_PENDING_MSG); return; }
           const isCurrent = beginStageChange(dealId);
+          const found = findDeal(dealId);
+          const nextStepEdit = nextStepEdits.current.get(dealId);
           try {
           let needsLoss = false;
           const ok = await runTransition(transitions, dealId, async () => {
             needsLoss = await lossGate(dealId, "won");
             if (!isCurrent() || needsLoss) return false;
-            return winDeal(dealId);
+            return winDeal(dealId, found ?? undefined, undefined, isCurrent);
           });
           if (!isCurrent()) return;
           if (needsLoss) { openLose(dealId); return; }
@@ -2581,11 +2626,17 @@ export function DealsWorkspace({
             return;
           }
           setPreviewDeal(null);
-          if (!combinedStages) setStages((prev) => {
-            const target = prev.find((s) => s.id.endsWith("won"));
-            return target ? moveDealToStage(prev, dealId, target.id) : prev;
+          const recovered = typeof ok === "object" ? ok : undefined;
+          if (combinedStages || (recovered && !stages.some((stage) => stage.id === recovered.stage))) {
+            router.refresh();
+          } else setStages((prev) => {
+            const target = recovered?.stage ?? prev.find((stage) => stage.id.endsWith("won"))?.id;
+            if (!target) return prev;
+            const updated = moveDealToStage(prev, dealId, target);
+            return recovered && nextStepEdits.current.get(dealId) === nextStepEdit
+              ? patchStages(updated, dealId, fieldsFromConfirmedStage(recovered))
+              : updated;
           });
-          if (combinedStages) router.refresh();
           } catch (error) {
             if (isCurrent()) setBoardMsg(error instanceof Error ? error.message : STAGE_FAILED_MSG);
           }
