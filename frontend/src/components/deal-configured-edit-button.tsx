@@ -3,6 +3,7 @@
 import { Pencil, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { DealFunnelTransfer, type DealTransferSource } from "@/components/deal-funnel-transfer";
 import { DealCardClientPicker } from "@/components/deal-card-client-picker";
 import { fetchCrmStaff, isoInstantMicros, updateDealFieldsIfCurrent, type CrmStaffMember } from "@/lib/api";
 import { captureAuthGeneration } from "@/lib/auth-generation";
@@ -47,6 +48,7 @@ export function DealConfiguredEditButton({
   penaltyRatePct = null,
   penaltyCapPct = null,
   penaltyTerms = "",
+  transferSource,
 }: {
   dealId: string;
   editToken?: string;
@@ -66,9 +68,12 @@ export function DealConfiguredEditButton({
   penaltyRatePct?: number | null;
   penaltyCapPct?: number | null;
   penaltyTerms?: string;
+  transferSource?: DealTransferSource;
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  const [transferSession, setTransferSession] = useState<string | null>(null);
+  const transferring = transferSession !== null;
   const [focusField, setFocusField] = useState<string | null>(null);
   const [prepareTenderStep, setPrepareTenderStep] = useState(false);
   const [requiredForSubmission, setRequiredForSubmission] = useState<string[]>([]);
@@ -117,7 +122,7 @@ export function DealConfiguredEditButton({
   const editTrigger = useRef<HTMLButtonElement>(null);
   const returnTrigger = useRef<HTMLButtonElement | null>(null);
   const onSaved = useRef<(() => void) | undefined>(undefined);
-  const confirmClose = useUnsavedDocumentGuard(open && (unconfirmed !== null || reason !== "" || client !== null || ownerId !== null ||
+  const confirmClose = useUnsavedDocumentGuard(!transferring && open && (unconfirmed !== null || reason !== "" || client !== null || ownerId !== null ||
     Object.keys(customChanges).length > 0 || JSON.stringify(form) !== JSON.stringify(baseline)));
   const required = (id: string) => rules?.required.includes(id) || requiredForSubmission.includes(id);
   const completingSubmissionFields = requiredForSubmission.length > 0;
@@ -224,6 +229,7 @@ export function DealConfiguredEditButton({
 
   function closeEditor() {
     setOpen(false);
+    setTransferSession(null);
     setPrepareTenderStep(false);
     setRequiredForSubmission([]);
     const trigger = returnTrigger.current;
@@ -390,9 +396,14 @@ export function DealConfiguredEditButton({
       )}
       {open && canEdit && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          onClick={close}
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${transferring ? "p-3" : "p-4"}`}
+          onClick={transferring ? undefined : close}
         >
+          {transferring && transferSource ? <DealFunnelTransfer dealId={dealId} source={transferSource}
+            session={transferSession} onClose={closeEditor} onTaskSaved={() => {
+              window.dispatchEvent(new CustomEvent(DEAL_NEXT_STEP_SAVED, { detail: { dealId: Number(dealId) } }));
+              router.refresh();
+            }} onTransferred={finishSaved} /> : (
           <div
             ref={dialogRef}
             onClick={(e) => e.stopPropagation()}
@@ -406,6 +417,19 @@ export function DealConfiguredEditButton({
                 <X size={20} />
               </button>
             </div>
+            {transferSource && editToken && !prepareTenderStep && <button type="button"
+              disabled={saving || unconfirmed !== null}
+              onClick={() => {
+                if (!confirmClose()) return;
+                if (!editingSession.current || captureAuthGeneration() !== editingSession.current) {
+                  setError("Сеанс изменился. Откройте форму заново.");
+                  return;
+                }
+                setTransferSession(editingSession.current);
+              }}
+              className="mb-3 self-start text-left text-sm font-semibold text-accent-ink underline disabled:opacity-50">
+              Перевести в другую воронку
+            </button>}
             <div className="min-h-0 overflow-y-auto pr-1" data-deal-edit-scroll>
               <fieldset disabled={saving || unconfirmed !== null} className="min-w-0 space-y-3">
                 {missingClient && <DealCardClientPicker initialName={company} selected={client} disabled={saving}
@@ -613,6 +637,7 @@ export function DealConfiguredEditButton({
               </button>
             </div>
           </div>
+          )}
         </div>
       )}
     </>

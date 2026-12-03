@@ -179,6 +179,7 @@ export interface DealDetail {
     idx: number;
     id: string;
     title: string;
+    kind?: "normal" | "won" | "cond_lost" | "lost";
     color?: string;
     daysInStage?: number;
     isStale?: boolean;

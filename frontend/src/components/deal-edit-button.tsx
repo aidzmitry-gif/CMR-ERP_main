@@ -3,7 +3,10 @@
 import { Pencil, X } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
+import { DealFunnelTransfer, type DealTransferSource } from "@/components/deal-funnel-transfer";
 import { updateDealFieldsIfCurrent } from "@/lib/api";
+import { captureAuthGeneration } from "@/lib/auth-generation";
+import { DEAL_NEXT_STEP_SAVED } from "@/lib/board";
 import { useUnsavedDocumentGuard } from "@/lib/use-unsaved-document-guard";
 
 const INPUT = "w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink outline-none focus:border-accent";
@@ -19,6 +22,7 @@ export function DealEditButton({
   penaltyRatePct = null,
   penaltyCapPct = null,
   penaltyTerms = "",
+  transferSource,
 }: {
   dealId: string;
   editToken?: string;
@@ -30,9 +34,12 @@ export function DealEditButton({
   penaltyRatePct?: number | null;
   penaltyCapPct?: number | null;
   penaltyTerms?: string;
+  transferSource?: DealTransferSource;
 }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
+  const [transferSession, setTransferSession] = useState<string | null>(null);
+  const transferring = transferSession !== null;
   const initial = {
     title,
     amount,
@@ -48,9 +55,11 @@ export function DealEditButton({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const submitting = useRef(false);
-  const confirmClose = useUnsavedDocumentGuard(open && JSON.stringify(form) !== JSON.stringify(baseline));
+  const editingSession = useRef<string | null>(null);
+  const confirmClose = useUnsavedDocumentGuard(!transferring && open && JSON.stringify(form) !== JSON.stringify(baseline));
 
   function edit() {
+    editingSession.current = captureAuthGeneration();
     setForm(initial);
     setBaseline(initial);
     setError("");
@@ -58,7 +67,18 @@ export function DealEditButton({
   }
 
   function close() {
-    if (!submitting.current && confirmClose()) setOpen(false);
+    if (!submitting.current && confirmClose()) closeEditor();
+  }
+
+  function closeEditor() {
+    setOpen(false);
+    setTransferSession(null);
+    editingSession.current = null;
+  }
+
+  function finishSaved() {
+    closeEditor();
+    router.refresh();
   }
 
   async function save() {
@@ -102,9 +122,14 @@ export function DealEditButton({
       </button>
       {open && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          onClick={close}
+          className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${transferring ? "p-3" : "p-4"}`}
+          onClick={transferring ? undefined : close}
         >
+          {transferring && transferSource ? <DealFunnelTransfer dealId={dealId} source={transferSource}
+            session={transferSession} onClose={closeEditor} onTaskSaved={() => {
+              window.dispatchEvent(new CustomEvent(DEAL_NEXT_STEP_SAVED, { detail: { dealId: Number(dealId) } }));
+              router.refresh();
+            }} onTransferred={finishSaved} /> : (
           <div
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md rounded-2xl bg-surface p-5 shadow-pop"
@@ -115,6 +140,18 @@ export function DealEditButton({
                 <X size={20} />
               </button>
             </div>
+            {transferSource && editToken && <button type="button" disabled={saving}
+              onClick={() => {
+                if (!confirmClose()) return;
+                if (!editingSession.current || captureAuthGeneration() !== editingSession.current) {
+                  setError("Сеанс изменился. Откройте форму заново.");
+                  return;
+                }
+                setTransferSession(editingSession.current);
+              }}
+              className="mb-3 self-start text-left text-sm font-semibold text-accent-ink underline disabled:opacity-50">
+              Перевести в другую воронку
+            </button>}
             <div className="space-y-3">
               <label className="block">
                 <span className="mb-1 block text-xs font-medium text-muted">Описание</span>
@@ -229,6 +266,7 @@ export function DealEditButton({
               </button>
             </div>
           </div>
+          )}
         </div>
       )}
     </>

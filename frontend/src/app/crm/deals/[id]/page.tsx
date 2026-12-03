@@ -113,6 +113,9 @@ export default async function DealDetailPage({ params, searchParams }: { params:
     shipDeadline: d.shipDeadline ?? "", penaltyRatePct: d.penaltyRatePct ?? null,
     penaltyCapPct: d.penaltyCapPct ?? null, penaltyTerms: d.penaltyTerms ?? "",
   };
+  const transferSource = d.funnelCode && d.stage?.kind === "normal"
+    ? { number: d.number, funnel: d.funnelCode, stage: d.stage.id, stageTitle: d.stage.title }
+    : undefined;
 
   return (
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
@@ -198,8 +201,9 @@ export default async function DealDetailPage({ params, searchParams }: { params:
                   expectedCloseDate={d.expectedCloseDate}
                   probability={d.probability}
                   priority={d.cardRules.problems.some(problem => problem.field_id === "priority") ? "" : d.priority}
+                  transferSource={transferSource}
                 />
-              ) : <DealEditButton {...editor} editToken={d.editToken} />}
+              ) : <DealEditButton {...editor} editToken={d.editToken} transferSource={transferSource} />}
               <DealFieldHistory dealId={id} />
             </div>
           </div>

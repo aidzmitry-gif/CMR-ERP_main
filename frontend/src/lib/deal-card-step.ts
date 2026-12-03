@@ -32,6 +32,13 @@ export type DealCardStepScope = {
   installation_revision: number;
 };
 
+export type DealFunnelStepTarget = {
+  target_funnel: string;
+  target_stage: string;
+  target_stage_id: number;
+  target_card_rule_version: number;
+};
+
 export type DealCardStepAttempt = {
   path: string;
   key: string;
@@ -143,6 +150,7 @@ export async function saveDealCardStep(input: {
   reason: string;
   fields?: DealCardStepFields;
   prepareTenderSubmission?: boolean;
+  prepareFunnelTransition?: DealFunnelStepTarget;
   session: string | null;
 }): Promise<DealCardStepSave<DealCardStepReplay>> {
   const { scope } = input;
@@ -170,6 +178,7 @@ export async function saveDealCardStep(input: {
     next_step: input.nextStep, next_step_at: canonicalUtc(input.dueAt), reason: input.reason || null,
     owner_id: input.ownerId, counterparty_id: input.counterpartyId, fields,
     ...(input.prepareTenderSubmission ? { prepare_tender_submission: true } : {}),
+    ...(input.prepareFunnelTransition ? { prepare_funnel_transition: input.prepareFunnelTransition } : {}),
   };
   const commandHash = await sha256Hex({ deal_id: context.deal_id, ...body });
   if (captureAuthGeneration() !== input.session) throw new Error("Сеанс изменился. Откройте форму заново.");

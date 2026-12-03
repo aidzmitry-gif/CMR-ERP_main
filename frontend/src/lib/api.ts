@@ -359,16 +359,18 @@ export async function deleteStage(code: string): Promise<{ ok: boolean; detail?:
 function dealStage(
   stageId: string,
   stageChangedAt?: string | null,
-  metadata?: SalesStage | null,
+  metadata?: (SalesStage & { kind?: "normal" | "won" | "cond_lost" | "lost" }) | null,
   stages?: SalesStage[],
 ): DealDetail["stage"] {
   const s = metadata === undefined ? STAGE_BY_ID[stageId] : metadata;
   if (!s || s.id !== stageId) return undefined;
   const days = daysInStage(stageChangedAt ?? undefined, Date.now());
+  const kind = metadata?.kind;
   return {
     idx: stages ? stages.findIndex((stage) => stage.id === stageId) : progressionIndex(stageId),
     id: stageId,
     title: s.title,
+    ...(kind === "normal" || kind === "won" || kind === "cond_lost" || kind === "lost" ? { kind } : {}),
     ...(metadata ? { color: s.color } : {}),
     daysInStage: days ?? undefined,
     isStale: days != null && days >= STUCK_DAYS && !TERMINAL_STAGES.has(stageId),
@@ -391,7 +393,7 @@ export async function fetchDealDetail(
     const d = (await res.json()) as ApiDeal & {
       funnel?: string;
       stage_entered_at?: string | null;
-      stage_info?: SalesStage | null;
+      stage_info?: (SalesStage & { kind?: "normal" | "won" | "cond_lost" | "lost" }) | null;
       active_stages?: (SalesStage & { kind: "normal" | "won" | "cond_lost" | "lost" })[];
       card_rules?: DealDetail["cardRules"];
       card_edit_token?: string;
