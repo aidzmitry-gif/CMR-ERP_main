@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
+from pydantic import ValidationError
 from sqlalchemy import inspect, or_, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from starlette.concurrency import run_in_threadpool
@@ -2044,6 +2045,14 @@ async def accounting_shipment_source_valuation(
             cost_basis["zero_cost_lot"] = exc.zero_cost_lot
     except (ValueError, HTTPException):
         cost_basis = {"status": "blocked", "code": "book_cost_not_verified"}
+    if (cost_basis.get("method") == "weighted_average" and invoice["collectible"]
+            and invoice["transaction_basis"]["status"] == "verified"):
+        from modules.accounting.shipment_auto_post import prepare_weighted_preview
+
+        try:
+            cost_basis["posting_plan"] = await prepare_weighted_preview(session, org_id, receipt, invoice, valuation, cost_basis)
+        except (service.AccountingError, ValidationError):
+            cost_basis["posting_plan_code"] = "weighted_average_posting_plan_unverified"
     response.headers["Cache-Control"] = "private, no-store"
     return {
         "algorithm": "frozen_invoice_cumulative_gross_v1",

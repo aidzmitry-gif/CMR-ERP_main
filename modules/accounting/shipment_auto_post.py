@@ -60,7 +60,7 @@ async def require_predecessors_posted(session, org_id, previous):
             raise ShipmentHeld("earlier_shipment_pending", predecessor_source=source, predecessor_act_id=act["act_id"])
 
 
-def _command(receipt, invoice, value, cost, policy, settings):
+def command_from_sources(receipt, invoice, value, cost, policy, settings):
     transaction = invoice["transaction_basis"]
     snap = receipt["snapshot"]
     allocation_totals = defaultdict(Decimal)
@@ -91,6 +91,16 @@ def _command(receipt, invoice, value, cost, policy, settings):
     })
 
 
+async def prepare_weighted_preview(session, org_id, receipt, invoice, value, cost):
+    on = date.fromisoformat(receipt["snapshot"]["operation_date"])
+    policy, settings = await automatic_shipments.effective_settings(session, org_id, on)
+    if policy.id != cost["policy_id"] or policy.inventory_method != "weighted_average":
+        raise service.AccountingError("Изменилась учётная политика отгрузки.")
+    command = command_from_sources(receipt, invoice, value, cost, policy, settings)
+    lot_costs = {(lot["account"], lot["warehouse"], lot["sku_code"], lot["lot"]): lot["valuation"] for lot in cost["lots"]}
+    return await shipment_preview.prepare(session, org_id, receipt, command, weighted_costs=lot_costs)
+
+
 async def _post(session, org_id, receipt, services, applicable_policy, *, allow_quantity_credits=None,
                 allow_quantity_return_credits=False):
     snap = receipt["snapshot"]
@@ -119,7 +129,7 @@ async def _post(session, org_id, receipt, services, applicable_policy, *, allow_
     policy, settings = await automatic_shipments.effective_settings(session, org_id, date.fromisoformat(snap["operation_date"]))
     if cost["policy_id"] != policy.id or policy.id != applicable_policy.id:
         raise ShipmentHeld("accounting_policy_changed")
-    command = _command(receipt, invoice, value, cost, policy, settings)
+    command = command_from_sources(receipt, invoice, value, cost, policy, settings)
     quantity_origins = {
         (lot["account"], lot["warehouse"], lot["sku_code"], lot["lot"]): proof
         for lot in cost["lots"] if (proof := lot.get("quantity_origin") or lot.get("return_quantity_origin"))

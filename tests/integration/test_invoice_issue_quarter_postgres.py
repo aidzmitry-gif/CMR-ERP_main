@@ -127,7 +127,8 @@ async def test_mixed_warehouse_reconciliation_is_read_only_after_issue(issuance_
 
 
 @pytest.mark.asyncio
-async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipment_lot(issuance_pg):  # noqa: F811
+async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipment_lot(issuance_pg, monkeypatch):  # noqa: F811
+    from modules.accounting.schemas import LineInput
     from tests.integration._invoice_issue_quarter import (
         _accepted_origin,
         _one_native_partial,
@@ -137,10 +138,18 @@ async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipmen
         _world,
         seed_shipment_accounts,
     )
+    from tests.test_invoice_issuance import seed as seed_invoice
 
     api, factory = issuance_pg
     early_date, late_date = date(2026, 9, 1), date(2026, 9, 2)
-    later = await _world(api, factory, mode="wms", arrival_date=late_date.isoformat(), purchase_net_amount="200.00")
+    valid_until = (datetime.now(ZoneInfo("Europe/Minsk")).date() + timedelta(days=2)).isoformat()
+
+    async def seed_valid_invoice(*args, **kwargs):
+        seeded_ids, base = await seed_invoice(*args, **kwargs)
+        return seeded_ids, {**base, "valid_until": valid_until}
+
+    later = await _world(api, factory, mode="wms", arrival_date=late_date.isoformat(), purchase_net_amount="200.00",
+                         seed_sale=seed_valid_invoice)
     ids = later["ids"]
     org = ids["org"]
     async with factory() as session:
@@ -156,6 +165,21 @@ async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipmen
     earlier_lot = early_lots[earlier_origin["receipt_line_id"]]
     later_lot = late_lots[later["origin"]["receipt_line_id"]]
     assert earlier_lot != later_lot
+
+    deal = ids["deal"]
+    async with factory.begin() as session:
+        (await session.get(Deal, deal)).counterparty_id = ids["buyer"]
+        session.add(ContractTemplate(code="weighted-shipment", name="Synthetic weighted shipment contract",
+                                     body="<p>{{number}}</p><p>{{items}}</p><p>{{total}}</p>"))
+    contract = await api.post(f"/sales/deals/{deal}/contract", json={
+        "template_code": "weighted-shipment", "contract_date": early_date.isoformat(),
+        "contract_invoice": {"document_id": later["document_id"], "version": later["identity"]["expected_version"]},
+    })
+    assert contract.status_code == 201, contract.text
+    approved = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    package = await api.post(f"/sales/deals/{deal}/send-package")
+    assert package.status_code == 200 and package.json()["invoice_id"] == later["document_id"], package.text
 
     endpoint, command = await _one_native_partial(api, later, "4.00")
     command["operation_date"] = "2026-09-03"
@@ -185,8 +209,29 @@ async def test_weighted_average_valuation_uses_pool_cost_and_keeps_later_shipmen
     assert (pool["pool_quantity"], pool["pool_value_byn"], pool["quantity"]) == ("20.000000", "300.00", "4.000000")
     lot, = pool["lots"]
     assert (lot["lot"], lot["quantity"], lot["amount_byn"]) == (later_lot, "4", "60.00")
+    plan = cost["posting_plan"]
+    assert plan["posted"] is False and plan["confirmation_available"] is False
+    evidence, = plan["costs"]
+    assert evidence["inventory_layers"] == [lot]
+    assert evidence["warehouse_sources"][0]["receipt_line_id"] == later["origin"]["receipt_line_id"]
+    assert plan["mapping"][0]["cost_byn"] == "60.00"
+    entries = [line for page in plan["postings"] for line in page["posting"]["lines"]]
+    credit, = [line for line in entries if line["account"] == "41.2" and line["side"] == "credit"]
+    expense, = [line for line in entries if line["account"] == "90.4" and line["side"] == "debit"]
+    assert (Decimal(credit["quantity"]), credit["dimensions"]["lot"]) == (Decimal("4"), later_lot)
+    assert Decimal(credit["amount"]) == Decimal(expense["amount"]) == Decimal("60.00")
     assert (await api.get(url)).json() == report
     assert await ledger_state() == before and before[1] == 0
+
+    async def invalid_ledger_analytics(*args):
+        LineInput(account="62", side="debit", amount="1", dimensions={"counterparty": "А" * 201})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shipment_auto_post, "prepare_weighted_preview", invalid_ledger_analytics)
+        unavailable = await api.get(url)
+    assert unavailable.status_code == 200 and unavailable.json()["cost_basis"]["total_byn"] == "60.00"
+    assert unavailable.json()["cost_basis"]["posting_plan_code"] == "weighted_average_posting_plan_unverified"
+    assert "posting_plan" not in unavailable.json()["cost_basis"]
 
     earlier_endpoint, earlier_command = await _one_native_partial(api, later, "1.00")
     earlier_command["operation_date"] = late_date.isoformat()

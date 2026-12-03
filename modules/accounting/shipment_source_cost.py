@@ -81,6 +81,8 @@ async def _acquisition(session, org_id, receipt_id, version, procurement):
 async def physical_lot_cost(session, org_id, request, procurement, *, allow_fifo):
     cost = await inventory_cost.preview_issue(session, org_id, request, procurement=procurement,
                                              source_allocations=allow_fifo)
+    if cost["method"] == "weighted_average":
+        raise service.AccountingError("Среднюю стоимость отгрузки нужно рассчитывать по фактическим партиям акта.")
     if cost["method"] != "fifo" or not allow_fifo:
         return cost
     from modules.accounting.late_cost_receipts import physical_fifo_available
@@ -107,7 +109,7 @@ async def _preview_weighted_pools(session, org_id, policy, on, buckets, procurem
     pools = defaultdict(list)
     for (account, warehouse, sku, lot), bucket in sorted(buckets.items()):
         pools[(account, warehouse, sku)].append((lot, bucket))
-    pool_previews = []
+    pool_previews, lot_previews = [], []
     for (account, warehouse, sku), lots in pools.items():
         origins = {(bucket["entry_id"], bucket["line_id"]): bucket["quantity"] for _, bucket in lots}
         if len(origins) != len(lots):
@@ -122,8 +124,21 @@ async def _preview_weighted_pools(session, org_id, policy, on, buckets, procurem
                               "pool_quantity": cost["book_quantity"], "pool_value_byn": cost["book_value_byn"],
                               "quantity": cost["issue_quantity"], "cost_byn": cost["issue_cost_byn"],
                               "basis_digest": cost["basis_digest"], "lots": cost["inventory_layers"]})
+        by_origin = {(layer["source_entry_id"], layer["source_line_id"]): layer for layer in cost["inventory_layers"]}
+        for lot, bucket in lots:
+            layer = by_origin[(bucket["entry_id"], bucket["line_id"])]
+            lot_previews.append({
+                "account": account, "warehouse": warehouse, "sku_code": sku, "lot": lot,
+                "quantity": layer["quantity"], "cost_byn": layer["amount_byn"], "allocations": bucket["allocations"],
+                "valuation": {"account": account, "policy_id": policy.id, "method": "weighted_average",
+                              "issue_cost_byn": layer["amount_byn"], "issue_quantity": layer["quantity"],
+                              "dimensions": layer["dimensions"], "inventory_dimensions": layer["dimensions"],
+                              "basis_digest": cost["basis_digest"], "inventory_layers": [layer],
+                              "warehouse_sources": bucket["allocations"], "acquisition": bucket["acquisition"],
+                              "book_quantity": cost["book_quantity"], "book_value_byn": cost["book_value_byn"]},
+            })
     return {"status": "preview", "code": "weighted_average_posting_unavailable", "policy_id": policy.id,
-            "method": "weighted_average", "pools": pool_previews,
+            "method": "weighted_average", "pools": pool_previews, "lots": lot_previews,
             "total_byn": format(sum((Decimal(item["cost_byn"]) for item in pool_previews), Decimal(0)), ".2f")}
 
 

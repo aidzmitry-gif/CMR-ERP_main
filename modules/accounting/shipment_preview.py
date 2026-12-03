@@ -116,7 +116,8 @@ def shipment_cost_groups(allocations: list[Allocation], shares: list[int]):
     return groups
 
 
-async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurement=None, quantity_origins=None):
+async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurement=None, quantity_origins=None,
+                  weighted_costs=None):
     """receipt must come from WMS act_result after source authorization, never HTTP JSON."""
     await service.lock_organization(session, org_id)
     snap = receipt["snapshot"]
@@ -165,6 +166,8 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
             "Commercial treatment must cover every invoice line exactly once"
         )
     frozen = isinstance(data, FrozenShipmentPlan)
+    if weighted_costs is not None and (not frozen or quantity_origins):
+        raise service.AccountingError("Weighted-average shipment preview requires verified source amounts")
     if frozen:
         await _verify_frozen_commercial(session, org_id, receipt["act_id"], commercial)
     allocations = sorted(data.allocations, key=lambda row: canonical(row.model_dump(mode="json")))
@@ -226,6 +229,8 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
             raise service.AccountingError(
                 "Lot allocations must exactly cover every physical quantity"
             )
+        if weighted_costs is not None and weighted_costs.keys() != buckets.keys():
+            raise service.AccountingError("Weighted-average shipment preview differs from the accepted lots")
         blocks, costs, mapping = [], [], []
         for (account, warehouse, sku, lot), items in sorted(buckets.items()):
             quantity = sum((a.quantity for a in items), Decimal(0))
@@ -241,7 +246,14 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
 
             proof = (quantity_origins or {}).get((account, warehouse, sku, lot))
             returned = proof is not None and proof.get("kind") == "quantity_customer_return"
-            if returned:
+            if weighted_costs is not None:
+                cost = weighted_costs[(account, warehouse, sku, lot)]
+                dimensions = cost["inventory_dimensions"]
+                if (Decimal(cost["issue_quantity"]) != quantity or cost["policy_id"] != data.policy_id
+                        or (dimensions.get("warehouse"), dimensions.get("sku"), dimensions.get("lot"))
+                        != (warehouse, sku, lot)):
+                    raise service.AccountingError("Weighted-average shipment lot quantities or analytics differ")
+            elif returned:
                 cost = await quantity_return_shipment_cost(session, org_id, receipt["act_id"],
                                                            proof["admission_line_id"], quantity)
                 if (cost is None or cost["return_quantity_origin"] != proof or cost["account"] != account
@@ -412,7 +424,7 @@ async def prepare(session, org_id, receipt, data: ShipmentPlanInput, *, procurem
             "gross_byn": format(gross_total, ".2f"),
             "status": "preview",
             "posted": False,
-            "confirmation_available": True,
+            "confirmation_available": weighted_costs is None,
             "statutory_certified": False,
             "vat_treatment_verified": False,
         }
