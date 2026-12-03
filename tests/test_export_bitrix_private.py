@@ -419,8 +419,9 @@ def test_task_scope_probe_get_denied_is_reported_separately(monkeypatch, capsys)
     assert [method for method, _ in session.calls] == ["tasks.task.list", "tasks.task.get"]
 
 
-def test_task_scope_probe_rejects_wrong_get_id_without_leaking_record(monkeypatch, capsys):
-    wrong = Response({"result": {"task": {"id": "999", "title": "PRIVATE_TITLE"}}})
+@pytest.mark.parametrize("ids", [{"id": "999"}, {"id": "101", "ID": "999"}], ids=["wrong-id", "conflicting-ids"])
+def test_task_scope_probe_rejects_wrong_get_id_without_leaking_record(monkeypatch, capsys, ids):
+    wrong = Response({"result": {"task": {**ids, "title": "PRIVATE_TITLE"}}})
     session = TaskScopeSession(get_response=wrong)
     assert _run_task_scope_cli(monkeypatch, session) == 1
     output = capsys.readouterr().out
@@ -434,8 +435,9 @@ def test_task_scope_probe_rejects_wrong_get_id_without_leaking_record(monkeypatc
         ([{"id": "101"}], 0),
         ([{"id": "101"}, {"title": "PRIVATE_TITLE"}], 2),
         ([{"id": "101"}, {"id": "101"}], 2),
+        ([{"id": "101", "ID": "999"}], 1),
     ],
-    ids=["inconsistent-count", "invalid-second-id", "duplicate-id"],
+    ids=["inconsistent-count", "invalid-second-id", "duplicate-id", "conflicting-ids"],
 )
 def test_task_scope_probe_validates_first_page_before_get(monkeypatch, capsys, rows, total):
     inconsistent = Response({"result": {"tasks": rows}, "total": total})
@@ -443,7 +445,7 @@ def test_task_scope_probe_validates_first_page_before_get(monkeypatch, capsys, r
     assert _run_task_scope_cli(monkeypatch, session) == 1
     output = capsys.readouterr().out
     assert "list=invalid_response get=unproven_list_unavailable" in output
-    assert "101" not in output and "PRIVATE_TITLE" not in output
+    assert "101" not in output and "999" not in output and "PRIVATE_TITLE" not in output
     assert [method for method, _ in session.calls] == ["tasks.task.list"]
 
 

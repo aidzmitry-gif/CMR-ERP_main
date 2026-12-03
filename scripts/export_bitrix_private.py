@@ -60,6 +60,20 @@ class ExportError(Exception):
     """Safe error code; never include REST URL, response body or row values."""
 
 
+def _task_identity(row: dict[str, Any], error: str) -> str:
+    ids = set()
+    for field in ("id", "ID"):
+        value = row.get(field)
+        if value in (None, ""):
+            continue
+        if type(value) not in (str, int) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
+            raise ExportError(error)
+        ids.add(str(value))
+    if len(ids) != 1:
+        raise ExportError(error)
+    return ids.pop()
+
+
 def _validate_webhook(value: str) -> str:
     url = urlsplit(value.strip().rstrip("/"))
     if (url.scheme != "https" or url.hostname != PORTAL or url.username or url.password
@@ -201,8 +215,8 @@ class BitrixReadOnly:
                 raise ExportError("INCOMPLETE_TASK_PAGE_SET")
             page_ids = []
             for row in rows:
-                task_id = str(row.get("id") or row.get("ID") or "")
-                if not re.fullmatch(r"[1-9][0-9]*", task_id) or task_id in seen:
+                task_id = _task_identity(row, "MISSING_OR_DUPLICATE_ID_tasks")
+                if task_id in seen:
                     raise ExportError("MISSING_OR_DUPLICATE_ID_tasks")
                 seen.add(task_id)
                 page_ids.append(task_id)
@@ -262,8 +276,7 @@ def probe_task_scope(client: BitrixReadOnly) -> dict[str, str]:
         data = client.call("tasks.task.get", {"taskId": int(task_id), "select": ["ID"]}, max_attempts=1)
         result = data.get("result")
         task = result.get("task") if isinstance(result, dict) else None
-        returned_id = task.get("id") or task.get("ID") if isinstance(task, dict) else None
-        if not isinstance(task, dict) or str(returned_id) != task_id:
+        if not isinstance(task, dict) or _task_identity(task, "TASK_DETAIL_MISMATCH") != task_id:
             return {"list": "confirmed", "get": "invalid_response"}
         return {"list": "confirmed", "get": "confirmed"}
     except ExportError as exc:
@@ -893,25 +906,7 @@ def stage_import_cache(
                                 raise ExportError("COMMENT_FILE_ID_MISMATCH")
                         timeline_attachment_refs += len(files)
                     elif source_name == "tasks":
-                        task_ids = []
-                        for field in ("id", "ID"):
-                            value = row.get(field)
-                            if value in (None, ""):
-                                continue
-                            if isinstance(value, bool):
-                                raise ExportError("BAD_PRIVATE_SOURCE_ID")
-                            if isinstance(value, int):
-                                task_id = str(value)
-                            elif isinstance(value, str):
-                                task_id = value
-                            else:
-                                raise ExportError("BAD_PRIVATE_SOURCE_ID")
-                            if not re.fullmatch(r"[1-9][0-9]*", task_id):
-                                raise ExportError("BAD_PRIVATE_SOURCE_ID")
-                            task_ids.append(task_id)
-                        if not task_ids or len(set(task_ids)) != 1:
-                            raise ExportError("BAD_PRIVATE_SOURCE_ID")
-                        identity = task_ids[0]
+                        identity = _task_identity(row, "BAD_PRIVATE_SOURCE_ID")
                         if any(
                             field in row and row[field] not in (None, "", [])
                             for field in ("ufTaskWebdavFiles", "UF_TASK_WEBDAV_FILES")
@@ -1616,7 +1611,7 @@ def export(webhook: str, output: Path, *, session: requests.Session | None = Non
             "select": ["*", "UF_CRM_TASK", "UF_TASK_WEBDAV_FILES", "UF_MAIL_MESSAGE"],
         })["result"]
         task = result.get("task") if isinstance(result, dict) else None
-        if not isinstance(task, dict) or str(task.get("id") or task.get("ID") or "") != task_id:
+        if not isinstance(task, dict) or _task_identity(task, "TASK_DETAIL_MISMATCH") != task_id:
             raise ExportError("TASK_DETAIL_MISMATCH")
         tasks.add(task_id, task)
     datasets[tasks.name] = tasks
