@@ -1578,6 +1578,11 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("ineligible-employee", None),
         ("lead-outside-scope", None),
         ("manual-assignee", None),
+        ("explicit-funnel", None),
+        ("explicit-missing-history", None),
+        ("explicit-absent-catalog", None),
+        ("explicit-inactive-stage", None),
+        ("explicit-wrong-funnel", None),
     ],
 )
 def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch, tmp_path, capsys, change, error):
@@ -1592,24 +1597,49 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     db_path = (tmp_path / "reviewed-open.sqlite3").resolve()
     _set_load_environment(monkeypatch, cache, db_path)
     is_terminal = change == "terminal-route"
-    source_stage = "WON" if is_terminal else "NEW"
+    explicit = bool(change and change.startswith("explicit-"))
+    category = "21" if explicit else "0"
+    source_stage = "C21:QUEUE" if explicit else "WON" if is_terminal else "NEW"
+    target_funnel = "purchase_import" if explicit else "new_clients"
+    target_stage = "xi_queue" if explicit else "won" if is_terminal else "invoice"
     lead, = _load_jsonl_for_test(cache, "bx_leads")
     lead = {**lead, "STATUS_ID": "UNMAPPED" if change == "unmapped-lead" else "NEW",
             "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}
-    deal = {**_load_source_deal(cache), "STAGE_ID": source_stage,
+    deal = {**_load_source_deal(cache), "CATEGORY_ID": category, "STAGE_ID": source_stage,
             "STAGE_SEMANTIC_ID": "S" if change == "closed-card" else "P", "OPENED": "Y"}
     _write_jsonl(cache, "bx_leads", [lead])
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
     linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
     _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", linked_lead])])
-    _seal_private_cache_for_test(cache, include_tasks=True)
+    if explicit:
+        from modules.sales import timeline_storage
+
+        _set_call_primary_deal(cache)
+        _write_bitrix_product_sources(cache, [{
+            "ID": "61", "OWNER_ID": "30", "OWNER_TYPE": "D",
+            "PRODUCT_ID": "501", "QUANTITY": "2.25", "PRICE": "999.99",
+        }])
+        _write_bitrix_stage_history(cache, [
+            _stage_history_row("62", stage="C21:START", category=category),
+            _stage_history_row("63", stage=source_stage, category=category,
+                               created="2024-11-02T11:00:00+03:00"),
+        ])
+        _write_bitrix_timeline_comments(cache, [_timeline_comment_row(files={"901": {"id": "901"}})])
+        attachment = b"synthetic extra funnel attachment"
+        _write_comment_binary_bundle(cache, [("30", "77", "901", attachment, "fixture.pdf", "application/pdf")])
+        monkeypatch.setattr(timeline_storage, "storage_root", lambda: (tmp_path / "attachments").resolve())
+    _seal_private_cache_for_test(cache, include_tasks=True, binary_v2=explicit)
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
+    routes = [{"category": category, "source_stage": source_stage,
+               "target_funnel": target_funnel, "target_stage": target_stage}]
+    if explicit and change != "explicit-missing-history":
+        routes.append({"category": category, "source_stage": "C21:START",
+                       "target_funnel": target_funnel, "target_stage": "xi_start"})
     _set_reviewed_route_approval(monkeypatch, tmp_path, {
-        "format": "CRM-FIN-Q3-001-deal-routes-v1", "deal_source_sha256": digests["bx_deals"],
-        "routes": [{"category": "0", "source_stage": source_stage,
-                    "target_funnel": "new_clients", "target_stage": "won" if is_terminal else "invoice"}],
+        "format": f"CRM-FIN-Q3-001-deal-routes-v{2 if explicit else 1}", "deal_source_sha256": digests["bx_deals"],
+        "routes": routes,
     })
     if change == "card-only-approval":
         digests = {name: digests[name] for name in ("bx_leads", "bx_deals")}
@@ -1620,7 +1650,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         "cards": [
             {"entityType": 1, "source": {"id": 40, "stageId": lead["STATUS_ID"],
                                           "stageSemanticId": "P", "assignedById": 1, "opened": "N"}},
-            {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "categoryId": 0,
+            {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "categoryId": int(category),
                                           "stageSemanticId": "P", "assignedById": 1, "opened": "Y"}},
         ],
     }
@@ -1643,6 +1673,12 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             module._run_cli()
         assert failure.value.code == 2
         assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
+        if change in {"unmapped-lead", "terminal-route"}:
+            monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
+            with pytest.raises(SystemExit) as failure:
+                module._run_cli()
+            assert failure.value.code == 2
+            assert capsys.readouterr().err == "import: failed; code=BITRIX_OPEN_SCOPE_DESTINATION_STAGE\n"
         assert not db_path.exists()
         return
 
@@ -1658,12 +1694,54 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
 
         monkeypatch.setattr(module, "_verify_bitrix_open_scope", verify_then_replace_cache)
 
+    if change in {"explicit-missing-history", "explicit-absent-catalog"}:
+        code = "APPROVAL_MISMATCH" if change == "explicit-missing-history" else "DESTINATION_STAGE"
+        monkeypatch.setattr(module, "_isolated_database", lambda: pytest.fail("opened database"))
+        for command in ("load-reviewed-open-bitrix", "reconcile-reviewed-open-bitrix"):
+            monkeypatch.setattr(sys, "argv", ["import_month.py", command])
+            with pytest.raises(SystemExit) as failure:
+                module._run_cli()
+            assert failure.value.code == 2
+            assert capsys.readouterr().err == f"import: failed; code=BITRIX_DEAL_ROUTES_{code}\n"
+            assert not db_path.exists()
+        return
+
     asyncio.run(_seed_bitrix_owner_account(module, username="bitrix:1", employee_id=901))
     if change != "missing-employee":
         asyncio.run(_seed_bitrix_owner_account(
             module, username="bitrix:7001", employee_id=902,
             status="disabled" if change == "ineligible-employee" else "active",
         ))
+    if explicit:
+        from modules.sales.models import Stage
+
+        async def seed_catalog():
+            db = module._isolated_database()
+            try:
+                await db.connect()
+                async with db.session_factory() as session:
+                    session.add(Stage(code="xi_start", title="Synthetic initial stage", funnel=target_funnel))
+                    session.add(Stage(
+                        code=target_stage, title="Synthetic current stage",
+                        funnel="different_funnel" if change == "explicit-wrong-funnel" else target_funnel,
+                        is_active=change != "explicit-inactive-stage",
+                    ))
+                    await session.commit()
+            finally:
+                await db.disconnect()
+
+        asyncio.run(seed_catalog())
+    if change in {"explicit-inactive-stage", "explicit-wrong-funnel"}:
+        with pytest.raises(SystemExit) as failure:
+            module._run_cli()
+        assert failure.value.code == 2
+        assert capsys.readouterr().err == "import: failed; code=BITRIX_DEAL_ROUTES_DESTINATION_STAGE\n"
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM deal").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM lead").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM deal_task").fetchone() == (0,)
+        assert not (tmp_path / "attachments").exists()
+        return
     if change in {"missing-employee", "ineligible-employee", "lead-outside-scope"}:
         with pytest.raises(SystemExit) as failure:
             module._run_cli()
@@ -1677,16 +1755,35 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         return
 
     module._run_cli()
-    if change is None:
+    if change is None or explicit:
         module._run_cli()
     with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
         assert db.execute("SELECT message, name, status, owner_id FROM lead").fetchall() == [
             ("bitrix://lead/40", "Test Lead", "new", 901),
         ]
         assert db.execute("SELECT number, title, funnel, stage, owner_id FROM deal").fetchall() == [
-            ("BX-30", "Test Deal", "new_clients", "invoice", 901),
+            ("BX-30", "Test Deal", target_funnel, target_stage, 901),
         ]
         assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 902)]
+        if explicit:
+            deal_id, crm_client_id, crm_contact_id = db.execute(
+                "SELECT id, crm_client_id, crm_contact_id FROM deal"
+            ).fetchone()
+            assert crm_client_id is not None and crm_contact_id is not None
+            assert db.execute("SELECT deal_id FROM deal_item").fetchall() == [(deal_id,)]
+            assert db.execute("SELECT raw_binding, deal_id FROM deal_task_crm_link ORDER BY ordinal").fetchall() == [
+                ("D_30", deal_id), ("L_40", None),
+            ]
+            assert db.execute(
+                "SELECT deal_id FROM call_log WHERE counterparty_id IS NOT NULL"
+            ).fetchall() == [(deal_id,)]
+            assert db.execute(
+                "SELECT deal_id, source_stage_id, from_stage, to_stage FROM deal_stage_event ORDER BY id"
+            ).fetchall() == [(deal_id, "C21:START", None, "xi_start"), (deal_id, "C21:QUEUE", "xi_start", "xi_queue")]
+            assert db.execute("""
+                SELECT c.deal_id, a.sha256 FROM crm_timeline_comment c
+                JOIN crm_timeline_attachment a ON a.comment_id = c.id
+            """).fetchall() == [(deal_id, hashlib.sha256(attachment).hexdigest())]
 
     if change == "manual-assignee":
         with closing(sqlite3.connect(db_path)) as db:
@@ -1699,14 +1796,24 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 901)]
 
-    if change in {None, "manual-assignee"}:
+    if change in {None, "manual-assignee", "explicit-funnel"}:
         capsys.readouterr()
         monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
         module._run_cli()
         report = json.loads(capsys.readouterr().out)
         fidelity = report["destination"]["fidelity"]
         assert fidelity["bitrix_deals"]["match"] and fidelity["bitrix_leads"]["match"]
-        assert fidelity["bitrix_tasks"]["match"] is (change is None)
+        assert fidelity["bitrix_tasks"]["match"] is (change != "manual-assignee")
+        if explicit:
+            stages = report["source"]["stages"]
+            assert stages["supported_deal_rows"] == 1
+            assert stages["unmapped_supported_stage_rows"] == 0
+            assert stages["skipped_category_rows"] == 0
+            gaps = {gap["area"]: gap for gap in report["gaps"]}
+            for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
+                         "bitrix_timeline_comments", "bitrix_timeline_attachments"):
+                assert gaps[area]["source_ref_semantic_match"] is True
+                assert not gaps[area]["blocker"]
 
 
 def test_stage_history_preserves_funnel_change_and_normalizes_utc_order():
