@@ -7,11 +7,12 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import event, func, select
 
 from core.domain.installation import PlatformInstallation
 from core.domain.models import AuditLog, Counterparty, OutboxEvent, User
+from core.services.auth import CurrentUser, get_current_user
 from modules.accounting.models import Organization
 from modules.hr.models import Employee
 from modules.sales.accounting_ownership import DealOwnership
@@ -19,9 +20,11 @@ from modules.sales.models import (
     Deal,
     DealMeetingStep,
     DealNextStepTaskReceipt,
+    DealStageEvent,
     DealTask,
     DealTaskCreateReceipt,
     DealTaskCrmLink,
+    DealWinReceipt,
 )
 from modules.sales.next_step_command import SALES_TASK_EDITED, command_hash
 from tests.accounting.test_postgres import pg_factory as pg_factory
@@ -988,3 +991,299 @@ async def test_pg_seller_meeting_transition_binds_existing_task_after_refresh(is
         binding = await session.get(DealMeetingStep, deal_id)
         assert binding.task_id == task_id
         assert await counts(session, deal_id) == before_counts
+
+
+def _install_win_command_identity(api, monkeypatch):
+    def identity(request: Request) -> CurrentUser:
+        roles = request.headers.get("X-User-Roles", "")
+        return CurrentUser(
+            request.headers.get("X-User", "anonymous"),
+            [role.strip() for role in roles.split(",") if role.strip()],
+            request.headers.get("X-Synthetic-Subject"),
+        )
+
+    monkeypatch.setitem(api._transport.app.dependency_overrides, get_current_user, identity)
+
+
+def _set_win_command_actor(api, username, subject, *, role="director", expected_principal=None):
+    api.headers.update({"X-User": username, "X-User-Roles": role})
+    if subject is None:
+        api.headers.pop("X-Synthetic-Subject", None)
+    else:
+        api.headers["X-Synthetic-Subject"] = subject
+    expected = expected_principal if expected_principal is not None else subject
+    if expected is None:
+        api.headers.pop("X-Expected-Principal", None)
+    else:
+        api.headers["X-Expected-Principal"] = expected
+
+
+def _win_command(world, *, key=None):
+    return {
+        "version": 1,
+        "request_key": str(key or uuid4()),
+        "expected_funnel": world["funnel"],
+        "expected_stage": world["stage"],
+    }
+
+
+async def _win_command_counts(session, deal_id):
+    stage_events = await session.scalar(
+        select(func.count()).select_from(DealStageEvent).where(DealStageEvent.deal_id == deal_id)
+    )
+    receipts = await session.scalar(
+        select(func.count()).select_from(DealWinReceipt).where(DealWinReceipt.deal_id == deal_id)
+    )
+    won_events = await session.scalar(
+        select(func.count()).select_from(OutboxEvent).where(
+            OutboxEvent.event_type == "sales.deal.won",
+            OutboxEvent.payload["deal_id"].as_integer() == deal_id,
+        )
+    )
+    return stage_events, receipts, won_events
+
+
+async def _set_win_command_subject(session, actor_id, subject):
+    actor = await session.get(User, actor_id)
+    actor.keycloak_user_id = subject
+    await session.commit()
+    return actor.username
+
+
+@pytest.mark.asyncio
+async def test_pg_win_command_replay_and_competing_close_keep_one_receipt(issuance_pg, monkeypatch):
+    api, factory = issuance_pg
+    _install_win_command_identity(api, monkeypatch)
+    subject = f"synthetic-win-{uuid4().hex[:16]}"
+    async with factory() as session:
+        world = await _make_next_step_world(session, api)
+        username = await _set_win_command_subject(session, world["actor_id"], subject)
+    _set_win_command_actor(api, username, subject)
+
+    path = f"/sales/deals/{world['deal_id']}/win-commands"
+    body = _win_command(world)
+    first = await api.post(path, json=body)
+    assert first.status_code == 200, first.text
+    original = first.json()
+    assert original["state"] == "committed" and original["replayed"] is False
+    assert (original["from_funnel"], original["from_stage"], original["to_stage"]) == (
+        world["funnel"], world["stage"], "won",
+    )
+    assert original["stage_event_id"] > 0 and original["command_hash"]
+    async with factory() as session:
+        assert await _win_command_counts(session, world["deal_id"]) == (1, 1, 1)
+
+    recovery = await api.get(f"{path}/{body['request_key']}")
+    assert recovery.status_code == 200, recovery.text
+    assert recovery.json()["state"] == "committed"
+    assert recovery.json()["receipt"]["stage_event_id"] == original["stage_event_id"]
+    replay = await api.post(path, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == {**original, "replayed": True}
+
+    changed = await api.post(path, json={**body, "expected_stage": "qual"})
+    assert changed.status_code == 409, changed.text
+    competing = _win_command(world)
+    rejected = await api.post(path, json=competing)
+    assert rejected.status_code == 409, rejected.text
+    not_observed = await api.get(f"{path}/{competing['request_key']}")
+    assert not_observed.status_code == 200 and not_observed.json()["state"] == "not_observed"
+    async with factory() as session:
+        other_deal = Deal(
+            number=f"WIN-CMD-OTHER-{uuid4().hex[:8]}",
+            title="Synthetic other win command",
+            counterparty="Synthetic other buyer",
+            stage=world["stage"],
+            funnel=world["funnel"],
+        )
+        session.add(other_deal)
+        await session.flush()
+        other_deal_id = other_deal.id
+        session.add(DealOwnership(
+            deal_id=other_deal_id,
+            organization_id=world["organization_id"],
+            snapshot={},
+            evidence="synthetic cross-deal win command binding",
+            actor=f"app_user:{world['actor_id']}",
+        ))
+        await session.commit()
+    cross_deal = await api.post(
+        f"/sales/deals/{other_deal_id}/win-commands",
+        json=body,
+    )
+    assert cross_deal.status_code == 409, cross_deal.text
+    async with factory() as session:
+        assert await _win_command_counts(session, other_deal_id) == (0, 0, 0)
+
+    moved = await api.patch(f"/sales/deals/{world['deal_id']}", json={"stage": "qual"})
+    assert moved.status_code == 200, moved.text
+    async with factory() as session:
+        actor = await session.get(User, world["actor_id"])
+        renamed = f"{actor.username}-renamed"
+        actor.username = renamed
+        await session.commit()
+    _set_win_command_actor(api, renamed, subject)
+
+    historical = await api.post(path, json=body)
+    assert historical.status_code == 200 and historical.json() == {**original, "replayed": True}
+    current = await api.get(f"/sales/deals/{world['deal_id']}")
+    assert current.status_code == 200 and current.json()["stage"] == "qual"
+    async with factory() as session:
+        assert await _win_command_counts(session, world["deal_id"]) == (2, 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_pg_win_command_does_not_attribute_another_principals_receipt(issuance_pg, monkeypatch):
+    api, factory = issuance_pg
+    _install_win_command_identity(api, monkeypatch)
+    first_subject = f"synthetic-win-{uuid4().hex[:16]}"
+    second_subject = f"synthetic-win-{uuid4().hex[:16]}"
+    async with factory() as session:
+        world = await _make_next_step_world(session, api)
+        first_username = await _set_win_command_subject(session, world["actor_id"], first_subject)
+        second = User(
+            username=f"win-competitor-{uuid4().hex[:10]}",
+            full_name="Synthetic competing director",
+            role="director",
+            status="active",
+            deal_visibility="all",
+            keycloak_user_id=second_subject,
+        )
+        session.add(second)
+        await session.commit()
+        second_username = second.username
+
+    path = f"/sales/deals/{world['deal_id']}/win-commands"
+    first_command = _win_command(world)
+    second_command = _win_command(world)
+    _set_win_command_actor(api, second_username, second_subject)
+    winner = await api.post(path, json=second_command)
+    assert winner.status_code == 200, winner.text
+    _set_win_command_actor(api, first_username, first_subject)
+
+    own_missing = await api.get(f"{path}/{first_command['request_key']}")
+    assert own_missing.status_code == 200 and own_missing.json()["state"] == "not_observed"
+    competing = await api.post(path, json=first_command)
+    assert competing.status_code == 409, competing.text
+    foreign_receipt = await api.get(f"{path}/{second_command['request_key']}")
+    assert foreign_receipt.status_code == 409, foreign_receipt.text
+    foreign_replay = await api.post(path, json=second_command)
+    assert foreign_replay.status_code == 409, foreign_replay.text
+
+    _set_win_command_actor(api, first_username, first_subject, expected_principal=second_subject)
+    wrong_principal = await api.get(f"{path}/{first_command['request_key']}")
+    assert wrong_principal.status_code == 409, wrong_principal.text
+    _set_win_command_actor(api, first_username, None, expected_principal=first_subject)
+    missing_subject = await api.post(path, json=first_command)
+    assert missing_subject.status_code == 403, missing_subject.text
+    async with factory() as session:
+        assert await _win_command_counts(session, world["deal_id"]) == (1, 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_pg_win_command_rechecks_own_scope_after_owner_revocation(issuance_pg, monkeypatch):
+    api, factory = issuance_pg
+    _install_win_command_identity(api, monkeypatch)
+    subject = f"synthetic-win-{uuid4().hex[:16]}"
+    async with factory() as session:
+        own = await _make_next_step_world(session, api)
+        own_user = await session.get(User, own["owner_user_id"])
+        own_user.keycloak_user_id = subject
+        foreign_employee = Employee(
+            full_name=f"Foreign win owner {uuid4().hex[:10]}",
+            department="Продажи",
+            status="active",
+        )
+        session.add(foreign_employee)
+        await session.flush()
+        foreign_deal = Deal(
+            number=f"NS-FOREIGN-{uuid4().hex[:10]}",
+            title="Foreign owned win command",
+            counterparty="Synthetic next-step buyer",
+            owner=foreign_employee.full_name,
+            owner_id=foreign_employee.id,
+            stage=own["stage"],
+            funnel=own["funnel"],
+        )
+        session.add(foreign_deal)
+        await session.flush()
+        foreign = {
+            "deal_id": foreign_deal.id,
+            "funnel": foreign_deal.funnel,
+            "stage": foreign_deal.stage,
+        }
+        director = await session.get(User, own["actor_id"])
+        session.add(DealOwnership(
+            deal_id=foreign_deal.id,
+            organization_id=own["organization_id"],
+            snapshot={},
+            evidence="synthetic own-scope win visibility",
+            actor=f"app_user:{director.id}",
+        ))
+        await session.commit()
+        username = own_user.username
+    _set_win_command_actor(api, username, subject, role="sales")
+
+    own_path = f"/sales/deals/{own['deal_id']}/win-commands"
+    foreign_path = f"/sales/deals/{foreign['deal_id']}/win-commands"
+    own_command = _win_command(own)
+    hidden_post = await api.post(foreign_path, json=_win_command(foreign))
+    assert hidden_post.status_code == 404, hidden_post.text
+    hidden_read = await api.get(f"{foreign_path}/{uuid4()}")
+    assert hidden_read.status_code == 404, hidden_read.text
+
+    won = await api.post(own_path, json=own_command)
+    assert won.status_code == 200, won.text
+    own_receipt = won.json()
+    assert own_receipt["state"] == "committed"
+    async with factory() as session:
+        assert await _win_command_counts(session, own["deal_id"]) == (1, 1, 1)
+        own_user = await session.get(User, own["owner_user_id"])
+        own_user.status = "inactive"
+        await session.commit()
+
+    revoked_read = await api.get(f"{own_path}/{own_command['request_key']}")
+    assert revoked_read.status_code == 403, revoked_read.text
+    revoked_replay = await api.post(own_path, json=own_command)
+    assert revoked_replay.status_code == 403, revoked_replay.text
+    async with factory() as session:
+        assert await _win_command_counts(session, own["deal_id"]) == (1, 1, 1)
+        assert await _win_command_counts(session, foreign["deal_id"]) == (0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_pg_win_command_receipt_failure_rolls_back_stage_and_outbox(issuance_pg, monkeypatch):
+    api, factory = issuance_pg
+    _install_win_command_identity(api, monkeypatch)
+    subject = f"synthetic-win-{uuid4().hex[:16]}"
+    async with factory() as session:
+        world = await _make_next_step_world(session, api)
+        username = await _set_win_command_subject(session, world["actor_id"], subject)
+    _set_win_command_actor(api, username, subject)
+
+    path = f"/sales/deals/{world['deal_id']}/win-commands"
+    body = _win_command(world)
+
+    def fail_receipt_insert(*_):
+        raise RuntimeError("synthetic win receipt insert failure")
+
+    event.listen(DealWinReceipt, "before_insert", fail_receipt_insert)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic win receipt insert failure"):
+            await api.post(path, json=body)
+    finally:
+        event.remove(DealWinReceipt, "before_insert", fail_receipt_insert)
+
+    async with factory() as session:
+        assert await _win_command_counts(session, world["deal_id"]) == (0, 0, 0)
+        deal = await session.get(Deal, world["deal_id"])
+        assert deal.stage == world["stage"] and deal.closed_date is None
+        not_observed = await api.get(f"{path}/{body['request_key']}")
+        assert not_observed.status_code == 200 and not_observed.json()["state"] == "not_observed"
+
+    retry = await api.post(path, json=body)
+    assert retry.status_code == 200 and retry.json()["replayed"] is False, retry.text
+    recovered = await api.get(f"{path}/{body['request_key']}")
+    assert recovered.status_code == 200 and recovered.json()["state"] == "committed"
+    async with factory() as session:
+        assert await _win_command_counts(session, world["deal_id"]) == (1, 1, 1)
