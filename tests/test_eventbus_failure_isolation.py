@@ -11,11 +11,11 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from core.db.base import Base
-from core.domain.models import AuditLog, Counterparty, OutboxEvent
+from core.domain.models import AuditLog, OutboxEvent
 from core.services.eventbus import EventContext, OutboxEventBus
 from modules.sales import calls
-from modules.sales.models import CallLog, CrmClient, Deal
+from modules.sales.models import CallLog
+from tests.telephony_fixtures import create_relay_tables
 
 INCOMING = "telephony.call.incoming"
 ANSWERED = "telephony.call.answered"
@@ -43,15 +43,13 @@ async def relay_factory(request):
         schema = "telephony_relay_test_" + uuid4().hex
     else:
         url = "sqlite+aiosqlite:///:memory:"
-    engine = create_async_engine(url).execution_options(schema_translate_map={None: schema, "sales": schema})
-    tables = [Counterparty.__table__, CrmClient.__table__, Deal.__table__,
-              CallLog.__table__, OutboxEvent.__table__, AuditLog.__table__]
+    engine = create_async_engine(url).execution_options(
+        schema_translate_map={None: schema, "sales": schema, "hr": schema},
+    )
     created = False
     try:
         async with engine.begin() as connection:
-            if schema is not None:
-                await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await connection.run_sync(lambda conn: Base.metadata.create_all(conn, tables=tables))
+            await create_relay_tables(connection, schema)
         created = schema is not None
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
