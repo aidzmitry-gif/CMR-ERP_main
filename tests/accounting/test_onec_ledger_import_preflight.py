@@ -21,6 +21,7 @@ from modules.accounting import (
 )
 from modules.accounting.closing_commands import checksum
 from modules.accounting.models import (
+    AccessGrant,
     Account,
     Audit,
     Entry,
@@ -34,6 +35,7 @@ from modules.accounting.schemas import AccountInput, ImportInput, LineInput
 from scripts import verify_onec_ledger_import
 from scripts.verify_onec_ledger_import import preview_target, register_cutover_chart
 from tests.accounting.test_postgres import pg_factory  # noqa: F401
+from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
 
 SOURCE_DEPARTMENT = "00000000-0000-0000-0000-000000000033"
 
@@ -339,8 +341,22 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, le
 
 @pytest.mark.parametrize("department", [None, "Учебное подразделение"], ids=["legacy", "department-map"])
 async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurrent_retry(
-    pg_factory, ledger_package, monkeypatch, department,  # noqa: F811
+    pg_factory, issuance_pg, ledger_package, monkeypatch, department,  # noqa: F811
 ):
+    from core.domain.models import Sku
+    from modules.sales.reservation_source import SalesReservationSource
+    from modules.wms.invoice_reservations import (
+        Allocation,
+        ReserveInput,
+        invoice_availability,
+        reserve,
+    )
+    from modules.wms.models import ReceiptLine, ReservationVersion, StockMovement
+    from modules.wms.origin_tracking import available_origin_quantities
+    from tests.reservation_source import invoice
+    from tests.test_catalog_origin_choices import _accepted_qc_origin
+
+    api, factory = issuance_pg
     package = ledger_package
     digest = checksum(package)
     start = date.fromisoformat(package["opening"]["cutover"])
@@ -361,6 +377,85 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
                           "departments": {SOURCE_DEPARTMENT: department}}
         # This source reference appears only in movements, so the opening command alone cannot bind it.
         changed_map = {**department_map, "departments": {SOURCE_DEPARTMENT: "Другое подразделение"}}
+        api.headers["X-User"] = "seller"
+        sku_code = "CUTOVER-WMS-" + package["opening"]["organizationUNP"]
+        async with factory.begin() as session:
+            sku = Sku(code=sku_code, title="Учебный остаток", unit="шт")
+            session.add_all((sku, AccessGrant(organization_id=org_id, subject="seller", role="chief")))
+            await session.flush()
+            sku_id = sku.id
+        warehouses = (("CUTOVER-A", "8.00"), ("CUTOVER-A", "7.00"), ("CUTOVER-B", "9.00"))
+        async with factory() as session:
+            warehouse_a_first, warehouse_a_second, warehouse_b = [
+                await _accepted_qc_origin(api, session, org_id, sku_id, quantity, warehouse_name=name)
+                for name, quantity in warehouses
+            ]
+        reservation = ReserveInput(
+            evidence="Синтетическая проверка сохранности оперативного склада",
+            journal_complete=True,
+            allocations=[
+                Allocation(
+                    line_no=1, warehouse="CUTOVER-A", qty="4.00",
+                    origin_slices=[{
+                        "source_movement_id": warehouse_a_first["source_movement_id"],
+                        "receipt_line_id": warehouse_a_first["receipt_line_id"], "qty": "4.00",
+                    }],
+                ),
+                Allocation(
+                    line_no=1, warehouse="CUTOVER-B", qty="2.00",
+                    origin_slices=[{
+                        "source_movement_id": warehouse_b["source_movement_id"],
+                        "receipt_line_id": warehouse_b["receipt_line_id"], "qty": "2.00",
+                    }],
+                ),
+            ],
+        )
+        async with factory.begin() as session:
+            await service.lock_organization(session, org_id)
+            doc = await invoice(session, 771001, [{"sku_code": sku_code, "qty": "6.00"}], org_id)
+            reservation_source = await SalesReservationSource().invoice_reservation(session, doc.id)
+            await reserve(session, org_id, reservation_source, reservation, "cutover-check")
+
+        async def wms_snapshot():
+            async with factory.begin() as session:
+                await service.lock_organization(session, org_id)
+                availability = await invoice_availability(session, org_id, [sku_code])
+                physical = {
+                    row["warehouse"]: (row["physical"], row["reserved"], row["free"])
+                    for row in availability["rows"]
+                }
+                origins = {}
+                for item in (warehouse_a_first, warehouse_a_second, warehouse_b):
+                    name = item["warehouse"]["name"]
+                    free = await available_origin_quantities(
+                        session, organization_id=org_id, warehouse_id=item["warehouse"]["id"],
+                        warehouse=name, sku_code=sku_code,
+                    )
+                    line = await session.get(ReceiptLine, item["receipt_line_id"])
+                    assert line is not None
+                    origins[item["source_movement_id"]] = (
+                        line.batch_ref, format(free[item["source_movement_id"]], ".2f"),
+                    )
+                movement_count = await session.scalar(select(func.count()).select_from(StockMovement).where(
+                    StockMovement.organization_id == org_id, StockMovement.sku_code == sku_code,
+                ))
+                reservation_count = await session.scalar(select(func.count()).select_from(ReservationVersion).where(
+                    ReservationVersion.organization_id == org_id,
+                    ReservationVersion.sku_code == sku_code,
+                ))
+                return physical, origins, movement_count, reservation_count
+
+        wms_before = await wms_snapshot()
+        assert wms_before == (
+            {"CUTOVER-A": ("15.00", "4.00", "11.00"), "CUTOVER-B": ("9.00", "2.00", "7.00")},
+            {
+                warehouse_a_first["source_movement_id"]: (warehouse_a_first["batch_ref"], "4.00"),
+                warehouse_a_second["source_movement_id"]: (warehouse_a_second["batch_ref"], "7.00"),
+                warehouse_b["source_movement_id"]: (warehouse_b["batch_ref"], "7.00"),
+            },
+            3,
+            2,
+        )
     with pytest.raises(ValidationError, match="code"):
         AccountInput.model_validate({key: value for key, value in version.items() if key != "source_ref"})
     with pytest.raises(ValidationError, match="account"):
@@ -444,9 +539,13 @@ async def test_operator_cutover_rolls_back_after_writes_and_allows_one_concurren
         assert await session.scalar(select(func.count()).select_from(Entry)) == 1
         assert await session.scalar(select(func.count()).select_from(Line)) == 2
         assert await session.scalar(select(func.count()).select_from(Audit).where(Audit.action.in_(actions))) == 0
+    if department_map is not None:
+        assert await wms_snapshot() == wms_before
     assert (await preview())["plan_sha256"] == plan
 
     first, retry = await asyncio.wait_for(asyncio.gather(apply(plan), apply(plan)), timeout=30)
+    if department_map is not None:
+        assert await wms_snapshot() == wms_before
     assert first == retry
     assert first["opening_receipt_id"] == opening["receipt_id"]
     assert (first["entries"], first["lines"], first["opening_lines"]) == (2, 4, 2)
