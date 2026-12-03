@@ -1056,6 +1056,9 @@ it("restores an unknown receipt edit after reload and retries the exact durable 
       return { ok: true, json: async () => ({ ...row, organization_id: 7, version: 2,
         revisions: [...row.revisions, { version: 2, request_key: command.key, actor: "buyer", created_at: "2026-09-25", document: command.document }] }) };
     }
+    if (url.includes("receipt-warehouse-options")) return { ok: true, json: async () => ({
+      organization_id: 7, items: [{ id: 9, name: "receiving", title: "Склад приемки", is_active: true }], truncated: false,
+    }) };
     return { ok: true, json: async () => url.includes("purchase-ownership") ? [] : url.includes("supplier-contracts") ? emptyContracts(url) : [row] };
   });
   vi.stubGlobal("fetch", fetcher);
