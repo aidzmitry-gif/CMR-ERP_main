@@ -7273,8 +7273,9 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                     if task_ref_audit is not None else None
                 ),
                 "blocker": (
-                    task_source["source_available"]
-                    and (
+                    reviewed_open_scope
+                    if not task_source["source_available"]
+                    else (
                         bitrix_task_source_invalid
                         or task_ref_audit is None
                         or not task_ref_audit["set_match"]
@@ -7282,7 +7283,9 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                     )
                 ),
                 "reason": (
-                    "Task metadata is source-keyed; task attachments and mail fields remain blocked"
+                    "Reviewed open-card reconciliation requires a task dataset"
+                    if reviewed_open_scope and not task_source["source_available"]
+                    else "Task metadata is source-keyed; task attachments and mail fields remain blocked"
                 ),
             },
             {

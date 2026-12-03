@@ -1570,6 +1570,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
     [
         (None, None),
         ("mid-run-reseal", None),
+        ("missing-task-source", None),
         ("closed-card", "CARDS_MISMATCH"),
         ("duplicate-deal", "CARDS_MISMATCH"),
         ("unmapped-lead", "DESTINATION_STAGE"),
@@ -1618,7 +1619,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
     linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
-    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", linked_lead])])
+    if change != "missing-task-source":
+        _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", linked_lead])])
     if explicit:
         from modules.sales import timeline_storage
 
@@ -1636,7 +1638,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         attachment = b"synthetic extra funnel attachment"
         _write_comment_binary_bundle(cache, [("30", "77", "901", attachment, "fixture.pdf", "application/pdf")])
         monkeypatch.setattr(timeline_storage, "storage_root", lambda: (tmp_path / "attachments").resolve())
-    _seal_private_cache_for_test(cache, include_tasks=True, binary_v2=explicit)
+    _seal_private_cache_for_test(cache, include_tasks=change != "missing-task-source", binary_v2=explicit)
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
     routes = [{"category": category, "source_stage": source_stage,
@@ -1774,10 +1776,14 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         assert db.execute("SELECT number, title, funnel, stage, owner_id FROM deal").fetchall() == [
             ("BX-30", "Test Deal", target_funnel, target_stage, 901),
         ]
-        assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 902)]
-        native_lead_id, = db.execute("SELECT id FROM lead WHERE message = 'bitrix://lead/40'").fetchone()
-        lead_binding, = db.execute(lead_binding_sql).fetchall()
-        assert lead_binding[2:] == (1, native_lead_id)
+        tasks = db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall()
+        if change == "missing-task-source":
+            assert tasks == []
+        else:
+            assert tasks == [("7001", 902)]
+            native_lead_id, = db.execute("SELECT id FROM lead WHERE message = 'bitrix://lead/40'").fetchone()
+            lead_binding, = db.execute(lead_binding_sql).fetchall()
+            assert lead_binding[2:] == (1, native_lead_id)
         if explicit:
             deal_id, crm_client_id, crm_contact_id = db.execute(
                 "SELECT id, crm_client_id, crm_contact_id FROM deal"
@@ -1809,6 +1815,19 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         fidelity = report["destination"]["fidelity"]
         assert fidelity["bitrix_deals"]["match"] and fidelity["bitrix_leads"]["match"]
         return report
+
+    if change == "missing-task-source":
+        for cli, expected_blocker in (("reconcile-reviewed-open-bitrix", True), ("reconcile", False)):
+            capsys.readouterr()
+            with monkeypatch.context() as replay:
+                replay.setattr(sys, "argv", ["import_month.py", cli])
+                module._run_cli()
+            report = json.loads(capsys.readouterr().out)
+            task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
+            assert task_gap["status"] == "source_unavailable"
+            assert task_gap["source_rows"] == 0
+            assert task_gap["blocker"] is expected_blocker
+        return
 
     if change == "legacy-lead-link":
         with closing(sqlite3.connect(db_path)) as db:
