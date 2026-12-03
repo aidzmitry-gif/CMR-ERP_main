@@ -56,3 +56,203 @@ async def test_pg_later_reservation(issuance_pg):  # noqa: F811
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(PhysicalShipmentAct)) == 2
         assert await session.scalar(select(func.count()).select_from(StockMovement)) == 3
+
+
+async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unchanged(issuance_pg):  # noqa: F811
+    from datetime import date, timedelta
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from sqlalchemy import delete
+
+    from core.domain.models import User
+    from modules.accounting.models import AccessGrant
+    from modules.hr.models import Employee
+    from modules.procurement.expected_reservations import ReservationCreate, create_expected
+    from modules.procurement.models import PurchaseOrder, PurchaseOrderLine
+    from modules.procurement.ownership import PurchaseOwnership
+    from modules.sales.models import Deal
+    from modules.wms.models import StockMovement
+    from tests.test_catalog_invoice_issuance import _catalog_body, _publish_catalog_price
+    from tests.test_invoice_issuance import create as issue_invoice
+    from tests.test_invoice_issuance import seed as seed_invoice
+    from tests.test_invoice_physical_shipments import endpoint as shipment_endpoint
+    from tests.test_invoice_physical_shipments import request as shipment_request
+
+    api, factory = issuance_pg
+    async with factory() as session:
+        ids, base = await seed_invoice(
+            api, session, qty="2.00", physical="0.00", suffix=f"-progress-{uuid4().hex[:8]}",
+            wms_enabled=True, reserve_access=True,
+        )
+        await session.execute(delete(StockMovement).where(StockMovement.organization_id == ids["org"]))
+        base["reserve_mode"] = "on_order"
+        base["valid_until"] = (date.today() + timedelta(days=5)).isoformat()
+        await session.commit()
+
+    async def issue_on_order(item_id, request_key, *, additional, catalog_price=None):
+        if catalog_price is None:
+            payload = {
+                **base,
+                "pricing": [{"item_id": item_id, "unit_price_net": "100.00", "vat_rate": "20.00"}],
+                "additional": additional,
+            }
+        else:
+            payload = _catalog_body({
+                **base, "pricing": [{"item_id": item_id}], "additional": additional,
+            }, catalog_price)
+        preview = await api.post(f"/sales/deals/{ids['deal']}/invoice-preview", json=payload)
+        assert preview.status_code == 200, preview.text
+        issued = await issue_invoice(api, ids, {
+            **payload,
+            "request_key": request_key,
+            "expected_document_version": preview.json()["document_version"],
+            "expected_basis_digest": preview.json()["basis_digest"],
+            "allocations": [],
+            "unreserved_confirmed": True,
+        })
+        assert issued.status_code == 201, issued.text
+        return issued.json()
+
+    first = await issue_on_order(ids["item"], f"first-{uuid4().hex[:8]}", additional=False)
+    async with factory() as session:
+        price = await _publish_catalog_price(session, ids, gross_unit="120.00")
+    added = await api.post(f"/sales/deals/{ids['deal']}/items", json={
+        "sku_id": ids["sku"], "qty": "3.00", "request_key": str(uuid4()),
+        "catalog_context": {"organization_id": ids["org"], "installation_revision": 1},
+        "catalog_price_selection": {
+            "version_id": price.id, "content_digest": price.content_digest,
+            "currency": "BYN", "selected_on": base["document_date"],
+        },
+    })
+    assert added.status_code == 201, added.text
+    second = await issue_on_order(
+        added.json()["id"], f"second-{uuid4().hex[:8]}", additional=True, catalog_price=price,
+    )
+    first_id = first["document"]["id"]
+    second_id = second["document"]["id"]
+    assert first_id != second_id
+
+    seller_name = f"progress-sales-{uuid4().hex[:8]}"
+    async with factory.begin() as session:
+        employee = Employee(full_name="Synthetic invoice progress seller", status="active")
+        session.add(employee)
+        await session.flush()
+        session.add_all([
+            User(
+                username=seller_name, full_name=employee.full_name, employee_id=employee.id,
+                role="sales", deal_visibility="own", status="active",
+            ),
+            AccessGrant(organization_id=ids["org"], subject=seller_name, role="reader"),
+        ])
+        deal = await session.get(Deal, ids["deal"])
+        deal.owner_id = employee.id
+
+        orders = {}
+        for document_id, quantity in ((first_id, "2.00"), (second_id, "3.00")):
+            order = PurchaseOrder(
+                number=f"PO-PROGRESS-{uuid4().hex[:8]}", supplier="Synthetic supplier", status="ordered",
+            )
+            session.add(order)
+            await session.flush()
+            line = PurchaseOrderLine(order_id=order.id, sku_code=ids["code"], qty=Decimal(quantity))
+            session.add_all([
+                line,
+                PurchaseOwnership(
+                    organization_id=ids["org"], kind="order", source_id=order.id,
+                    snapshot={}, evidence="Synthetic invoice-specific PO", actor="issuer",
+                ),
+            ])
+            await session.flush()
+            await create_expected(session, ids["org"], "issuer", ReservationCreate(
+                order_id=order.id, order_line_id=line.id, deal_id=ids["deal"],
+                document_id=document_id, qty=quantity, request_key=str(uuid4()),
+                evidence="Synthetic invoice-specific expected supply",
+            ))
+            orders[document_id] = order.id
+
+    seller_headers = {"X-User": seller_name, "X-User-Roles": "sales"}
+    progress_root = f"/sales/organizations/{ids['org']}/deals/{ids['deal']}/document-register"
+
+    async def progress(document_id):
+        response = await api.get(f"{progress_root}/{document_id}/shipment-progress", headers=seller_headers)
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "private, no-store"
+        result = response.json()
+        assert (result["document_id"], result["document_version"]) == (document_id, 1)
+        return result
+
+    def assert_invoice(data, document_id, status, quantities):
+        assert data["status"] == status and data["act_ids"] == []
+        line, = data["lines"]
+        assert line["sku_code"] == ids["code"]
+        assert [line[key] for key in ("ordered", "issued", "remaining", "reserved", "released")] == quantities
+        order, = data["inbound_supply"]
+        item, = order["items"]
+        assert (order["order_id"], item["sku_code"], item["quantity"]) == (
+            orders[document_id], ids["code"], quantities[0],
+        )
+
+    first_before = await progress(first_id)
+    second_before = await progress(second_id)
+    assert_invoice(first_before, first_id, "unreserved", ["2.00", "0.00", "2.00", "0.00", "0.00"])
+    assert_invoice(second_before, second_id, "unreserved", ["3.00", "0.00", "3.00", "0.00", "0.00"])
+
+    async with factory.begin() as session:
+        session.add(StockMovement(
+            organization_id=ids["org"], sku_code=ids["code"], warehouse="W",
+            kind="in", qty=Decimal("2.00"), reason="receipt",
+        ))
+    async with factory() as session:
+        await configure_shipment_fixture(api, session, ids["org"])
+    reserve_body = {
+        "organization_id": ids["org"],
+        "request_key": str(uuid4()),
+        "expected_document_version": first["document_version"],
+        "expected_content_sha256": first["content_sha256"],
+        "allocations": [{"line_no": 1, "warehouse": "W", "qty": "2.00"}],
+        "evidence": "Synthetic arrival checked before late reserve",
+        "journal_complete": True,
+    }
+    reserved = await api.post(
+        f"/sales/deals/{ids['deal']}/documents/{first_id}/reservation", json=reserve_body,
+    )
+    assert reserved.status_code == 201, reserved.text
+    assert reserved.json()["document"]["id"] == first_id
+    core = api._transport.app.state.core
+    assert await core.event_bus.relay_pending(
+        factory, core.services, event_types={"sales.stock.reserved"},
+    ) == 1
+
+    first_reserved = await progress(first_id)
+    assert first_reserved["status"] == "confirmed"
+    line, = first_reserved["lines"]
+    assert [line[key] for key in ("ordered", "issued", "remaining", "reserved", "released")] == [
+        "2.00", "0.00", "2.00", "2.00", "0.00",
+    ]
+    assert all(row["order_id"] == orders[first_id] for row in first_reserved["inbound_supply"])
+    assert await progress(second_id) == second_before
+
+    identity = {
+        "document_id": first_id,
+        "version": first["document_version"],
+        "content_sha256": first["content_sha256"],
+    }
+    body = await shipment_request(api, ids["org"], identity, lines=[{
+        "line_no": 1, "warehouse": "W", "qty": "1.00",
+    }])
+    issue_url = shipment_endpoint(ids["org"], first_id)
+    issued_act = await api.post(issue_url, json=body)
+    assert issued_act.status_code == 201, issued_act.text
+    replay = await api.post(issue_url, json=body)
+    assert replay.status_code == 201 and replay.json() == issued_act.json(), replay.text
+
+    first_after_issue = await progress(first_id)
+    assert first_after_issue["status"] == "confirmed"
+    assert first_after_issue["act_ids"] == [issued_act.json()["act_id"]]
+    line, = first_after_issue["lines"]
+    assert [line[key] for key in ("ordered", "issued", "remaining", "reserved", "released")] == [
+        "2.00", "1.00", "1.00", "1.00", "0.00",
+    ]
+    assert all(row["order_id"] == orders[first_id] for row in first_after_issue["inbound_supply"])
+    assert await progress(second_id) == second_before
