@@ -152,6 +152,34 @@ BEGIN
              OR l.currency IS DISTINCT FROM 'BYN'
              OR l.amount<=0
              OR l.quantity IS NULL OR l.quantity<=0)
+         AND NOT (
+           e.operation='customer_return' AND e.source_version=1 AND e.correction_of IS NULL
+           AND l.side='debit' AND l.category='asset' AND NOT l.cash AND l.currency='BYN'
+           AND l.amount>0 AND l.quantity>0
+           AND EXISTS (
+             SELECT 1
+             FROM accounting.shipment_return_accounting_line returned
+             JOIN accounting.shipment_return_accounting_receipt receipt ON receipt.id=returned.receipt_id
+             JOIN accounting.entry anchor ON anchor.id=receipt.anchor_entry_id
+               AND anchor.organization_id=receipt.organization_id AND anchor.source=receipt.source
+               AND anchor.operation='customer_return' AND anchor.posting_date=receipt.posting_date
+             JOIN accounting.source_control control ON control.organization_id=receipt.organization_id
+               AND control.source=receipt.source AND control.version=1 AND control.entry_id=anchor.id
+             CROSS JOIN LATERAL jsonb_array_elements(receipt.snapshot::jsonb->'pages')
+               WITH ORDINALITY AS page(value, position)
+             WHERE receipt.organization_id=r.organization_id AND receipt.posting_date=e.posting_date
+               AND receipt.anchor_entry_id<=e.id AND (page.value->>'entry_id')::integer=e.id
+               AND page.value->>'digest'=e.digest
+               AND e.source=CASE WHEN page.position=1 THEN receipt.source
+                                 ELSE receipt.source||':part:'||page.position END
+               AND returned.accounting_entry_id=e.id AND returned.accounting_line_id=l.id
+               AND returned.quantity=l.quantity AND returned.restored_cost_byn=l.amount
+               AND returned.restored_cost_byn=returned.original_cogs_byn+returned.late_cogs_byn
+               AND returned.warehouse=pool.warehouse AND returned.sku_code=pool.sku_code
+               AND l.dimensions->>'lot'=returned.internal_lot_id
+               AND l.dimensions->>'return_quality_line_id'=returned.quality_line_id::text
+           )
+         )
         AND NOT (
           e.operation='inventory_sale'
           AND l.side='credit' AND l.category='asset' AND NOT l.cash AND l.currency='BYN'
@@ -320,38 +348,75 @@ BEGIN
         RAISE EXCEPTION 'Weighted shipment selected origin differs from the physical lot';
       END IF;
 
-      proof := accounting.wms_shipment_quantity_origin(
-        r.organization_id,
-        (r.snapshot::jsonb#>>'{act,act_id}')::integer,
-        (layer->>'source_entry_id')::integer,
-        (layer->>'source_line_id')::integer,
-        bucket.quantity
-      );
-      IF proof IS NULL
-         OR proof->>'account' IS DISTINCT FROM bucket.account
-         OR proof->'inventory_dimensions' IS DISTINCT FROM cost->'inventory_dimensions'
-         OR (proof->>'quantity')::numeric IS DISTINCT FROM bucket.quantity
-         OR cost#>>'{acquisition,receipt_id}' IS DISTINCT FROM proof->>'procurement_receipt_id'
-         OR cost#>>'{acquisition,version}' IS DISTINCT FROM proof->>'procurement_version'
-         OR cost#>>'{acquisition,line_number}' IS NULL
-         OR NOT EXISTS (
-           SELECT 1
-           FROM jsonb_array_elements(r.snapshot::jsonb#>'{act,snapshot,lines}') physical(value)
-           CROSS JOIN LATERAL jsonb_array_elements(coalesce(physical.value->'origin_slices','[]'::jsonb)) s(value)
-           JOIN wms.receipt_line rl ON rl.id=(s.value->>'receipt_line_id')::integer
-           JOIN wms.primary_receipt_binding b ON b.organization_id=r.organization_id
-             AND b.receipt_id=rl.receipt_id
-             AND b.source_receipt_id=(proof->>'procurement_receipt_id')::integer
-             AND b.source_version=(proof->>'procurement_version')::integer
-           CROSS JOIN LATERAL jsonb_array_elements(b.line_bindings::jsonb) link(value)
-           WHERE physical.value->>'source'=(cost->'warehouse_sources'->0->>'line_source')
-             AND rl.batch_ref=bucket.lot AND rl.sku_code=bucket.sku_code
-             AND (link.value->>'receipt_line_id')::integer=rl.id
-             AND (link.value->>'position')::integer=(cost#>>'{acquisition,line_number}')::integer
-             AND link.value->>'source_line'='procurement:receipt:'||b.source_receipt_id||':'||
-                 b.source_version||':'||(link.value->>'position')
-         ) THEN
-        RAISE EXCEPTION 'Weighted shipment purchase origin is not independently verified';
+      IF cost#>>'{acquisition,kind}'='customer_return' THEN
+        proof := accounting.read_monetary_return_fifo_source(
+          r.organization_id,
+          (cost#>>'{acquisition,admission_line_id}')::integer,
+          posting_day,
+          r.anchor_entry_id
+        );
+        IF proof IS NULL
+           OR proof->>'account_code' IS DISTINCT FROM bucket.account
+           OR proof->'inventory_dimensions' IS DISTINCT FROM cost->'inventory_dimensions'
+           OR proof->>'entry_id' IS DISTINCT FROM layer->>'source_entry_id'
+           OR proof->>'line_id' IS DISTINCT FROM layer->>'source_line_id'
+           OR proof->>'admission_id' IS DISTINCT FROM cost#>>'{acquisition,admission_id}'
+           OR proof->>'quality_line_id' IS DISTINCT FROM cost#>>'{acquisition,quality_line_id}'
+           OR proof->>'accounting_receipt_id' IS DISTINCT FROM cost#>>'{acquisition,accounting_receipt_id}'
+           OR proof->>'line_id' IS DISTINCT FROM cost#>>'{acquisition,accounting_line_id}'
+           OR bucket.quantity>(proof->>'quantity')::numeric
+           OR NOT EXISTS (
+             SELECT 1 FROM accounting.quantity_return_act_slices(
+               r.organization_id, (r.snapshot::jsonb#>>'{act,act_id}')::integer, proof
+             ) s
+             HAVING bool_and(s.exact_origin IS TRUE) AND sum(s.quantity)=bucket.quantity
+           ) THEN
+          RAISE EXCEPTION 'Weighted shipment return origin is not independently verified';
+        END IF;
+      ELSE
+        proof := accounting.wms_shipment_quantity_origin(
+          r.organization_id,
+          (r.snapshot::jsonb#>>'{act,act_id}')::integer,
+          (layer->>'source_entry_id')::integer,
+          (layer->>'source_line_id')::integer,
+          bucket.quantity
+        );
+        IF proof IS NULL
+           OR proof->>'account' IS DISTINCT FROM bucket.account
+           OR proof->'inventory_dimensions' IS DISTINCT FROM cost->'inventory_dimensions'
+           OR (proof->>'quantity')::numeric IS DISTINCT FROM bucket.quantity
+           OR cost#>>'{acquisition,receipt_id}' IS DISTINCT FROM proof->>'procurement_receipt_id'
+           OR cost#>>'{acquisition,version}' IS DISTINCT FROM proof->>'procurement_version'
+           OR cost#>>'{acquisition,line_number}' IS NULL
+           OR NOT EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(r.snapshot::jsonb#>'{act,snapshot,lines}') physical(value)
+             CROSS JOIN LATERAL jsonb_array_elements(coalesce(physical.value->'origin_slices','[]'::jsonb)) s(value)
+             JOIN wms.receipt_line rl ON rl.id=(s.value->>'receipt_line_id')::integer
+             JOIN wms.primary_receipt_binding b ON b.organization_id=r.organization_id
+               AND b.receipt_id=rl.receipt_id
+               AND b.source_receipt_id=(proof->>'procurement_receipt_id')::integer
+               AND b.source_version=(proof->>'procurement_version')::integer
+             CROSS JOIN LATERAL jsonb_array_elements(b.line_bindings::jsonb) link(value)
+             WHERE physical.value->>'source'=(cost->'warehouse_sources'->0->>'line_source')
+               AND rl.batch_ref=bucket.lot AND rl.sku_code=bucket.sku_code
+               AND (link.value->>'receipt_line_id')::integer=rl.id
+               AND (link.value->>'position')::integer=(cost#>>'{acquisition,line_number}')::integer
+               AND link.value->>'source_line'='procurement:receipt:'||b.source_receipt_id||':'||
+                   b.source_version||':'||(link.value->>'position')
+           ) THEN
+          RAISE EXCEPTION 'Weighted shipment purchase origin is not independently verified';
+        END IF;
+      END IF;
+
+      IF bucket.quantity > (
+        SELECT coalesce(sum(CASE WHEN l.side='debit' THEN l.quantity ELSE -l.quantity END),0)
+        FROM accounting.line l
+        JOIN accounting.entry e ON e.id=l.entry_id
+        WHERE e.organization_id=r.organization_id AND e.id<r.anchor_entry_id AND e.posting_date<=posting_day
+          AND l.account_code=bucket.account AND l.dimensions::jsonb=cost->'inventory_dimensions'
+      ) THEN
+        RAISE EXCEPTION 'Weighted shipment exceeds the book quantity of its physical lot';
       END IF;
 
       IF EXISTS (
@@ -395,6 +460,7 @@ BEGIN
                  sum((m.value->>'quantity')::numeric) AS quantity
           FROM jsonb_array_elements(r.snapshot::jsonb->'mapping') m(value)
           JOIN wms.physical_shipment_line p ON p.source=m.value->>'line_source'
+            AND p.act_id=(r.snapshot::jsonb#>>'{act,act_id}')::integer
           WHERE m.value->>'account'=bucket.account AND m.value->>'lot'=bucket.lot
             AND p.warehouse=bucket.warehouse AND p.sku_code=bucket.sku_code
           GROUP BY m.value->>'line_source'
@@ -422,6 +488,7 @@ BEGIN
         SELECT m.value AS allocation
         FROM jsonb_array_elements(r.snapshot::jsonb->'mapping') m(value)
         JOIN wms.physical_shipment_line p ON p.source=m.value->>'line_source'
+          AND p.act_id=(r.snapshot::jsonb#>>'{act,act_id}')::integer
         WHERE m.value->>'account'=bucket.account AND m.value->>'lot'=bucket.lot
           AND p.warehouse=bucket.warehouse AND p.sku_code=bucket.sku_code
         ORDER BY accounting.financial_canonical(m.value-'cost_byn') COLLATE "C"
