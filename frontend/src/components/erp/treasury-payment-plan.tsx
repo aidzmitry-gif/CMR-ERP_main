@@ -8,6 +8,9 @@ type Plan = {
   amount: string; currency: "BYN" | "USD" | "EUR"; bank_mapping_id: number; planned_on: string;
   rate: string | null; rate_scale: number | null; rate_date: string | null; rate_source: string | null;
 };
+type RescheduledPlan = Pick<Plan, "expense_entry_id" | "plan_id" | "revision" | "planned_on"> & {
+  state: "planned";
+};
 type Schedule = { payment_plans: Plan[]; access: { can_revise_payment_plans: boolean } };
 type Frozen = { body: string; plan: Plan; nextDate: string; session: string | null };
 
@@ -80,9 +83,17 @@ export function TreasuryPaymentPlan({ root, entryId, date, today }: {
         return;
       }
       if (!response.ok) throw new Error();
-      const saved = await response.json() as Plan;
+      const saved = await response.json() as RescheduledPlan;
       if (saved.plan_id !== frozen.plan.plan_id || saved.revision !== frozen.plan.revision + 1
-        || saved.expense_entry_id !== entryId || saved.planned_on !== frozen.nextDate) throw new Error();
+        || saved.expense_entry_id !== entryId || saved.planned_on !== frozen.nextDate
+        || saved.state !== "planned") throw new Error();
+      setData(schedule => schedule && {
+        ...schedule,
+        payment_plans: schedule.payment_plans.map(plan => plan.plan_id === saved.plan_id
+          && plan.expense_entry_id === saved.expense_entry_id && plan.revision < saved.revision
+          ? { ...plan, revision: saved.revision, planned_on: saved.planned_on, status: saved.state }
+          : plan),
+      });
       setAttempt(undefined);
       setEditing(undefined);
       setConfirmed(`Ожидаемая дата обновлена: ${formattedDate(saved.planned_on)}. Версия ${saved.revision}.`);
