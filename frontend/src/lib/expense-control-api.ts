@@ -1,31 +1,39 @@
 export type Scope = { org: number; principal: string };
-export type Group = { id: number; code: string; title: string; active: boolean };
+export type Group = { id: number; code: string; title: string; active: boolean; budget_cashflow?: boolean; budget_income?: boolean };
 export type Article = Group & { group_id: number };
 export type Catalog = { revision: number; groups: Group[]; articles: Article[] };
 export type BudgetLine = { article_id: number; months: (string | null)[]; article_snapshot: Article & { group: Group } };
-export type Budget = { id: number; year: number; currency: "BYN"; basis: "cash" | "accrual"; revision: number; state: "draft";
+const budgetBases = ["cash", "accrual", "bdr", "bdds", "limit"] as const;
+export type BudgetBasis = (typeof budgetBases)[number];
+export type Budget = { id: number; year: number; currency: "BYN"; basis: BudgetBasis; revision: number; state: "draft";
   catalog_revision: number; actor: string; evidence: string; lines: BudgetLine[] };
 export type ApprovedPlan = { budget_id: number; budget_revision: number; approved_by: string; approved_at: string;
   evidence: string; approval_digest: string; budget: Budget };
 export type Context = { organization_id: number; principal: string; catalog: Catalog; role: "reader" | "accountant" | "chief";
   approval_enabled: true; approval_blocker: string | null; template: { code: string; title: string; articles: { code: string; title: string }[] }[] };
-export type BudgetView = { organization_id: number; principal: string; year: number; currency: "BYN"; basis: "cash" | "accrual";
-  versions: Budget[]; approved_plan: ApprovedPlan | null; actuals: Record<"accrued" | "paid" | "commitments", { amount: null; coverage: "unknown"; reason: string }>;
+type BudgetUnknown = { amount: null; coverage: "unknown"; reason: string };
+type BudgetCommitments = { amount: string | null; coverage: "unknown" | "partial" | "complete"; reason: string; as_of?: string | null };
+export type BudgetView = { organization_id: number; principal: string; year: number; currency: "BYN"; basis: BudgetBasis;
+  versions: Budget[]; approved_plan: ApprovedPlan | null; actuals: Record<"accrued" | "paid", BudgetUnknown> & { commitments: BudgetCommitments };
   approval_enabled: true; approval_blocker: string | null };
 export type ExpenseActualRow = { article_id: number; article_code: string; article_title: string; group_id: number;
   group_title: string | null; amount: string; lines: number };
 export type ExpenseActuals = { year: number; month: number; currency: "BYN"; basis: "cash" | "accrual";
   amount: string | null; coverage: "unknown" | "partial" | "complete"; matched_lines: number; unmatched_lines: number | null;
   rows: ExpenseActualRow[]; reason: string };
+const articleReasons = ["нет статьи", "статья отсутствует в текущем справочнике"] as const;
+const bankReasons = ["Выплата требует сверки с актом поставщика", "По акту не подтверждена единая статья выплаты"] as const;
 export type UnmatchedExpenseLine = { entry_id: number; line_id: number; posting_date: string; source: string; operation: string;
-  account_code: string; side: "debit" | "credit"; amount: string; dimensions: Record<string, string>; reason: "нет статьи" | "статья отсутствует в текущем справочнике" };
+  account_code: string; side: "debit" | "credit"; amount: string; dimensions: Record<string, string>;
+  reason: (typeof articleReasons)[number] | (typeof bankReasons)[number];
+  bank_source?: { statement_id: number; statement_date: string; expense_entry_id?: number; original_payment_entry_id?: number } };
 export type UnmatchedExpenseLines = { year: number; month: number; currency: "BYN"; basis: "cash" | "accrual";
   items: UnmatchedExpenseLine[]; next_after_line_id: number | null };
 export type CatalogBody = { request_key: string; expected_revision: number; evidence: string;
-  action: "template" | "create_group" | "create_article" | "archive_group" | "archive_article";
+  action: "template" | "income_template" | "cashflow_template" | "create_group" | "create_article" | "archive_group" | "archive_article";
   code: string | null; title: string | null; group_id: number | null; target_id: number | null };
 export type BudgetBody = { request_key: string; expected_revision: number; expected_catalog_revision: number; evidence: string;
-  year: number; currency: "BYN"; basis: "cash" | "accrual"; lines: { article_id: number; months: (string | null)[] }[] };
+  year: number; currency: "BYN"; basis: BudgetBasis; lines: { article_id: number; months: (string | null)[] }[] };
 export type ApprovalBody = { request_key: string; budget_id: number; expected_revision: number; evidence: string };
 export type AttributionPreviewBody = { source_line_id: number; article_id: number; effective_date: string };
 export type AttributionBody = AttributionPreviewBody & { request_key: string; expected_basis_digest: string; evidence: string; explanation: string };
@@ -85,9 +93,10 @@ function checkCatalog(v: unknown): v is Catalog {
 function checkBudget(v: unknown): v is Budget {
   return object(v) && positive(v.id) && revision(v.catalog_revision) && positive(v.revision) && v.state === "draft"
     && Number.isInteger(v.year) && Number(v.year) >= 2000 && Number(v.year) <= 2100 && v.currency === "BYN"
-    && ["cash", "accrual"].includes(String(v.basis)) && text(v.actor) && text(v.evidence) && Array.isArray(v.lines)
+    && budgetBases.includes(v.basis as BudgetBasis) && text(v.actor) && text(v.evidence) && Array.isArray(v.lines)
     && v.lines.length > 0 && new Set(v.lines.map(l => object(l) ? l.article_id : null)).size === v.lines.length
-    && v.lines.every(l => object(l) && positive(l.article_id) && Array.isArray(l.months) && l.months.length === 12 && l.months.every(money)
+    && v.lines.every(l => object(l) && positive(l.article_id) && Array.isArray(l.months) && l.months.length === 12
+      && l.months.every(v.basis === "bdds" ? signedMoney : money)
       && article(l.article_snapshot) && l.article_snapshot.id === l.article_id && object(l.article_snapshot)
       && group((l.article_snapshot as Record<string, unknown>).group) && ((l.article_snapshot as Record<string, unknown>).group as Group).id === l.article_snapshot.group_id);
 }
@@ -160,23 +169,31 @@ export async function organizations(): Promise<{ id: number; name: string; unp: 
   if (!Array.isArray(v) || !v.every(o => object(o) && positive(o.id) && text(o.name) && text(o.unp))) invalid();
   return v as { id: number; name: string; unp: string }[];
 }
-export async function context(org: number, principal?: string): Promise<Context> {
+export async function context(org: number, principal?: string, basis?: BudgetBasis | ""): Promise<Context> {
   if (!positive(org)) invalid();
-  const v = await envelope(await request(`${prefix(org)}/expense-catalog`), org, principal);
+  const query = basis === "bdr" ? "?include_income=true" : basis === "bdds" ? "?include_cashflow=true" : "";
+  const v = await envelope(await request(`${prefix(org)}/expense-catalog${query}`), org, principal);
   if (!checkCatalog(v.catalog) || !["reader", "accountant", "chief"].includes(String(v.role))
     || v.approval_enabled !== true || v.approval_blocker !== null || !Array.isArray(v.template)
     || !v.template.every(g => object(g) && text(g.code) && text(g.title) && Array.isArray(g.articles)
       && g.articles.every(a => object(a) && text(a.code) && text(a.title)))) invalid();
   return v as unknown as Context;
 }
-export async function getBudgets(scope: Scope, year: number, basis: "cash" | "accrual"): Promise<BudgetView> {
-  const v = await envelope(await request(`${prefix(scope.org)}/expense-budgets?year=${year}&currency=BYN&basis=${basis}`), scope.org, scope.principal);
+export async function getBudgets(scope: Scope, year: number, basis: BudgetBasis, month?: number): Promise<BudgetView> {
+  const filter = month === undefined ? "" : `&month=${month}`;
+  const v = await envelope(await request(`${prefix(scope.org)}/expense-budgets?year=${year}&currency=BYN&basis=${basis}${filter}`), scope.org, scope.principal);
   if (v.year !== year || v.currency !== "BYN" || v.basis !== basis
-    || (v.approved_plan !== null && !checkApprovedPlan(v.approved_plan)) || v.approval_enabled !== true
+    || (v.approved_plan !== null && (!checkApprovedPlan(v.approved_plan)
+      || v.approved_plan.budget.year !== year || v.approved_plan.budget.basis !== basis)) || v.approval_enabled !== true
     || v.approval_blocker !== null || !Array.isArray(v.versions) || !v.versions.every(b => checkBudget(b) && b.year === year && b.basis === basis)
-    || !object(v.actuals) || !["accrued", "paid", "commitments"].every(k => {
+    || !object(v.actuals) || !["accrued", "paid"].every(k => {
       const a = (v.actuals as Record<string, unknown>)[k]; return object(a) && a.amount === null && a.coverage === "unknown" && text(a.reason);
     })) invalid();
+  const c = v.actuals.commitments;
+  if (!object(c) || !text(c.reason) || !money(c.amount)
+    || (c.coverage === "unknown" ? c.amount !== null : !["complete", "partial"].includes(String(c.coverage)) || c.amount === null)
+    || (c.as_of != null && (!dateString(c.as_of) || month !== undefined && !c.as_of.startsWith(`${year}-${String(month).padStart(2, "0")}-`)))
+    || (c.amount !== null && !dateString(c.as_of))) invalid();
   return v as unknown as BudgetView;
 }
 export async function getActuals(scope: Scope, year: number, month: number, basis: "cash" | "accrual"): Promise<ExpenseActuals> {
@@ -189,7 +206,13 @@ export async function getUnmatchedActuals(scope: Scope, year: number, month: num
   const v = await envelope(await request(`${prefix(scope.org)}/expense-actuals/unmatched?year=${year}&month=${month}&currency=BYN&basis=${basis}${cursor}`), scope.org, scope.principal);
   const item = (row: unknown): row is UnmatchedExpenseLine => object(row) && positive(row.entry_id) && positive(row.line_id) && text(row.posting_date) && text(row.source) && text(row.operation) && text(row.account_code)
     && ["debit", "credit"].includes(String(row.side)) && signedMoney(row.amount) && object(row.dimensions) && Object.values(row.dimensions).every(value => typeof value === "string")
-    && ["нет статьи", "статья отсутствует в текущем справочнике"].includes(String(row.reason));
+    && (articleReasons.some(reason => reason === row.reason) && row.bank_source === undefined
+      || basis === "cash" && bankReasons.some(reason => reason === row.reason) && object(row.bank_source)
+        && positive(row.bank_source.statement_id) && dateString(row.bank_source.statement_date)
+        && (row.bank_source.expense_entry_id === undefined || positive(row.bank_source.expense_entry_id))
+        && (row.bank_source.original_payment_entry_id === undefined
+          || row.side === "debit" && positive(row.bank_source.expense_entry_id)
+            && positive(row.bank_source.original_payment_entry_id) && row.bank_source.original_payment_entry_id !== row.entry_id));
   if (v.year !== year || v.month !== month || v.currency !== "BYN" || v.basis !== basis || !Array.isArray(v.items) || !v.items.every(item)
     || (v.next_after_line_id !== null && !positive(v.next_after_line_id))) invalid();
   return v as unknown as UnmatchedExpenseLines;
@@ -220,13 +243,13 @@ function validateBody(kind: Attempt["kind"], v: unknown) {
   if (canonical(Object.keys(v).sort()) !== canonical(keys.sort())) invalid();
   if (kind === "budget") {
     if (!revision(v.expected_catalog_revision) || !Number.isInteger(v.year) || Number(v.year) < 2000 || Number(v.year) > 2100
-      || v.currency !== "BYN" || !["cash", "accrual"].includes(String(v.basis)) || !Array.isArray(v.lines) || !v.lines.length || v.lines.length > 300
+      || v.currency !== "BYN" || !budgetBases.includes(v.basis as BudgetBasis) || !Array.isArray(v.lines) || !v.lines.length || v.lines.length > 300
       || !v.lines.every(l => object(l) && positive(l.article_id) && canonical(Object.keys(l).sort()) === canonical(["article_id", "months"])
-        && Array.isArray(l.months) && l.months.length === 12 && l.months.every(money))
+        && Array.isArray(l.months) && l.months.length === 12 && l.months.every(v.basis === "bdds" ? signedMoney : money))
       || v.lines.some((l, i) => i && l.article_id <= (v.lines as { article_id: number }[])[i - 1].article_id)) invalid();
   } else {
     const action = String(v.action);
-    if (!["template", "create_group", "create_article", "archive_group", "archive_article"].includes(action)) invalid();
+    if (!["template", "income_template", "cashflow_template", "create_group", "create_article", "archive_group", "archive_article"].includes(action)) invalid();
     const create = action.startsWith("create");
     if (create ? !text(v.code) || !/^[a-z][a-z0-9_]{0,63}$/.test(v.code) || !text(v.title) : v.code !== null || v.title !== null) invalid();
     if (action === "create_article" ? !positive(v.group_id) : v.group_id !== null) invalid();

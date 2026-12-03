@@ -3,6 +3,7 @@
 import { useInstanceOrganization,withInstanceOrganization } from "@/components/instance-organization-gate";
 
 import * as api from "@/lib/expense-control-api";
+import type { ReportMovement } from "@/lib/finance-ledger-entry";
 import { useEffect,useRef,useState } from "react";
 
 const field = "rounded border border-line bg-surface px-2 py-1 text-ink";
@@ -26,16 +27,23 @@ const formatDeviationPercent = (actual: string, plan: string | null): string | n
   if (plan === null) return null;
   const actualCents = parseCents(actual);
   const plannedCents = parseCents(plan);
-  if (actualCents === null || plannedCents === null) return null;
-  if (plannedCents === 0n) return actualCents === 0n ? "0.00%" : null;
-  const basisPoints = (actualCents - plannedCents) * 10000n / (plannedCents < 0n ? -plannedCents : plannedCents);
-  return `${basisPoints < 0n ? "-" : ""}${formatCents(basisPoints < 0n ? -basisPoints : basisPoints)}%`;
+  if (actualCents === null || plannedCents === null || plannedCents === 0n) return null;
+  const delta = actualCents - plannedCents;
+  const denominator = plannedCents < 0n ? -plannedCents : plannedCents;
+  const numerator = (delta < 0n ? -delta : delta) * 10000n;
+  const whole = numerator / denominator;
+  const twiceRemainder = (numerator % denominator) * 2n;
+  // Match the accounting API's Decimal rounding to the nearest even digit at a tie.
+  const rounded = twiceRemainder > denominator || (twiceRemainder === denominator && whole % 2n !== 0n)
+    ? whole + 1n : whole;
+  return `${delta < 0n ? "-" : ""}${formatCents(rounded)}%`;
 };
 type ActualSlice = { actuals: api.ExpenseActuals | null; error: string | null };
+type OpenExpenseEntry = (id: number, trigger: HTMLButtonElement, movement?: ReportMovement) => void;
 const unavailableActuals = (error: unknown): ActualSlice => ({ actuals: null, error: errorText(error) });
 
 function ActualsPanel({ title, actuals, error, scope, onEntry, catalog, canAttribute, onConfirmAttribution }: {
-  title: string; actuals: api.ExpenseActuals | null; error: string | null; scope: api.Scope; onEntry?: (id: number) => void;
+  title: string; actuals: api.ExpenseActuals | null; error: string | null; scope: api.Scope; onEntry?: OpenExpenseEntry;
   catalog: api.Catalog | null; canAttribute: boolean; onConfirmAttribution?: (body: api.AttributionBody) => Promise<api.AttributionReceipt | undefined>;
 }) {
   const [unmatched, setUnmatched] = useState<api.UnmatchedExpenseLines | null>(null);
@@ -101,11 +109,20 @@ function ActualsPanel({ title, actuals, error, scope, onEntry, catalog, canAttri
       {actuals.unmatched_lines ? <button className={button} onClick={() => void load()}>Показать неразнесённые строки</button> : null}
       {listError && <p role="alert">{listError}</p>}
       {receipt && <p role="status">Атрибуция сохранена. Квитанция {receipt.request_key}.</p>}
-      {unmatched && <div><p>Неразнесённых строк: {actuals.unmatched_lines}</p><ul>{unmatched.items.map(row => <li key={row.line_id} className="my-2">
-        {row.posting_date} · {row.source} · {row.operation} · {row.account_code} · {row.side === "debit" ? "Дт" : "Кт"} {row.amount} BYN · {Object.entries(row.dimensions).map(([name, value]) => `${name}=${value}`).join(", ") || "без аналитики"} · {row.reason}{" "}
-        {onEntry && <button className="text-accent underline" onClick={() => onEntry(row.entry_id)}>Открыть проводку</button>}{" "}
-        {attributionEnabled && <button className={button} disabled={attributionBusy} onClick={() => { setSelectedLineId(row.line_id); setArticleId(""); setEvidence(""); setExplanation(""); setPreview(null); setAttributionError(""); setReceipt(null); }}>Разнести</button>}
-      </li>)}</ul>
+      {unmatched && <div><p>Неразнесённых строк: {actuals.unmatched_lines}</p><ul>{unmatched.items.map(row => {
+        const originalPayment = row.bank_source?.original_payment_entry_id;
+        return <li key={row.line_id} className="my-2 break-words">
+          {row.posting_date} · {row.bank_source ? `Строка выписки № ${row.bank_source.statement_id} от ${row.bank_source.statement_date}` : row.source} · {originalPayment ? "Возврат оплаты от поставщика" : row.operation} · {row.account_code} · {row.side === "debit" ? "Дт" : "Кт"} {row.amount} BYN · {" "}
+          {!row.bank_source && <>{Object.entries(row.dimensions).map(([name, value]) => `${name}=${value}`).join(", ") || "без аналитики"} · </>}
+          {originalPayment ? "По акту не подтверждена единая статья расходов" : row.reason}{" "}
+          {onEntry && <button className="text-accent underline" onClick={event => onEntry(row.entry_id, event.currentTarget, {
+            entry_id: row.entry_id, line_id: row.line_id, source: row.source, date: row.posting_date,
+            account: row.account_code, side: row.side, amount: row.amount, currency: unmatched.currency,
+          })}>Открыть проводку</button>}{" "}
+          {onEntry && originalPayment && <button className="text-accent underline" onClick={event => onEntry(originalPayment, event.currentTarget)}>Исходная оплата</button>}
+          {attributionEnabled && <button className={button} disabled={attributionBusy} onClick={() => { setSelectedLineId(row.line_id); setArticleId(""); setEvidence(""); setExplanation(""); setPreview(null); setAttributionError(""); setReceipt(null); }}>Разнести</button>}
+        </li>;
+      })}</ul>
       {selected && attributionEnabled && <div aria-label="Разнесение расхода" className="my-3 space-y-2 rounded border border-amber-400 p-3">
         <p>Строка {selected.line_id} от {selected.posting_date}: {selected.amount} BYN. Проводка не изменяется: будет создана отдельная квитанция.</p>
         {!activeArticles.length ? <p role="alert">Нет активной статьи расходов для выбранного юрлица.</p> : <>
@@ -126,7 +143,14 @@ function ActualsPanel({ title, actuals, error, scope, onEntry, catalog, canAttri
   </div>;
 }
 
- function ExpenseControlWorkspace({ org, onEntry }: { org?: string; onEntry?: (id: number) => void }) {
+type BudgetSelection = { basis: api.BudgetBasis; month: string };
+const budgetLabels: Record<api.BudgetBasis, string> = {
+  cash: "Денежные выплаты", accrual: "Начисления", bdr: "БДР", bdds: "БДДС", limit: "Лимиты закупок",
+};
+
+ function ExpenseControlWorkspace({ org, onEntry, initialBudget, onBudgetChanged }: {
+   org?: string; onEntry?: OpenExpenseEntry; initialBudget?: BudgetSelection; onBudgetChanged?: () => void;
+ }) {
   const selected = String(useInstanceOrganization().id);
 
   const [error] = useState("");
@@ -135,14 +159,18 @@ function ActualsPanel({ title, actuals, error, scope, onEntry, catalog, canAttri
   const valid = /^[1-9]\d*$/.test(chosen) && Number.isSafeInteger(Number(chosen));
   return <section aria-label="Контроль расходов" className="space-y-4">
     <h2 className="text-xl font-semibold">Контроль расходов</h2>
-    <p className="text-sm text-muted">Справочник, версии бюджета и утверждение главным бухгалтером. Начисления и оплаты показываются отдельно только при явной аналитике статьи; обязательства пока не подключены.</p>
+    <p className="text-sm text-muted">Справочник, версии бюджета и утверждение главным бухгалтером. Начисления, оплаты и остатки обязательств за выбранный месяц показаны отдельно.</p>
     {error && <p role="alert">{error}</p>}
     {org === undefined && <span className="text-sm text-muted">Юрлицо задано в настройках.</span>}
-    {org !== undefined && org !== selected ? <p role="alert">Юрлицо ссылки не совпадает с настройкой установки.</p> : valid ? <Book key={chosen} org={Number(chosen)} onEntry={onEntry} /> : <p>Выберите юридическое лицо. Данные других книг не объединяются.</p>}
+    {org !== undefined && org !== selected ? <p role="alert">Юрлицо ссылки не совпадает с настройкой установки.</p> : valid
+      ? <Book key={chosen} org={Number(chosen)} onEntry={onEntry} initialBudget={initialBudget} onBudgetChanged={onBudgetChanged} />
+      : <p>Выберите юридическое лицо. Данные других книг не объединяются.</p>}
   </section>;
 }
 
-function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void }) {
+function Book({ org, onEntry, initialBudget, onBudgetChanged }: {
+  org: number; onEntry?: OpenExpenseEntry; initialBudget?: BudgetSelection; onBudgetChanged?: () => void;
+}) {
   const [ctx, setCtx] = useState<api.Context | null>(null);
   const [view, setView] = useState<api.BudgetView | null>(null);
   const [accrualActuals, setAccrualActuals] = useState<ActualSlice | null>(null);
@@ -151,10 +179,10 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(true);
-  const [year, setYear] = useState(String(new Date().getFullYear()));
-  const [currency, setCurrency] = useState("");
-  const [basis, setBasis] = useState<"" | "cash" | "accrual">("");
-  const [actualMonth, setActualMonth] = useState(String(new Date().getMonth() + 1));
+  const [year, setYear] = useState(initialBudget?.month.slice(0, 4) ?? String(new Date().getFullYear()));
+  const [currency, setCurrency] = useState(initialBudget ? "BYN" : "");
+  const [basis, setBasis] = useState<"" | api.BudgetBasis>(initialBudget?.basis ?? "");
+  const [actualMonth, setActualMonth] = useState(String(initialBudget ? Number(initialBudget.month.slice(5)) : new Date().getMonth() + 1));
   const [evidence, setEvidence] = useState("");
   const [code, setCode] = useState("");
   const [title, setTitle] = useState("");
@@ -174,14 +202,14 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
     return true; // Durable journal stays in storage for its original principal.
   }
   async function load(token: number) {
-    const current = await api.context(org);
+    const current = await api.context(org, undefined, basis);
     if (token !== epoch.current) return;
     contextRef.current = current;
     setCtx(current); setView(null); setAccrualActuals(null); setCashActuals(null); setCells({}); setHistory(""); setSaved({ raw: null, attempt: null });
     const scope = { org, principal: current.principal };
     const next = await api.journal(scope);
-    const data = configured && basis ? await api.getBudgets(scope, Number(year), basis) : null;
-    const slices = configured ? await Promise.allSettled([
+    const data = configured && basis ? await api.getBudgets(scope, Number(year), basis, Number(actualMonth)) : null;
+    const slices = configured && (basis === "cash" || basis === "accrual") ? await Promise.allSettled([
       api.getActuals(scope, Number(year), Number(actualMonth), "accrual"),
       api.getActuals(scope, Number(year), Number(actualMonth), "cash"),
     ]) : null;
@@ -192,7 +220,10 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
     if (data) {
       const latest = data.versions[0];
       const inputs: Record<number, string[]> = {};
-      for (const a of current.catalog.articles.filter(a => a.active)) inputs[a.id] = Array(12).fill("");
+      const cashflowGroups = new Set(current.catalog.groups.filter(group => group.budget_cashflow).map(group => group.id));
+      for (const a of current.catalog.articles.filter(a => a.active && (basis !== "bdds" || cashflowGroups.has(a.group_id)))) {
+        inputs[a.id] = Array(12).fill("");
+      }
       for (const row of latest?.lines ?? []) inputs[row.article_id] = row.months.map(v => v ?? "");
       setCells(inputs);
     }
@@ -236,7 +267,10 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
     if (token !== epoch.current) return;
     setSaved(result.journal);
     await load(token);
-    if (token === epoch.current) setNotice(`Команда подтверждена. Квитанция ${result.receipt.request_key}.`);
+    if (token === epoch.current) {
+      setNotice(`Команда подтверждена. Квитанция ${result.receipt.request_key}.`);
+      if (kind === "budget" || kind === "approval") onBudgetChanged?.();
+    }
     return result.receipt;
   }
   function catalog(action: api.CatalogBody["action"], target_id: number | null = null) {
@@ -253,8 +287,12 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
       if (!ctx || !view || !basis || !configured) return;
       const lines = Object.entries(cells).map(([id, values]) => ({ article_id: Number(id), months: values.map(v => {
         const input = v.trim(); if (!input) return null;
-        if (!/^(0|[1-9][0-9]{0,15})([.,][0-9]{1,2})?$/.test(input)) throw new Error("Сумма: неотрицательное число, максимум две цифры после запятой.");
-        const [whole, fraction = ""] = input.replace(",", ".").split("."); return `${whole}.${fraction.padEnd(2, "0")}`;
+        if (!/^-?(0|[1-9][0-9]{0,15})([.,][0-9]{1,2})?$/.test(input) || (input.startsWith("-") && basis !== "bdds")) {
+          throw new Error("Введите сумму с точностью до копеек. Отрицательные выплаты доступны в БДДС.");
+        }
+        const [whole, fraction = ""] = input.replace(",", ".").split(".");
+        const normalized = `${whole}.${fraction.padEnd(2, "0")}`;
+        return normalized === "-0.00" ? "0.00" : normalized;
       }) })).sort((a, b) => a.article_id - b.article_id);
       await send(token, "budget", { request_key: crypto.randomUUID(), expected_revision: view.versions[0]?.revision ?? 0,
         expected_catalog_revision: ctx.catalog.revision, year: Number(year), currency: "BYN", basis, evidence: evidence.trim(), lines });
@@ -283,7 +321,10 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
       const result = await api.dispatch(saved, mode);
       if (token !== epoch.current) return;
       setSaved(result.journal); await load(token);
-      if (token === epoch.current) setNotice(`Исходная команда подтверждена: ${result.receipt.request_key}.`);
+      if (token === epoch.current) {
+        setNotice(`Исходная команда подтверждена: ${result.receipt.request_key}.`);
+        if (saved.attempt?.kind === "budget" || saved.attempt?.kind === "approval") onBudgetChanged?.();
+      }
     });
   }
   function configure(action: () => void) { action(); setView(null); setAccrualActuals(null); setCashActuals(null); setCells({}); setHistory(""); }
@@ -296,12 +337,18 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
   const planLabel = view?.approved_plan ? `утверждённая версия ${view.approved_plan.budget_revision}`
     : planBudget ? `черновик версии ${planBudget.revision}` : null;
   const planActuals = basis === "cash" ? cashActuals?.actuals ?? null : accrualActuals?.actuals ?? null;
+  const commitments = view?.actuals.commitments;
+  const commitmentsDate = commitments?.as_of?.split("-").reverse().join(".");
   const planFactRows = (() => {
     const rows = new Map<number, { article_id: number; group: string; article: string; plan: string | null; actual: string | null; lines: number }>();
-    for (const line of planBudget?.lines ?? []) rows.set(line.article_id, {
-      article_id: line.article_id, group: line.article_snapshot.group.title, article: line.article_snapshot.title,
-      plan: line.months[Number(actualMonth) - 1] ?? null, actual: null, lines: 0,
-    });
+    const missingArticleActual = planActuals?.coverage === "complete" && planActuals.unmatched_lines === 0 ? "0.00" : null;
+    for (const line of planBudget?.lines ?? []) {
+      const plan = line.months[Number(actualMonth) - 1] ?? null;
+      rows.set(line.article_id, {
+        article_id: line.article_id, group: line.article_snapshot.group.title, article: line.article_snapshot.title,
+        plan, actual: plan === null ? null : missingArticleActual, lines: 0,
+      });
+    }
     for (const actual of planActuals?.rows ?? []) {
       const current = rows.get(actual.article_id);
       rows.set(actual.article_id, {
@@ -328,7 +375,9 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
     <div className="flex flex-wrap gap-3">
       <label>Год <input aria-label="Год бюджета" className={field} value={year} disabled={busy} onChange={e => configure(() => setYear(e.target.value))} /></label>
       <label>Валюта <select aria-label="Валюта бюджета" className={field} value={currency} disabled={busy} onChange={e => configure(() => setCurrency(e.target.value))}><option value="">Выберите валюту</option><option value="BYN">BYN</option></select></label>
-      <label>Основа <select aria-label="Основа бюджета" className={field} value={basis} disabled={busy} onChange={e => configure(() => setBasis(e.target.value as typeof basis))}><option value="">Выберите основу</option><option value="cash">Денежные выплаты</option><option value="accrual">Начисления</option></select></label>
+      <label>Основа <select aria-label="Основа бюджета" className={field} value={basis} disabled={busy} onChange={e => configure(() => setBasis(e.target.value as typeof basis))}><option value="">Выберите основу</option>
+        {Object.entries(budgetLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label>
       <label>Месяц факта <select aria-label="Месяц факта" className={field} value={actualMonth} disabled={busy} onChange={e => configure(() => setActualMonth(e.target.value))}>{monthNames.map((name, index) => <option key={name} value={index + 1}>{name}</option>)}</select></label>
       <button className={button} disabled={busy || !configured} onClick={() => void run(load)}>Загрузить бюджет</button>
     </div>
@@ -337,6 +386,10 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
       <label className="block">Основание изменения <input aria-label="Основание изменения" className={`${field} w-full`} value={evidence} disabled={!editable} onChange={e => setEvidence(e.target.value)} /></label>
       <details><summary>Справочник групп и статей</summary>
         <p className="my-2 text-sm">Контрагент, договор, офис/склад и подразделение не являются статьями расходов. Управление справочником доступно главному бухгалтеру.</p>
+        {basis === "bdr" && !ctx.catalog.groups.some(g => g.budget_income)
+          && <button className={button} disabled={!chief || !evidence.trim()} onClick={() => catalog("income_template")}>Добавить статьи доходов из шаблона</button>}
+        {basis === "bdds" && !ctx.catalog.groups.some(g => g.budget_cashflow)
+          && <button className={button} disabled={!chief || !evidence.trim()} onClick={() => catalog("cashflow_template")}>Добавить статьи движения денег из шаблона</button>}
         {!ctx.catalog.groups.length && <div className="rounded border border-line p-3"><p>Шаблон: 6 групп и 15 статей. Создаст только справочник в книге № {org}, без сумм и операций.</p>
           <ul>{ctx.template.map(g => <li key={g.code}>{g.title}: {g.articles.map(a => a.title).join("; ")}</li>)}</ul>
           <button className={button} disabled={!chief || !evidence.trim()} onClick={() => catalog("template")}>Создать справочник из шаблона в этой организации</button></div>}
@@ -363,7 +416,11 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
         const quality = fact?.actuals ? `Покрытие: ${fact.actuals.coverage}. ${fact.actuals.reason}` : fact?.error ? `Покрытие: неизвестно. ${fact.error}` : "Данные ещё не загружены.";
         return <div key={String(label)} aria-label={String(label)} className="rounded border border-line p-3"><strong>{label}</strong><p>{value}</p><p className="text-xs text-muted">{quality}</p></div>;
       })}
-      <div aria-label="Непогашенные обязательства" className="rounded border border-line p-3"><strong>Непогашенные обязательства</strong><p>— Неизвестно</p><p className="text-xs text-muted">Адаптер подтверждённых обязательств не подключён; разность начислений и оплат не используется.</p></div>
+      <div aria-label="Непогашенные обязательства" className="rounded border border-line p-3"><strong>Непогашенные обязательства</strong>
+        <p>{commitments?.amount != null ? `${commitments.amount} BYN` : "— Неизвестно"}</p>
+        <p className="text-xs text-muted">{commitmentsDate ? `На ${commitmentsDate}. ` : ""}{commitments?.reason ?? "Загрузите бюджет за выбранный месяц."}</p>
+        {commitments?.amount == null && <p className="text-xs text-muted">Разность начислений и оплат не используется для расчёта обязательств.</p>}
+      </div>
     </div>
     <ActualsPanel key={`accrual/${org}/${ctx?.principal ?? ""}/${accrualActuals?.actuals?.year ?? ""}/${accrualActuals?.actuals?.month ?? ""}/${accrualActuals?.actuals?.basis ?? ""}`} title="Фактические начисления расходов" actuals={accrualActuals?.actuals ?? null} error={accrualActuals?.error ?? null} scope={{ org, principal: ctx?.principal ?? "" }} onEntry={onEntry} catalog={ctx?.catalog ?? null} canAttribute={editable} onConfirmAttribution={confirmAttribution} />
     <ActualsPanel key={`cash/${org}/${ctx?.principal ?? ""}/${cashActuals?.actuals?.year ?? ""}/${cashActuals?.actuals?.month ?? ""}/${cashActuals?.actuals?.basis ?? ""}`} title="Фактические оплаты расходов" actuals={cashActuals?.actuals ?? null} error={cashActuals?.error ?? null} scope={{ org, principal: ctx?.principal ?? "" }} onEntry={onEntry} catalog={ctx?.catalog ?? null} canAttribute={editable} onConfirmAttribution={confirmAttribution} />
@@ -376,7 +433,7 @@ function Book({ org, onEntry }: { org: number; onEntry?: (id: number) => void })
         return <tr key={row.article_id}><th className="p-2 text-left">{row.group} / {row.article}</th><td className="p-2 text-right">{row.plan === null ? "не запланировано" : `${row.plan} BYN`}</td><td className="p-2 text-right">{row.actual === null ? "нет факта" : `${row.actual} BYN`}</td><td className="p-2 text-right">{delta === null ? "—" : `${delta} BYN`}</td><td className="p-2 text-right">{percent ?? (row.plan === "0.00" && row.actual !== null ? "— (план 0)" : "—")}</td></tr>;
       })}</tbody></table></div></div>}
     {view && ctx && <>
-      <h3 className="font-semibold">Черновик {view.year} · BYN · {view.basis === "cash" ? "денежные выплаты" : "начисления"}</h3>
+      <h3 className="font-semibold">Черновик {view.year} · BYN · {budgetLabels[view.basis]}</h3>
       <p>Последняя версия: {view.versions[0]?.revision ?? "ещё нет"}. Сохранение создаст новую версию; прежние останутся в истории.</p>
       {!Object.keys(cells).length ? <p>Создайте статьи расходов, чтобы подготовить черновик.</p> : <div className="overflow-x-auto"><table className="text-sm"><thead><tr><th>Группа / статья</th>{monthNames.map(m => <th key={m}>{m}</th>)}</tr></thead>
         <tbody>{Object.entries(cells).map(([id, values]) => { const a = ctx.catalog.articles.find(a => a.id === Number(id)); const g = ctx.catalog.groups.find(g => g.id === a?.group_id);

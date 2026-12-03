@@ -181,7 +181,7 @@ it("matches a cash budget only with cash actuals", async () => {
   expect(screen.getByLabelText("План-факт расходов")).toHaveTextContent("80.00 BYN");
   expect(screen.getByLabelText("План-факт расходов")).toHaveTextContent("-20.00 BYN");
   expect(screen.getByLabelText("План-факт расходов")).not.toHaveTextContent("140.00 BYN");
-  expect(api.getBudgets).toHaveBeenLastCalledWith({ org: 1, principal: "chief" }, 2026, "cash");
+  expect(api.getBudgets).toHaveBeenLastCalledWith({ org: 1, principal: "chief" }, 2026, "cash", 1);
 });
 
 it("keeps accrual visible when cash is unavailable and never derives commitments", async () => {
@@ -204,7 +204,7 @@ it("keeps accrual visible when cash is unavailable and never derives commitments
   expect(screen.getByLabelText("Начислено")).toHaveTextContent("140.00 BYN");
   expect(screen.getByLabelText("Оплачено")).toHaveTextContent("— Неизвестно");
   expect(screen.getByLabelText("Непогашенные обязательства")).toHaveTextContent("— Неизвестно");
-  expect(screen.getByLabelText("Непогашенные обязательства")).toHaveTextContent("разность начислений и оплат не используется");
+  expect(screen.getByLabelText("Непогашенные обязательства")).toHaveTextContent(/разность начислений и оплат не используется/i);
 });
 
 it("opens a listed unmatched entry without replacing the fact on list failure", async () => {
@@ -220,7 +220,7 @@ it("opens a listed unmatched entry without replacing the fact on list failure", 
   const accrualPanel = await screen.findByLabelText("Фактические начисления расходов");
   fireEvent.click(within(accrualPanel).getByRole("button", { name: "Показать неразнесённые строки" }));
   fireEvent.click(await screen.findByRole("button", { name: "Открыть проводку" }));
-  expect(onEntry).toHaveBeenCalledWith(7);
+  expect(onEntry).toHaveBeenCalledWith(7, expect.any(HTMLButtonElement), expect.objectContaining({ entry_id: 7, line_id: 8 }));
 });
 
 it.each(["month", "basis", "scope"] as const)("drops an unmatched response from the previous %s", async dimension => {

@@ -9,6 +9,7 @@ import { FinanceLedgerBalance } from "./finance-ledger-balance";
 import { FinanceLedgerCashflow } from "./finance-ledger-cashflow";
 import { FinanceLedgerGroup } from "./finance-ledger-group";
 import { FinanceLedgerPnl } from "./finance-ledger-pnl";
+import { TreasuryPlanning } from "./treasury-planning";
 
 // ──────────────────────────── Контракты ответов /finance/* ────────────────────────────
 
@@ -205,6 +206,9 @@ type TabId =
   | "aging"
   | "cashflow"
   | "calendar"
+  | "budget"
+  | "operational-calendar"
+  | "operational-aging"
   | "margin"
   | "group"
   | "pnl"
@@ -214,9 +218,12 @@ type TabId =
 const TABS: { id: TabId; label: string }[] = [
   { id: "summary", label: "Касса и маржа" },
   { id: "payments", label: "Платежи" },
-  { id: "aging", label: "Aging" },
-  { id: "cashflow", label: "Cash-flow" },
+  { id: "aging", label: "Долги" },
   { id: "calendar", label: "Календарь" },
+  { id: "budget", label: "Бюджет" },
+  { id: "cashflow", label: "Cash-flow" },
+  { id: "operational-calendar", label: "Календарь по счетам" },
+  { id: "operational-aging", label: "Сводка сроков" },
   { id: "margin", label: "Маржа" },
   { id: "group", label: "Обзор группы" },
   { id: "pnl", label: "P&L" },
@@ -227,16 +234,28 @@ const TABS: { id: TabId; label: string }[] = [
 
 // ──────────────────────────── Главный экран ────────────────────────────
 
-export function FinanceView({ initialTab }: { initialTab?: string } = {}) {
+export function FinanceView({ initialTab, treasuryQuery = "" }: { initialTab?: string; treasuryQuery?: string } = {}) {
   const [tab, setTab] = useState<TabId>(() =>
     TABS.some((item) => item.id === initialTab) ? (initialTab as TabId) : "summary",
   );
+  const treasury = tab === "aging" || tab === "calendar" || tab === "budget";
+  const treasuryTabs = ["aging", "calendar", "budget"];
+  const tabButton = (item: (typeof TABS)[number]) => (
+    <button key={item.id} type="button" aria-pressed={tab === item.id} onClick={() => {
+      setTab(item.id);
+      const query = new URLSearchParams(window.location.search);
+      query.set("tab", item.id);
+      window.history.replaceState(null, "", `?${query}`);
+    }} className={`-mb-px min-h-10 border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
+      tab === item.id ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink"
+    }`}>{item.label}</button>
+  );
 
   return (
-    <main className="flex-1 overflow-auto p-6">
+    <main className="min-w-0 flex-1 overflow-auto p-3 sm:p-6">
       <div>
         <h1 className="text-xl font-bold text-ink">Финансы</h1>
-        <p className="mt-1 text-sm text-muted">
+        {!treasury && <><p className="mt-1 text-sm text-muted">
           Операционный срез: касса (ДДС-lite), фактическая маржа, AR/AP-aging, прогноз
           движения денег и сверка с 1С.
         </p>
@@ -245,32 +264,26 @@ export function FinanceView({ initialTab }: { initialTab?: string } = {}) {
           <Link className="text-accent underline" href="/erp/accounting">Бухгалтерии</Link>.
           ЭСЧФ и интеграция с 1С сохраняют переходный статус до отдельных проверок;
           1С остаётся архивом истории и источником сверки до приёмки пилота.
-        </p>
+        </p></>}
       </div>
 
-      <div className="mt-4 flex flex-wrap gap-1 border-b border-line">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            type="button"
-            onClick={() => setTab(t.id)}
-            className={`-mb-px border-b-2 px-3 py-2 text-sm font-medium transition-colors ${
-              tab === t.id
-                ? "border-ink text-ink"
-                : "border-transparent text-muted hover:text-ink"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+      <nav aria-label="Разделы финансов" className="mt-3 flex flex-wrap gap-1 border-b border-line">
+        {TABS.filter(item => !treasury || treasuryTabs.includes(item.id)).map(tabButton)}
+      </nav>
+      {treasury && <details className="mt-2">
+        <summary className="text-sm text-muted">Другие финансовые отчёты</summary>
+        <nav aria-label="Другие финансовые отчёты" className="flex flex-wrap gap-1">
+          {TABS.filter(item => !treasuryTabs.includes(item.id)).map(tabButton)}
+        </nav>
+      </details>}
 
       <div className="mt-4">
         {tab === "summary" && <SummaryTab />}
         {tab === "payments" && <PaymentsTab />}
-        {tab === "aging" && <AgingTab />}
+        {treasury && <TreasuryPlanning key={tab} tab={tab} query={treasuryQuery} />}
+        {tab === "operational-aging" && <AgingTab />}
         {tab === "cashflow" && <CashflowTab />}
-        {tab === "calendar" && <CalendarTab />}
+        {tab === "operational-calendar" && <CalendarTab />}
         {tab === "margin" && <MarginTab />}
         {tab === "group" && <FinanceLedgerGroup />}
         {tab === "pnl" && <FinanceLedgerPnl />}

@@ -45,6 +45,8 @@ export type DealCardStepAttempt = {
   expectedStage: string;
 };
 
+export type DealCardStepReplay = DealCardStepAttempt & { bodyJson: string };
+
 type StepReceipt = DealCardStepScope & {
   version: number;
   state: string;
@@ -142,7 +144,7 @@ export async function saveDealCardStep(input: {
   fields?: DealCardStepFields;
   prepareTenderSubmission?: boolean;
   session: string | null;
-}): Promise<DealCardStepSave> {
+}): Promise<DealCardStepSave<DealCardStepReplay>> {
   const { scope } = input;
   const key = crypto.randomUUID();
   const path = `/api/sales/deals/${input.dealId}/next-step-task-commands`;
@@ -172,9 +174,9 @@ export async function saveDealCardStep(input: {
   const commandHash = await sha256Hex({ deal_id: context.deal_id, ...body });
   if (captureAuthGeneration() !== input.session) throw new Error("Сеанс изменился. Откройте форму заново.");
   const bodyJson = JSON.stringify(body);
-  const attempt: DealCardStepAttempt = {
+  const attempt: DealCardStepReplay = {
     path, key, commandHash, scope, actor: context.current_principal, nextStep: body.next_step, dueAt: body.next_step_at,
-    ownerId: input.ownerId ?? snapshot.owner_id, session: input.session, expectedStage: snapshot.stage,
+    ownerId: input.ownerId ?? snapshot.owner_id, session: input.session, expectedStage: snapshot.stage, bodyJson,
   };
   return postCardStep(attempt, bodyJson);
 }
@@ -199,4 +201,36 @@ async function postCardStep<T extends DealCardStepAttempt>(attempt: T, bodyJson:
     // A response may be lost after commit. Check the exact receipt.
   }
   return reconcileDealCardStep(attempt);
+}
+
+export async function retryDealCardStep(attempt: DealCardStepReplay): Promise<DealCardStepSave<DealCardStepReplay>> {
+  const match = attempt.path.match(/^\/api\/sales\/deals\/([1-9]\d*)\/next-step-task-commands$/);
+  if (!match || !/^[0-9a-f]{64}$/.test(attempt.commandHash)) {
+    return { state: "rejected", message: "Черновик шага изменился. Откройте сделку заново." };
+  }
+  const dealId = Number(match[1]);
+  if (!Number.isSafeInteger(dealId)) {
+    return { state: "rejected", message: "Черновик шага изменился. Откройте сделку заново." };
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    body = JSON.parse(attempt.bodyJson) as Record<string, unknown>;
+  } catch {
+    return { state: "rejected", message: "Черновик шага изменился. Откройте сделку заново." };
+  }
+  if (body.version !== 5 || body.kind !== "other" || body.request_key !== attempt.key
+    || body.organization_id !== attempt.scope.organization_id
+    || body.installation_revision !== attempt.scope.installation_revision
+    || body.expected_principal !== attempt.actor || body.expected_stage !== attempt.expectedStage
+    || body.next_step !== attempt.nextStep || body.next_step_at !== attempt.dueAt
+    || (body.owner_id !== null && body.owner_id !== attempt.ownerId)
+    || await sha256Hex({ deal_id: dealId, ...body }) !== attempt.commandHash) {
+    return { state: "rejected", message: "Черновик шага изменился. Откройте сделку заново." };
+  }
+  if (captureAuthGeneration() !== attempt.session) return { state: "unconfirmed", attempt };
+
+  const current = await reconcileDealCardStep(attempt);
+  if (current.state === "saved" || captureAuthGeneration() !== attempt.session) return current;
+  return postCardStep(attempt, attempt.bodyJson);
 }

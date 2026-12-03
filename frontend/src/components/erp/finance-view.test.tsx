@@ -107,7 +107,7 @@ describe("FinanceView", () => {
     const calendar = { as_of: "2026-07-19", currency: "BYN", mode: "day", opening_balance: "5678.00", weeks: [],
       buckets: [{ bucket_start: "2026-07-20", inflow: "0.00", outflow: "0.00", net: "0.00", cumulative: "5678.00" }], not_dated: { inflow: "0.00", outflow: "0.00" } };
     responders["finance/cashflow-forecast"] = calendar;
-    render(<FinanceView initialTab="calendar" />);
+    render(<FinanceView initialTab="operational-calendar" />);
     await screen.findAllByText(byn("5678"));
     const resolves: ((value: ReturnType<typeof respond>) => void)[] = [];
     fetchMock.mockImplementation(input => String(input).includes("cashflow-forecast")
@@ -138,7 +138,7 @@ describe("FinanceView", () => {
       buckets: [{ bucket_start: "2026-07-20", inflow: "0.00", outflow: "0.00", net: "0.00", cumulative: "1234.00" }],
       not_dated: { inflow: "0.00", outflow: "0.00" },
     };
-    render(<FinanceView initialTab="calendar" />);
+    render(<FinanceView initialTab="operational-calendar" />);
     await screen.findByRole("option", { name: /bank-1/ });
     await screen.findAllByText(byn("1234"));
     let resolve!: (value: ReturnType<typeof respond>) => void;
@@ -153,7 +153,7 @@ describe("FinanceView", () => {
   });
 
   it.each(["100.001", "1e3", "9007199254740991", "70368744177664.01"])("банковский остаток %s не отправляется с ошибочной точностью", async (opening) => {
-    render(<FinanceView initialTab="calendar" />);
+    render(<FinanceView initialTab="operational-calendar" />);
     fireEvent.click(await screen.findByRole("button", { name: "+ Завести счёт" }));
     fireEvent.change(screen.getByPlaceholderText("main"), { target: { value: "bank" } });
     fireEvent.change(screen.getByPlaceholderText("Расчётный счёт BYN"), { target: { value: "Банк" } });
@@ -164,7 +164,7 @@ describe("FinanceView", () => {
   });
 
   it.each(["0", "100.01", "-100.01", "999999999999.99"])("допустимый банковский остаток %s сохраняется", async (opening) => {
-    render(<FinanceView initialTab="calendar" />);
+    render(<FinanceView initialTab="operational-calendar" />);
     fireEvent.click(await screen.findByRole("button", { name: "+ Завести счёт" }));
     fireEvent.change(screen.getByPlaceholderText("main"), { target: { value: "bank" } });
     fireEvent.change(screen.getByPlaceholderText("Расчётный счёт BYN"), { target: { value: "Банк" } });
@@ -187,7 +187,7 @@ describe("FinanceView", () => {
     expect(screen.getByRole("heading", { name: "Финансы" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Бухгалтерии" })).toHaveAttribute("href", "/erp/accounting");
     expect(screen.getByText(/1С остаётся архивом истории и источником сверки до приёмки пилота/)).toBeInTheDocument();
-    for (const label of ["Касса и маржа", "Платежи", "Aging", "Cash-flow", "P&L", "Баланс", "Сверка 1С"]) {
+    for (const label of ["Касса и маржа", "Платежи", "Долги", "Календарь", "Бюджет", "Сводка сроков", "Cash-flow", "P&L", "Баланс", "Сверка 1С"]) {
       expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
     }
   });
@@ -361,7 +361,7 @@ describe("FinanceView", () => {
     };
     render(<FinanceView />);
     await screen.findByText("Касса (ДДС-lite)");
-    fireEvent.click(screen.getByRole("button", { name: "Aging" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сводка сроков" }));
 
     expect(await screen.findByText(/Дебиторка \(AR\)/)).toBeInTheDocument();
     expect(screen.getByText(/Кредиторка \(AP\)/)).toBeInTheDocument();
@@ -568,7 +568,7 @@ describe("FinanceView", () => {
     };
     render(<FinanceView />);
     await screen.findByText("Касса (ДДС-lite)");
-    fireEvent.click(screen.getByRole("button", { name: "Календарь" }));
+    fireEvent.click(screen.getByRole("button", { name: "Календарь по счетам" }));
 
     expect(await screen.findByText(/main · Расчётный/)).toBeInTheDocument();
     expect(await screen.findByText("На горизонте нет ни одного датированного платежа.")).toBeInTheDocument();
@@ -593,7 +593,7 @@ describe("FinanceView", () => {
   it("форма счёта: пустые код/название не постятся и показывают ошибку валидации", async () => {
     render(<FinanceView />);
     await screen.findByText("Касса (ДДС-lite)");
-    fireEvent.click(screen.getByRole("button", { name: "Календарь" }));
+    fireEvent.click(screen.getByRole("button", { name: "Календарь по счетам" }));
 
     fireEvent.click(await screen.findByRole("button", { name: "+ Завести счёт" }));
     fireEvent.click(screen.getByRole("button", { name: "Создать" }));

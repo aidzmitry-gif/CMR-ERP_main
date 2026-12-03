@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { DealLossControl } from "@/components/kanban/lose-deal-modal";
 import { DealDocumentWorkspace } from "@/components/deal-document-workspace";
 import { DealShipmentRegisterLink } from "@/components/deal-document-register";
@@ -37,10 +38,44 @@ import { currentAccessToken, currentDevUsername, currentRole } from "@/lib/role-
 import { PROGRESSION_STAGES, STAGE_BY_ID, type SalesStage } from "@/lib/sales-stages";
 import type { DealDetail } from "@/lib/types";
 
-export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string; workReturn?: string }> }) {
+const ANALYTICS_FILTERS = ["funnel", "as_of", "window_days", "owner_id", "detail"] as const;
+const ANALYTICS_DETAIL_PATTERN = /^(?:overdue|today|missing|unknown_due_date|attention:[A-Za-z0-9._-]{1,48}|stage:[A-Za-z0-9._-]{1,48}|(?:completed|observing|excluded|speed|prior):\d{1,4})$/;
+
+function analyticsReturnHref(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 512) return null;
+  const query = new URLSearchParams(value);
+  const keys = Array.from(query.keys());
+  if (!keys.length || keys.some(key => !ANALYTICS_FILTERS.includes(key as typeof ANALYTICS_FILTERS[number])
+    || query.getAll(key).length !== 1)) return null;
+
+  const funnel = query.get("funnel");
+  const asOf = query.get("as_of");
+  const windowDays = query.get("window_days");
+  const ownerId = query.get("owner_id");
+  const detail = query.get("detail");
+  if ((funnel !== null && !/^[A-Za-z0-9_-]{1,64}$/.test(funnel))
+    || (asOf !== null && !/^\d{4}-\d{2}-\d{2}$/.test(asOf))
+    || (windowDays !== null && !["7", "14", "30"].includes(windowDays))
+    || (ownerId !== null && (!/^[1-9]\d{0,8}$/.test(ownerId) || !Number.isSafeInteger(Number(ownerId))))
+    || (detail !== null && !ANALYTICS_DETAIL_PATTERN.test(detail))) return null;
+  if (asOf !== null) {
+    const parsedDate = new Date(`${asOf}T00:00:00Z`);
+    if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== asOf) return null;
+  }
+
+  const normalized = new URLSearchParams();
+  for (const key of ANALYTICS_FILTERS) {
+    const filter = query.get(key);
+    if (filter !== null) normalized.set(key, filter);
+  }
+  return `/crm/deals/analytics?${normalized.toString()}`;
+}
+
+export default async function DealDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<{ org?: string; invoice?: string; boardReturn?: string; workReturn?: string; analyticsReturn?: string | string[] }> }) {
   const { id } = await params;
   const query = await searchParams ?? {};
   const positive = (v: unknown): v is string => typeof v === "string" && /^[1-9]\d*$/.test(v) && Number.isSafeInteger(Number(v));
+  const analyticsHref = analyticsReturnHref(query.analyticsReturn);
   const documentOrg = positive(query.org) ? query.org : undefined;
   const documentId = documentOrg && positive(query.invoice) ? Number(query.invoice) : undefined;
   const roles = await currentRole();
@@ -83,7 +118,9 @@ export default async function DealDetailPage({ params, searchParams }: { params:
     <AppShell crumbs={["CRM", "Сделки", d.number || "сделка"]}>
       <div className="flex-1 overflow-y-auto bg-canvas text-ink">
         <div className="mx-auto max-w-[1280px] px-[22px] pb-10 pt-[18px]">
-        <DealBoardBackLink dealId={id} token={query.boardReturn} workToken={query.workReturn} />
+        {analyticsHref
+          ? <Link href={analyticsHref} className="mb-3 inline-block text-sm font-semibold text-accent underline">← К списку в аналитике</Link>
+          : <DealBoardBackLink dealId={id} token={query.boardReturn} workToken={query.workReturn} />}
 
         {/* ── ШАПКА ── */}
         <Card className="mb-3.5 px-[18px] py-[13px]">
