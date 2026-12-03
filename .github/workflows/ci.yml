@@ -162,6 +162,7 @@ jobs:
           PRODUCER_PG_EVIDENCE_DIR: ${{ runner.temp }}/backend-shard/producer-pg-evidence
         shell: bash
         run: |
+          python -c 'import connectors.bitrix, connectors.gdrive, connectors.onec'
           evidence="$RUNNER_TEMP/backend-shard"
           mkdir -p "$evidence"
           COVERAGE_FILE="$evidence/coverage-data.$SHARD_INDEX" python -m pytest -q \
