@@ -321,6 +321,27 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     assert [month["closing"] for month in balances] == [
         {"debit_cents": amount, "credit_cents": amount} for amount in (700, 1200, 1700)
     ]
+    readiness_path = f"/accounting/organizations/{org_id}/quarters/2026-Q3/financial-closing-readiness"
+    readiness_params = {"automatic_evidence": True, "include_cost_review": True}
+    readiness = await api.get(readiness_path, params=readiness_params)
+    assert readiness.status_code == 200, readiness.text
+    result = readiness.json()
+    historical_cutover = {"receipt_id": closed["receipt_id"], "digest": closed["digest"]}
+    basis = {
+        "organization_id": org_id,
+        "quarter": "2026-Q3",
+        "historical_cutover": historical_cutover,
+        "months": [{"month": month, "status": "closed", "blocker": None} for month in trial["months"]],
+    }
+    assert result["status"] == "closed"
+    assert result["historical_cutover"] == historical_cutover
+    assert result["basis_digest"] == checksum(basis)
+    replayed_readiness = await api.get(readiness_path, params=readiness_params)
+    assert replayed_readiness.status_code == 200, replayed_readiness.text
+    replayed_result = replayed_readiness.json()
+    assert replayed_result["status"] == "closed"
+    assert replayed_result["historical_cutover"] == historical_cutover
+    assert replayed_result["basis_digest"] == result["basis_digest"]
     async with factory() as session:
         receipts = (await session.scalars(select(Audit).where(
             Audit.organization_id == org_id, Audit.action.in_(controls),

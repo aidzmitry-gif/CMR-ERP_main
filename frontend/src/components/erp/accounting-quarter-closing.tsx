@@ -942,7 +942,7 @@ function QuarterWorkspace({ org, quarter, onBusyChange, onVatReview }: {
             })}>Открыть строку НДС</Button>}
           {readiness.status === "ready" && <p className="mt-1 text-sm text-muted">ERP закроет месяцы по порядку и сохранит отчёты.</p>}
         </div>
-        {uncertain
+        {uncertain && !cutover
           ? <Button disabled={busy} onClick={() => void closeQuarter()}>Проверить результат закрытия</Button>
           : activeId ? <Button disabled={busy} onClick={() => void openReport(activeId, cutover)}>Открыть сохранённые отчёты</Button>
             : readiness.status === "ready" ? <Button disabled={busy || loading} onClick={() => void closeQuarter()}>{busy ? "Закрываем квартал…" : "Закрыть квартал"}</Button>

@@ -350,6 +350,48 @@ it("opens all five reports from the verified cutover without sending a close com
   expect(view.getByText(/Редакция 1/)).toHaveTextContent("14.07.2026 · Редакция 1 · 85,00 BYN");
 });
 
+it("opens the verified 1C archive after an earlier close attempt lost its response", async () => {
+  const { quarter_receipt_id: receipt_id, ...basis } = closed;
+  const historical_cutover = { receipt_id, digest };
+  let imported = false;
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.endsWith("-history")) return response({ ...ready, receipts: [] });
+    if (url.includes("-readiness?")) return response(imported ? { ...basis, historical_cutover } : ready);
+    if (url.endsWith("-confirm") && !imported) {
+      expect(init?.method).toBe("POST");
+      throw new Error("Connection failed");
+    }
+    if (url.includes("-status/") && !imported) return response(null, 404);
+    expect(url).toBe("/api/accounting/organizations/9/quarters/2026-Q3/historical-onec-report/5?view=summary");
+    expect(init?.method).toBeUndefined();
+    return response({
+      ...historical_cutover, organization_id: ready.organization_id, quarter: ready.quarter,
+      report: {
+        ...reportPeriod, status: "closed_periods", pending_documents: 0, trial_balance: [],
+        balance: { equity: "120.00", difference: "0.00" },
+        historical_pnl: { totals: { net_profit: 0, net_sales: 0, gross_profit: 0, operating_profit: 0 } },
+        historical_cashflow: { opening_cents: 0, closing_cents: 0, activities: {} },
+        historical_vat: { signed_cents: {}, purchase_events: 0 },
+        historical_account_reconciliation: [],
+      },
+    });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const firstView = show();
+  fireEvent.click(await screen.findByRole("button", { name: "Закрыть квартал" }));
+  expect(await screen.findByRole("button", { name: "Проверить результат закрытия" })).toBeVisible();
+  firstView.unmount();
+
+  imported = true;
+  fetcher.mockClear();
+  show();
+  expect(await screen.findByRole("heading", { name: "Квартал закрыт" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Проверить результат закрытия" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Открыть сохранённые отчёты" }));
+  expect(await screen.findByText("Сохранённые отчёты")).toBeInTheDocument();
+  expect(fetcher.mock.calls.every(([, init]) => init?.method === undefined)).toBe(true);
+});
+
 it("refreshes readiness after a conflict without retrying the write", async () => {
   let attempted = false;
   const fetcher = vi.fn(async (url: string) => {
