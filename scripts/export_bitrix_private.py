@@ -51,6 +51,7 @@ ALLOWED = frozenset(method for _, method, _ in LISTS) | {
     "tasks.task.list", "tasks.task.get", "disk.attachedObject.get", "disk.file.get",
     "crm.item.get",
 }
+TASK_METHODS = frozenset({"tasks.task.list", "tasks.task.get"})
 SCHEMA_METHODS = {"deals": "crm.deal.fields", "contacts": "crm.contact.fields",
                   "leads": "crm.lead.fields"}
 
@@ -78,9 +79,11 @@ class BitrixReadOnly:
             # Keep signed download links on the server's direct network path.
             self.session.trust_env = False
 
-    def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def call(self, method: str, params: dict[str, Any], *, max_attempts: int = 4) -> dict[str, Any]:
         if method not in ALLOWED:
             raise ExportError("METHOD_NOT_ALLOWED")
+        if type(max_attempts) is not int or not 1 <= max_attempts <= 4:
+            raise ExportError("BAD_RETRY_CONFIGURATION")
         if method == "crm.company.list":
             company_filter = params.get("filter")
             company_ids = company_filter.get("@ID") if isinstance(company_filter, dict) else None
@@ -108,26 +111,30 @@ class BitrixReadOnly:
             if (params.get("SORT") != "ID" or params.get("ORDER") != "ASC"
                     or not (allowed_page or allowed_one)):
                 raise ExportError("CALL_SCOPE_VIOLATION")
-        for attempt in range(4):
+        for attempt in range(max_attempts):
             try:
                 response = self.session.post(
                     f"{self.webhook}/{method}.json", json=params,
                     timeout=45, allow_redirects=False,
                 )
             except requests.RequestException as exc:
-                if attempt == 3:
+                if attempt == max_attempts - 1:
                     raise ExportError("NETWORK_" + type(exc).__name__) from None
                 time.sleep(2**attempt)
                 continue
-            if response.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                 time.sleep(2**attempt)
                 continue
             if response.status_code != 200:
+                if method in TASK_METHODS and _is_insufficient_scope_response(response):
+                    raise ExportError("TASK_INSUFFICIENT_SCOPE")
                 raise ExportError("HTTP_" + str(response.status_code))
             try:
                 data = response.json()
             except ValueError:
                 raise ExportError("BAD_JSON") from None
+            if (method in TASK_METHODS and _is_insufficient_scope_data(data)):
+                raise ExportError("TASK_INSUFFICIENT_SCOPE")
             if not isinstance(data, dict) or "error" in data or "result" not in data:
                 raise ExportError("API_ERROR_OR_MISSING_RESULT")
             return data
@@ -167,8 +174,8 @@ class BitrixReadOnly:
                 raise ExportError("BAD_NEXT_OFFSET")
             start = next_start
 
-    def task_ids(self, *, pagination: dict[str, Any] | None = None) -> Iterator[str]:
-        """Read every visible task ID from the legacy 50-row REST API."""
+    def task_ids(self, *, pagination: dict[str, Any] | None = None, max_attempts: int = 4) -> Iterator[str]:
+        """Read visible task IDs only after validating their entire page."""
         start = 0
         fetched = 0
         expected: int | None = None
@@ -177,7 +184,7 @@ class BitrixReadOnly:
         while True:
             data = self.call("tasks.task.list", {
                 "order": {"ID": "asc"}, "filter": {}, "select": ["ID"], "start": start,
-            })
+            }, max_attempts=max_attempts)
             result = data["result"]
             if not isinstance(result, dict):
                 raise ExportError("BAD_TASK_PAGE")
@@ -189,22 +196,80 @@ class BitrixReadOnly:
             if expected is not None and total != expected:
                 raise ExportError("SOURCE_CHANGED_DURING_EXPORT")
             expected = total
+            fetched += len(rows)
+            if fetched > expected or (fetched < expected and len(rows) != 50):
+                raise ExportError("INCOMPLETE_TASK_PAGE_SET")
+            page_ids = []
             for row in rows:
                 task_id = str(row.get("id") or row.get("ID") or "")
                 if not re.fullmatch(r"[1-9][0-9]*", task_id) or task_id in seen:
                     raise ExportError("MISSING_OR_DUPLICATE_ID_tasks")
                 seen.add(task_id)
-                yield task_id
-            fetched += len(rows)
+                page_ids.append(task_id)
             page_sizes.append(len(rows))
+            yield from page_ids
             if fetched == expected:
                 if pagination is not None:
                     pagination.update({"scope": "visible_to_connection", "api_total": expected,
                                        "page_sizes": page_sizes, "task_ids_sha256": _task_ids_digest(seen)})
                 break
-            if not rows or fetched > expected or len(rows) != 50:
-                raise ExportError("INCOMPLETE_TASK_PAGE_SET")
             start += 50
+
+
+def _is_insufficient_scope_data(data: Any) -> bool:
+    return isinstance(data, dict) and type(data.get("error")) is str and data["error"] == "insufficient_scope"
+
+
+def _is_insufficient_scope_response(response: requests.Response) -> bool:
+    try:
+        data = response.json()
+    except (ValueError, requests.RequestException):
+        return False
+    return _is_insufficient_scope_data(data)
+
+
+def _task_scope_status(error: BaseException) -> str:
+    code = str(error)
+    if code == "TASK_INSUFFICIENT_SCOPE":
+        return "insufficient_scope"
+    if code == "HTTP_401":
+        return "http_401"
+    if code == "HTTP_403":
+        return "http_403"
+    if code.startswith("HTTP_"):
+        return "http_error"
+    if code.startswith("NETWORK_"):
+        return "network_error"
+    if code in {"BAD_TASK_PAGE", "BAD_NEXT_OFFSET", "MISSING_OR_DUPLICATE_ID_tasks",
+                "INCOMPLETE_TASK_PAGE_SET", "SOURCE_CHANGED_DURING_EXPORT", "TASK_DETAIL_MISMATCH"}:
+        return "invalid_response"
+    return "api_error"
+
+
+def probe_task_scope(client: BitrixReadOnly) -> dict[str, str]:
+    """Check list/get permission with one ID-only page, without claiming completeness."""
+    try:
+        task_id = next(client.task_ids(max_attempts=1), None)
+    except ExportError as exc:
+        return {"list": _task_scope_status(exc), "get": "unproven_list_unavailable"}
+    except Exception:
+        return {"list": "probe_error", "get": "unproven_list_unavailable"}
+
+    if task_id is None:
+        return {"list": "confirmed_empty", "get": "unproven_no_visible_task_id"}
+
+    try:
+        data = client.call("tasks.task.get", {"taskId": int(task_id), "select": ["ID"]}, max_attempts=1)
+        result = data.get("result")
+        task = result.get("task") if isinstance(result, dict) else None
+        returned_id = task.get("id") or task.get("ID") if isinstance(task, dict) else None
+        if not isinstance(task, dict) or str(returned_id) != task_id:
+            return {"list": "confirmed", "get": "invalid_response"}
+        return {"list": "confirmed", "get": "confirmed"}
+    except ExportError as exc:
+        return {"list": "confirmed", "get": _task_scope_status(exc)}
+    except Exception:
+        return {"list": "confirmed", "get": "probe_error"}
 
 
 def _task_ids_digest(task_ids: set[str]) -> str:
@@ -1576,11 +1641,17 @@ def main() -> int:
             print("CACHE_STAGED", len(summary["cache"]), len(summary["blocked_source_groups"]),
                   int(summary["ready_for_load"]))
             return 0
-        if sys.argv[1:] not in ([], ["binaries"]):
+        phase = sys.argv[1:]
+        if phase not in ([], ["binaries"], ["probe-task-scope"]):
             raise ExportError("BAD_PHASE")
         webhook = Path("/run/secrets/bitrix_webhook").read_text(encoding="utf-8").strip()
+        if phase == ["probe-task-scope"]:
+            result = probe_task_scope(BitrixReadOnly(webhook))
+            print("TASK_SCOPE_PROBE bounded_one_page=yes completeness=not_checked "
+                  f"list={result['list']} get={result['get']}")
+            return 0 if result == {"list": "confirmed", "get": "confirmed"} else 1
         summary = (export_binaries(webhook, Path("/metadata"), Path("/private"))
-                   if sys.argv[1:] else export(webhook, Path("/private")))
+                   if phase else export(webhook, Path("/private")))
     except ExportError as exc:
         print("EXPORT_FAILED", str(exc))
         return 1

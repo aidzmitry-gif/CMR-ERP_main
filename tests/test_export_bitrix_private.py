@@ -320,6 +320,155 @@ def test_task_list_paginates_all_ids_and_rejects_drift():
     assert failed_pagination == {}
 
 
+class TaskScopeSession:
+    def __init__(self, list_response=None, get_response=None):
+        self.list_response = list_response or Response({"result": {"tasks": [{"id": "101"}]}, "total": 1})
+        self.get_response = get_response or Response({"result": {"task": {"id": "101", "title": "PRIVATE_TITLE"}}})
+        self.calls = []
+
+    def post(self, url, *, json, timeout, allow_redirects):
+        assert not allow_redirects
+        method = url.rsplit("/", 1)[-1].removesuffix(".json")
+        self.calls.append((method, json))
+        if method == "tasks.task.list":
+            assert json == {"order": {"ID": "asc"}, "filter": {}, "select": ["ID"], "start": 0}
+            return self.list_response
+        if method == "tasks.task.get":
+            assert json == {"taskId": 101, "select": ["ID"]}
+            return self.get_response
+        pytest.fail("probe issued an unexpected API method")
+
+
+def _run_task_scope_cli(monkeypatch, session):
+    class SecretPath:
+        def __init__(self, path):
+            assert path == "/run/secrets/bitrix_webhook"
+
+        def read_text(self, *, encoding):
+            assert encoding == "utf-8"
+            return WEBHOOK
+
+    def no_export(*args, **kwargs):
+        pytest.fail("task scope probe fell through to a full export")
+
+    monkeypatch.setattr(module, "Path", SecretPath)
+    monkeypatch.setattr(module.sys, "argv", ["export_bitrix_private.py", "probe-task-scope"])
+    monkeypatch.setattr(module.requests, "Session", lambda: session)
+    monkeypatch.setattr(module.os, "umask", lambda _mask: 0)
+    monkeypatch.setattr(module, "export", no_export)
+    monkeypatch.setattr(module, "export_binaries", no_export)
+    return module.main()
+
+
+def test_task_scope_probe_uses_one_id_only_page_and_sanitizes_output(monkeypatch, capsys):
+    session = TaskScopeSession()
+    assert _run_task_scope_cli(monkeypatch, session) == 0
+    output = capsys.readouterr().out
+    assert output == (
+        "TASK_SCOPE_PROBE bounded_one_page=yes completeness=not_checked "
+        "list=confirmed get=confirmed\n"
+    )
+    assert "101" not in output and "PRIVATE_TITLE" not in output and "TEST_SECRET" not in output
+    assert [method for method, _ in session.calls] == ["tasks.task.list", "tasks.task.get"]
+
+
+def test_task_scope_probe_list_denied_does_not_attempt_get(monkeypatch, capsys):
+    denied = Response({"error": "insufficient_scope", "error_description": "PRIVATE_DETAIL"})
+    denied.status_code = 401
+    session = TaskScopeSession(list_response=denied)
+    assert _run_task_scope_cli(monkeypatch, session) == 1
+    output = capsys.readouterr().out
+    assert "list=insufficient_scope get=unproven_list_unavailable" in output
+    assert "PRIVATE_DETAIL" not in output and "101" not in output and "TEST_SECRET" not in output
+    assert [method for method, _ in session.calls] == ["tasks.task.list"]
+
+
+def test_task_scope_probe_does_not_retry_transient_http_errors(monkeypatch, capsys):
+    list_busy = Response({"error": "BUSY"})
+    list_busy.status_code = 503
+    list_session = TaskScopeSession(list_response=list_busy)
+    assert _run_task_scope_cli(monkeypatch, list_session) == 1
+    assert "list=http_error get=unproven_list_unavailable" in capsys.readouterr().out
+    assert [method for method, _ in list_session.calls] == ["tasks.task.list"]
+
+    get_busy = Response({"error": "BUSY"})
+    get_busy.status_code = 503
+    get_session = TaskScopeSession(get_response=get_busy)
+    assert _run_task_scope_cli(monkeypatch, get_session) == 1
+    assert "list=confirmed get=http_error" in capsys.readouterr().out
+    assert [method for method, _ in get_session.calls] == ["tasks.task.list", "tasks.task.get"]
+
+
+def test_task_scope_probe_empty_list_leaves_get_unproven(monkeypatch, capsys):
+    empty = Response({"result": {"tasks": []}, "total": 0})
+    session = TaskScopeSession(list_response=empty)
+    assert _run_task_scope_cli(monkeypatch, session) == 1
+    output = capsys.readouterr().out
+    assert "list=confirmed_empty get=unproven_no_visible_task_id" in output
+    assert [method for method, _ in session.calls] == ["tasks.task.list"]
+
+
+def test_task_scope_probe_get_denied_is_reported_separately(monkeypatch, capsys):
+    denied = Response({"error": "insufficient_scope", "error_description": "PRIVATE_DETAIL"})
+    denied.status_code = 401
+    session = TaskScopeSession(get_response=denied)
+    assert _run_task_scope_cli(monkeypatch, session) == 1
+    output = capsys.readouterr().out
+    assert "list=confirmed get=insufficient_scope" in output
+    assert "PRIVATE_DETAIL" not in output and "101" not in output and "TEST_SECRET" not in output
+    assert [method for method, _ in session.calls] == ["tasks.task.list", "tasks.task.get"]
+
+
+def test_task_scope_probe_rejects_wrong_get_id_without_leaking_record(monkeypatch, capsys):
+    wrong = Response({"result": {"task": {"id": "999", "title": "PRIVATE_TITLE"}}})
+    session = TaskScopeSession(get_response=wrong)
+    assert _run_task_scope_cli(monkeypatch, session) == 1
+    output = capsys.readouterr().out
+    assert "list=confirmed get=invalid_response" in output
+    assert "999" not in output and "PRIVATE_TITLE" not in output and "101" not in output
+
+
+@pytest.mark.parametrize(
+    ("rows", "total"),
+    [
+        ([{"id": "101"}], 0),
+        ([{"id": "101"}, {"title": "PRIVATE_TITLE"}], 2),
+        ([{"id": "101"}, {"id": "101"}], 2),
+    ],
+    ids=["inconsistent-count", "invalid-second-id", "duplicate-id"],
+)
+def test_task_scope_probe_validates_first_page_before_get(monkeypatch, capsys, rows, total):
+    inconsistent = Response({"result": {"tasks": rows}, "total": total})
+    session = TaskScopeSession(list_response=inconsistent)
+    assert _run_task_scope_cli(monkeypatch, session) == 1
+    output = capsys.readouterr().out
+    assert "list=invalid_response get=unproven_list_unavailable" in output
+    assert "101" not in output and "PRIVATE_TITLE" not in output
+    assert [method for method, _ in session.calls] == ["tasks.task.list"]
+
+
+def test_insufficient_scope_code_is_special_only_for_task_methods():
+    class ScopeFailure(Session):
+        def post(self, url, *, json, timeout, allow_redirects):
+            return Response({"error": "insufficient_scope", "error_description": "PRIVATE_DETAIL"})
+
+    client = module.BitrixReadOnly(WEBHOOK, ScopeFailure())
+    with pytest.raises(module.ExportError, match="TASK_INSUFFICIENT_SCOPE"):
+        client.call("tasks.task.get", {"taskId": 101, "select": ["ID"]}, max_attempts=1)
+    with pytest.raises(module.ExportError, match="API_ERROR_OR_MISSING_RESULT") as exc:
+        client.call("crm.deal.list", {}, max_attempts=1)
+    assert "PRIVATE_DETAIL" not in str(exc.value)
+
+    class AlmostScopeFailure(Session):
+        def post(self, url, *, json, timeout, allow_redirects):
+            return Response({"error": "insufficient_scope "})
+
+    with pytest.raises(module.ExportError, match="API_ERROR_OR_MISSING_RESULT"):
+        module.BitrixReadOnly(WEBHOOK, AlmostScopeFailure()).call(
+            "tasks.task.get", {"taskId": 101, "select": ["ID"]}, max_attempts=1,
+        )
+
+
 def test_task_detail_id_mismatch_fails_without_value_leak(tmp_path):
     class WrongTask(Session):
         def post(self, url, *, json, timeout, allow_redirects):
