@@ -420,7 +420,7 @@ it.each([
     expect(screen.queryByText("Проведённых поступлений нет. Сначала проведите исходную накладную.")).not.toBeInTheDocument();
   } else {
     expect(screen.getByText("Реквизиты и строки поступлений")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "П-8 · версия 2" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "П-8 · версия 2" })).toBeInTheDocument();
     if (readonly) expect(screen.getByRole("checkbox", { name: /Строка 1/ })).toBeDisabled();
     else expect(screen.getByRole("checkbox", { name: /Строка 1/ })).not.toBeDisabled();
   }
