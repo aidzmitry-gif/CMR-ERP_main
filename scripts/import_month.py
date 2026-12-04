@@ -5424,6 +5424,10 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         onec_sku_existing = await _validate_existing_onec_sku_identities(
             s, onec_sku_catalog
         )
+        if reviewed_open_scope and any(
+            item["sku_code"] not in onec_sku_existing["by_code"] for item in prepared_bitrix_items["items"]
+        ):
+            raise ValueError("BITRIX_OPEN_SKU_UNRESOLVED")
         await _validate_existing_bitrix_deal_item_rows(s, prepared_bitrix_items)
         legacy_task_lead_links = []
         if prepared_bitrix_tasks is not None:
@@ -5442,6 +5446,16 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             await _validate_existing_bitrix_timeline_attachments(
                 s, prepared_bitrix_timeline_attachments, root=attachment_root,
             )
+        # --- контрагенты: эталон по УНП, привязка внешних id через alias ---
+        alias_rows = {(a.source, a.external_ref): a
+                      for a in (await s.execute(select(CounterpartyAlias))).scalars()}
+        aliases = {key: row.counterparty_id for key, row in alias_rows.items()}
+        cps = (await s.execute(select(Counterparty))).scalars().all()
+        if reviewed_open_scope:
+            active_master_ids = {row.id for row in cps if row.is_active and row.merged_into_id is None}
+            if any(aliases.get(("1c", evidence["ref"])) not in active_master_ids
+                   for evidence in company_evidence.values()):
+                raise ValueError("BITRIX_OPEN_COUNTERPARTY_UNRESOLVED")
         stored_bitrix_timeline_attachments = (
             _store_bitrix_timeline_attachment_blobs(
                 prepared_bitrix_timeline_attachments, root=attachment_root,
@@ -5449,11 +5463,6 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             if prepared_bitrix_timeline_attachments is not None
             else {}
         )
-        # --- контрагенты: эталон по УНП, привязка внешних id через alias ---
-        alias_rows = {(a.source, a.external_ref): a
-                      for a in (await s.execute(select(CounterpartyAlias))).scalars()}
-        aliases = {key: row.counterparty_id for key, row in alias_rows.items()}
-        cps = (await s.execute(select(Counterparty))).scalars().all()
         by_unp: dict[str, list[Counterparty]] = {}
         for row in cps:
             normalized = str(row.unp or "").strip()
@@ -5664,6 +5673,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             unp = (row.get("ИНН") or "").strip() or None
             ref = str(row.get("Ref_Key") or "")
             if not ref:
+                continue
+            if reviewed_open_scope:
+                master_id = aliases.get(("1c", ref))
+                if master_id is not None:
+                    onec_counterparty_ids[ref] = master_id
                 continue
             valid_unp = _valid_unp(unp)
             duplicate_refs = duplicate_1c_unp_refs.get(valid_unp or "", set())
@@ -5994,33 +6008,35 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             existing_calls[call_id] = imported_call
             stats["call"] += 1
 
-        # --- реализации 1С -> finance.payment (выручка по факту отгрузки) ---
-        existing_refs = set((await s.execute(select(Payment.entity_ref))).scalars())
-        for doc in read_cache("onec_sales"):
-            if doc.get("Posted") is False:
-                continue
-            ent = f"1c:sale:{doc['Ref_Key']}"
-            if ent in existing_refs:
-                continue
-            cp_name = onec_cp_names.get(doc.get("Контрагент_Key") or "", "")
-            number = (doc.get("Number") or "").strip()
-            s.add(Payment(
-                ref=number or ent, amount=_dec(doc.get("СуммаДокумента")),
-                # Posted подтверждает проведение реализации, но не банковское поступление.
-                status="pending", kind="receivable",
-                paid_at=None, due_date=None,
-                counterparty_ref=cp_name[:64] or None, entity_ref=ent,
-                description=f"Реализация {number} от {str(doc.get('Date') or '')[:10]}"[:255],
-            ))
-            existing_refs.add(ent)
-            stats["payment"] += 1
+        if not reviewed_open_scope:
+            # The historical importer owns receivables and stock prices derived from 1C sales.
+            existing_refs = set((await s.execute(select(Payment.entity_ref))).scalars())
+            for doc in read_cache("onec_sales"):
+                if doc.get("Posted") is False:
+                    continue
+                ent = f"1c:sale:{doc['Ref_Key']}"
+                if ent in existing_refs:
+                    continue
+                cp_name = onec_cp_names.get(doc.get("Контрагент_Key") or "", "")
+                number = (doc.get("Number") or "").strip()
+                s.add(Payment(
+                    ref=number or ent, amount=_dec(doc.get("СуммаДокумента")),
+                    # Posted подтверждает проведение реализации, но не банковское поступление.
+                    status="pending", kind="receivable",
+                    paid_at=None, due_date=None,
+                    counterparty_ref=cp_name[:64] or None, entity_ref=ent,
+                    description=f"Реализация {number} от {str(doc.get('Date') or '')[:10]}"[:255],
+                ))
+                existing_refs.add(ent)
+                stats["payment"] += 1
 
-        # --- номенклатура 1С -> SKU по подтверждённой identity Ref_Key ---
-        _upsert_onec_sku_rows(s, onec_sku_catalog, onec_sku_existing, stats)
+            # --- номенклатура 1С -> SKU по подтверждённой identity Ref_Key ---
+            _upsert_onec_sku_rows(s, onec_sku_catalog, onec_sku_existing, stats)
 
         await s.flush()
         await _import_bitrix_deal_items(s, prepared_bitrix_items, stats)
-        await _load_sales_prices(s, stats, cache_snapshot)
+        if not reviewed_open_scope:
+            await _load_sales_prices(s, stats, cache_snapshot)
         if prepared_bitrix_stage_history is not None:
             await _import_bitrix_stage_history(s, prepared_bitrix_stage_history, stats)
         if prepared_bitrix_timeline_comments is not None:
@@ -7185,6 +7201,8 @@ async def _destination_reconciliation(
     fidelity = {}
     source_semantic_rows = source_semantic_rows or {}
     for name, expected in source_semantic.items():
+        if reviewed_open_scope and name in {"onec_payments", "onec_stock_prices"}:
+            continue
         actual = destination_semantic[name]
         match = expected == actual
         if reviewed_open_scope and name == "bitrix_tasks" and bitrix_task_source_ref_audit is not None:
@@ -7208,7 +7226,9 @@ async def _destination_reconciliation(
     return {
         "counts": counts,
         "financial": {
-            "import_contract": source_report["financial"]["import_contract"],
+            "import_contract": (
+                "read_only_reference" if reviewed_open_scope else source_report["financial"]["import_contract"]
+            ),
             "pending_receivable_rows": payment_status_counts.get("pending", 0),
             "paid_rows": payment_status_counts.get("paid", 0),
             "payments_with_allocations": sum(
@@ -7433,7 +7453,11 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             {
                 "area": "users",
                 "status": "not_imported",
-                "reason": "owner links require an existing bitrix:<id> account linked to an eligible sales employee",
+                "reason": (
+                    "owner links require a confirmed Bitrix employee link or an existing bitrix:<id> account"
+                    if reviewed_open_scope
+                    else "owner links require an existing bitrix:<id> account linked to an eligible sales employee"
+                ),
             },
             {
                 "area": "deals",
@@ -7977,7 +8001,8 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE", "BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH",
         "BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE",
         "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
-        "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
+        "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_OPEN_SKU_UNRESOLVED",
+        "BITRIX_OPEN_COUNTERPARTY_UNRESOLVED", "BITRIX_TASK_CONFLICT",
         "BITRIX_TASK_LEAD_UNRESOLVED", "BITRIX_POSTGRES_REHEARSAL_TARGET",
         "BITRIX_POSTGRES_REHEARSAL_STORAGE",
     }:

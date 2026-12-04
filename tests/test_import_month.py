@@ -1755,7 +1755,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             assert not db_path.exists()
         return
 
-    asyncio.run(_seed_bitrix_owner_account(module, username="bitrix:1", employee_id=901))
+    asyncio.run(_seed_bitrix_owner_account(module, username="bitrix:1", employee_id=901, onec_cache=cache))
     if change != "missing-employee":
         asyncio.run(_seed_bitrix_owner_account(
             module, username="bitrix:7001", employee_id=902,
@@ -1990,7 +1990,9 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     from sqlalchemy import func, select, text
     from sqlalchemy.exc import DBAPIError
 
-    from core.domain.models import SyncLink, User
+    from core.domain.models import Counterparty, CounterpartyAlias, Sku, SyncLink, User
+    from modules.finance.models import Payment
+    from modules.integrations.models import StockItem
     from modules.leads.models import Lead
     from modules.sales import timeline_storage
     from modules.sales.models import (
@@ -2086,6 +2088,8 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
                 origin="bitrix", direction="in", state="synced",
             ))
         session.add_all([Stage(code=code, title=code, funnel=funnel) for code in ("xi_start", "xi_queue")])
+        session.add(StockItem(sku_code="SKU-1", warehouse="Главный", qty_available=17, qty_reserved=4, price=350))
+        session.add(Payment(ref="Existing receipt", entity_ref="synthetic:existing-receivable", amount=75))
 
     async def set_marker(marker):
         async with pg_factory.begin() as session:
@@ -2098,8 +2102,22 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         rows = [tuple(await session.scalars(select(model.id).order_by(model.id))) for model in models]
         return tuple(rows)
 
+    async def protected_rows(session):
+        preserved = [
+            (await session.execute(select(model.__table__).order_by(model.id))).all()
+            for model in (Payment, StockItem, Sku)
+        ]
+        # A new Bitrix alias can bump the master's revision alongside the CRM link.
+        master_columns = [column for column in Counterparty.__table__.c if column.key != "revision"]
+        masters = await session.execute(select(*master_columns).order_by(Counterparty.id))
+        onec_aliases = await session.execute(select(CounterpartyAlias.__table__).where(
+            CounterpartyAlias.source == "1c",
+        ).order_by(CounterpartyAlias.id))
+        return (*preserved, masters.all(), onec_aliases.all())
+
     async with pg_factory() as session:
         initial = await rows_snapshot(session)
+        protected = await protected_rows(session)
     await set_marker("unrelated test fixture")
     try:
         for operation in (module.load, module.reconcile):
@@ -2124,6 +2142,16 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         await session.delete(await session.get(SyncLink, conflict_id))
     assert not attachment_root.exists()
 
+    with pytest.raises(ValueError, match="^BITRIX_OPEN_SKU_UNRESOLVED$"):
+        await module.load(reviewed_open_scope=True)
+    async with pg_factory.begin() as session:
+        assert await rows_snapshot(session) == initial
+        assert await protected_rows(session) == protected
+        await _seed_confirmed_onec_crm_directory(session, module, cache)
+    assert not attachment_root.exists()
+    async with pg_factory() as session:
+        protected = await protected_rows(session)
+
     async def fail_late(session, *_):
         await session.flush()
         for model in (Lead, Deal, DealItem, DealTask):
@@ -2140,11 +2168,12 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         raise RuntimeError("synthetic late failure")
 
     with monkeypatch.context() as late:
-        late.setattr(module, "_load_sales_prices", fail_late)
+        late.setattr(module, "_import_bitrix_stage_history", fail_late)
         with pytest.raises(RuntimeError, match="^synthetic late failure$"):
             await module.load(reviewed_open_scope=True)
     async with pg_factory() as session:
         assert await rows_snapshot(session) == initial
+        assert await protected_rows(session) == protected
     digest = hashlib.sha256(attachment).hexdigest()
     recovered_blob = attachment_root / digest[:2] / digest[2:4] / digest
     assert recovered_blob.read_bytes() == attachment
@@ -2156,6 +2185,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     )
     async with pg_factory() as session:
         imported = await rows_snapshot(session)
+        assert await protected_rows(session) == protected
         saved_lead = (await session.scalars(select(Lead))).one()
         first_deal, second_deal = (await session.scalars(select(Deal).order_by(Deal.number))).all()
         assert (first_deal.number, second_deal.number) == ("BX-30", "BX-31")
@@ -2174,6 +2204,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     async with pg_factory() as session:
         assert await rows_snapshot(session) == imported
         assert (await session.execute(task_links)).all() == expected_links
+        assert await protected_rows(session) == protected
     assert [path for path in attachment_root.rglob("*") if path.is_file()] == [recovered_blob]
 
     async with pg_factory.begin() as session:
@@ -2189,6 +2220,8 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
     await asyncio.to_thread(module._run_cli)
     report = json.loads(capsys.readouterr().out)
+    assert report["destination"]["financial"]["import_contract"] == "read_only_reference"
+    assert {"onec_payments", "onec_stock_prices"}.isdisjoint(report["destination"]["fidelity"])
     assert all(report["destination"]["fidelity"][area]["match"] for area in (
         "bitrix_deals", "bitrix_leads", "bitrix_tasks", "bitrix_calls",
     ))
@@ -6840,6 +6873,7 @@ async def _seed_bitrix_owner_account(
     status: str = "active",
     department: str = "Продажи",
     role: str = "sales",
+    onec_cache: Path | None = None,
 ):
     from core.domain.models import User
 
@@ -6854,8 +6888,21 @@ async def _seed_bitrix_owner_account(
             role=role,
             status=status,
         ))
+        if onec_cache is not None:
+            await _seed_confirmed_onec_crm_directory(session, module, onec_cache)
         await session.commit()
     await db.disconnect()
+
+
+async def _seed_confirmed_onec_crm_directory(session, module, cache):
+    from core.domain.models import Counterparty, CounterpartyAlias
+
+    counterparty = Counterparty(name="Test 1C Company", unp="100000002")
+    session.add(counterparty)
+    await session.flush()
+    session.add(CounterpartyAlias(counterparty_id=counterparty.id, source="1c", external_ref="cp-1"))
+    catalog = module._prepare_onec_sku_catalog(_load_jsonl_for_test(cache, "onec_sku"))
+    module._upsert_onec_sku_rows(session, catalog, {"by_code": {}}, {})
 
 
 @pytest.mark.asyncio
