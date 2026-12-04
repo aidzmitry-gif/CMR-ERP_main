@@ -62,13 +62,14 @@ def reviewed_card_contact_links(card: dict) -> list[dict] | None:
         and type(link.get("primary")) is bool and type(link.get("sourceAvailable")) is bool
         for link in links
     ), error)
+    ordered_links = sorted(links, key=lambda link: link["position"])
     _require(
-        set(contact_ids) == {link["contactId"] for link in links}
-        and len(set(contact_ids)) == len(contact_ids) == len(links) == len({link["position"] for link in links})
+        contact_ids == [link["contactId"] for link in ordered_links]
+        and len(set(contact_ids)) == len(links) == len({link["position"] for link in links})
         and sum(link["primary"] for link in links) == bool(links),
         error,
     )
-    return sorted(links, key=lambda link: link["position"])
+    return ordered_links
 
 
 def prepare_bitrix_open_tasks(

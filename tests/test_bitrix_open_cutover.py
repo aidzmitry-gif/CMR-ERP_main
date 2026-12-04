@@ -285,6 +285,7 @@ def test_rejects_mixed_or_duplicate_source_evidence(capture, source, field, muta
         ("foreign-contact-link", "CONTACT_LINKS_MISMATCH"),
         ("duplicate-contact-link", "CONTACT_LINKS_MISMATCH"),
         ("invalid-contact-position", "CONTACT_LINKS_MISMATCH"),
+        ("contact-order-drift", "CONTACT_LINKS_MISMATCH"),
         ("duplicate-lead", "CARDS_MISMATCH"),
         ("empty-task-pages", None),
         ("matched-task-pages", None),
@@ -317,6 +318,9 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
         deal_capture["contacts"][1]["contactId"] = 14
     elif change == "invalid-contact-position":
         deal_capture["contacts"][0]["position"] = -1
+    elif change == "contact-order-drift":
+        first, second = deal_capture["contacts"]
+        first["position"], second["position"] = second["position"], first["position"]
     elif change is not None and change.startswith("compact-contact"):
         target = deal_capture if change != "compact-contact-scope" else None
         cards = source["cards"] if target is None else [target]
