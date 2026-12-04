@@ -292,10 +292,15 @@ async def original_basis(session, org, receipt, *, cost_as_of=None, core=None):
         if (cost_as_of < max(date.fromisoformat(act["operation_date"]), date.fromisoformat(saved.command["posting_date"]))
                 or cost_as_of > datetime.now(ZoneInfo("Europe/Minsk")).date()):
             raise service.AccountingError("Дата расчёта должна быть не раньше проведённой отгрузки и не позже сегодняшнего дня.")
-        from modules.accounting.shipment_late_cost_sources import for_entries
+        from modules.accounting.shipment_late_cost_sources import (
+            for_entries,
+            weighted_return_adjustments,
+        )
+
         entries = [page["entry_id"] for page in saved.snapshot["pages"]]
+        weighted = await weighted_return_adjustments(session, org, cost_as_of, saved, lines) if not foreign else None
         costs = await for_entries(session, org, cost_as_of, core, entries, exact_fifo_lots=not foreign,
-                                  include_reversed=not foreign)
+                                  include_reversed=not foreign, weighted_return=weighted)
         reversed_splits = any("split_cost_allocations" in source and source.get("reversed_by") is not None
                               for rows in costs.values() for source in rows)
         supports_reversed_splits = reversed_splits and await session.scalar(text("""

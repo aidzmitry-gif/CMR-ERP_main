@@ -1,13 +1,16 @@
 """Resolve authenticated posted late expenses to their exact shipment ledger entries."""
+import json
 from decimal import Decimal
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 
 from modules.accounting import service
 from modules.accounting.models import Entry, Line, ShipmentAccountingReceipt
 
 
-async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=False, include_reversed=False):
+async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=False, include_reversed=False,
+                      weighted_return=None):
     from modules.accounting.late_cost_receipts import verify_receipt
     from modules.accounting.late_pool_cost import load_package
     from modules.accounting.models import LateCostReceipt
@@ -37,7 +40,10 @@ async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=Fa
             if exact_fifo_lots and calc["inventory_method"] == "fifo" and destinations:
                 destinations = await _fifo_origins(session, org_id, calc, destinations)
             destinations.extend(await _split_destinations(session, org_id, calc, targets, exact_fifo_lots))
-            destinations.extend(await _weighted_destinations(session, org_id, calc, targets, exact_fifo_lots))
+            if exact_fifo_lots and weighted_return is not None:
+                destinations.extend(weighted_return.get(entry.id, ()))
+            else:
+                destinations.extend(await _weighted_destinations(session, org_id, calc, targets, exact_fifo_lots))
         else:
             procurement = getattr(core.services, "procurement_source", None)
             if procurement is None:
@@ -62,6 +68,60 @@ async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=Fa
                     "posting_date": entry.posting_date.isoformat(), "amount_byn": amount, **origin,
                     **({"reversed_by": reversal} if reversal is not None else {}),
                 })
+    return adjustments
+
+
+async def weighted_return_adjustments(session, org_id, cutoff, shipment, lines):
+    from modules.accounting.shipment_source_valuation import _text, signed_cost_units
+
+    costs = {(row["inventory_dimensions"]["warehouse"], row["inventory_dimensions"]["sku"],
+              row["inventory_dimensions"]["lot"]): row for row in shipment.snapshot["costs"]
+             if row.get("method") == "weighted_average"}
+    if not costs or session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("""
+        SELECT to_regprocedure('accounting.weighted_freight_return_sources(integer,integer,text,text,jsonb,date,integer)')
+               IS NOT NULL
+    """)):
+        return None
+    await service.lock_organization(session, org_id)
+    scopes = []
+    for line in lines:
+        for lot in line["lots"]:
+            cost = costs.get((lot["warehouse"], line["sku"], lot["lot"]))
+            if cost is not None:
+                scopes.append({"line_source": lot["line_source"], "account": cost["account"],
+                               "dimensions": cost["inventory_dimensions"], "primary_source": lot["primary_source_line"]})
+    try:
+        async with session.begin_nested():
+            rows = (await session.execute(text("""
+                SELECT s.line_source,s.dimensions,s.primary_source,part.value AS allocation
+                FROM jsonb_to_recordset(CAST(:scopes AS jsonb))
+                  s(line_source text,account text,dimensions jsonb,primary_source text)
+                CROSS JOIN LATERAL jsonb_array_elements(accounting.weighted_freight_return_sources(
+                  :org,:shipment,s.line_source,s.account,s.dimensions,:cutoff,NULL
+                )) part(value)
+                ORDER BY part.value->>'posting_date',(part.value->>'expense_entry_id')::integer,s.line_source
+            """), {"org": org_id, "shipment": shipment.id, "cutoff": cutoff,
+                     "scopes": json.dumps(scopes, ensure_ascii=False)})).all()
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) not in {"P0001", "P0002", "P0003"}:
+            raise
+        raise service.AccountingError("Не подтверждены доли поздних расходов по исходной партии.") from exc
+    adjustments = {}
+    for row in rows:
+        primary = (row.primary_source or "").split(":")
+        if len(primary) != 5 or primary[:2] != ["procurement", "receipt"] or any(
+            not value.isascii() or not value.isdecimal() or len(value) > 10 or not 0 < int(value) <= 2147483647
+            for value in primary[2:]
+        ):
+            raise service.AccountingError("Не подтверждена строка поступления для позднего расхода.")
+        receipt_id, version, line_number = map(int, primary[2:])
+        parts = row.allocation["parts"]
+        amount = _text(sum(signed_cost_units(part["delta_byn"]) for part in parts))
+        adjustments.setdefault(row.allocation["expense_entry_id"], []).append((shipment.anchor_entry_id, amount, {
+            "shipment_receipt_id": shipment.id, "split_inventory_dimensions": row.dimensions,
+            "split_line_source": row.line_source, "split_cost_allocations": parts,
+            "receipt_id": receipt_id, "receipt_version": version, "receipt_line_number": line_number,
+        }))
     return adjustments
 
 

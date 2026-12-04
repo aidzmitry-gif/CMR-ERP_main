@@ -37,7 +37,12 @@ from tests.integration._invoice_issue_quarter import (
     seed_shipment_accounts,
 )
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
-from tests.integration.test_invoice_return_postgres import _r998_post_return, _r998_receive_return
+from tests.integration.test_invoice_return_postgres import (
+    _admit_verified_return,
+    _r998_post_return,
+    _r998_receive_return,
+    _r998_return_baseline,
+)
 from tests.test_invoice_issuance import command as issue_invoice_command
 from tests.test_invoice_issuance import create as issue_invoice
 
@@ -245,7 +250,8 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
     api, factory = issuance_pg
     core = api._transport.app.state.core
     first_day, second_day = date(2026, 9, 1), date(2026, 9, 2)
-    world = await _world(api, factory, mode="wms", arrival_date=second_day.isoformat(), purchase_net_amount="200.00")
+    world = await _world(api, factory, mode="wms", accountant=True,
+                         arrival_date=second_day.isoformat(), purchase_net_amount="200.00")
     org = world["ids"]["org"]
     _actor(api, world, "wms")
     invoice = await _issued_snapshot(factory, world)
@@ -308,6 +314,7 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         assert {line.amount for line in stock} == {Decimal("50.00"), Decimal("30.00")}
         assert all(line.side == "debit" and line.quantity is None for line in sold + stock)
         assert len({line.entry_id for line in booked}) == 1
+        freight_entry_id = sold[0].entry_id
 
     report = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit", params={
         "start": "2026-09-03", "end": "2026-09-04", "deal_id": world["ids"]["deal"], "include_late_costs": True,
@@ -316,14 +323,66 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
     [original_sale] = report.json()["rows"]
     assert original_sale["with_late_costs"]["late_cost_byn"] == "20.00"
     assert original_sale["with_late_costs"]["cogs_byn"] == "80.00"
-    return_basis = await api.get(
-        f"/accounting/organizations/{org}/shipments/{issued.json()['source_key']}/return-basis",
-        params={"cost_as_of": "2026-09-04"},
+    return_date = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    accounting_root = f"/accounting/organizations/{org}/shipments/{issued.json()['source_key']}"
+    return_basis = await api.get(accounting_root + "/return-basis", params={"cost_as_of": return_date.isoformat()})
+    assert return_basis.status_code == 200, return_basis.text
+    [basis_line] = return_basis.json()["lines"]
+    assert sum(Decimal(row["shipped_quantity"]) for row in basis_line["lots"]) == Decimal("4.00")
+
+    return_context = {
+        "api": api,
+        "factory": factory,
+        "world": world,
+        "org": org,
+        "today": return_date,
+        "policy_id": policy_id,
+        "acts": [issued.json()],
+        **await _r998_return_baseline(api, factory, world, issued.json(), return_date),
+    }
+    prepared_return = await _r998_receive_return(return_context, "1.00")
+    return_plan, return_receipt = await _r998_post_return(return_context, prepared_return)
+    [returned_line] = return_receipt["lines"]
+    assert (
+        returned_line["original_cogs_byn"],
+        returned_line["late_cogs_byn"],
+        returned_line["restored_cost_byn"],
+    ) == ("15.00", "5.00", "20.00")
+    assert return_plan["totals"]["restored_cost_byn"] == "20.00"
+
+    admission = await _admit_verified_return(return_context, prepared_return, return_receipt)
+    [admission_line] = admission["lines"]
+    assert (admission_line["accounting_line_id"], admission_line["quantity"]) == (
+        returned_line["accounting_line_id"], "1.00",
     )
-    assert return_basis.status_code == 409, return_basis.text
+    async with factory() as session:
+        return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == issued.json()["source_key"],
+        ))).all()
+        assert len(return_records) == 1
+        [saved_return_line] = return_records[0].snapshot["return_lines"]
+        assert (
+            saved_return_line["original_cogs_byn"],
+            saved_return_line["late_cogs_byn"],
+            saved_return_line["restored_cost_byn"],
+        ) == ("15.00", "5.00", "20.00")
+        admission_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission_line
+            WHERE organization_id=:org AND receipt_line_id=:receipt_line_id AND source_movement_id=:movement_id
+        """), {
+            "org": org,
+            "receipt_line_id": admission_line["receipt_line_id"],
+            "movement_id": admission_line["source_movement_id"],
+        })
+        assert admission_count == 1
+        links = await returns_linked_to_expense(session, org, freight_entry_id)
+        assert {row["quality_line_id"]: row["expense_amount_byn"] for row in links} == {
+            returned_line["quality_line_id"]: "5.00",
+        }
 
     endpoint, next_issue = await _one_native_partial(api, world, "2.00")
-    next_issue["operation_date"] = "2026-09-05"
+    next_issue["operation_date"] = return_date.isoformat()
     next_act = await api.post(endpoint, json=next_issue)
     assert next_act.status_code == 201, next_act.text
     repeat_act = await api.post(endpoint, json=next_issue)
@@ -336,16 +395,16 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         ))).all()
         [cost] = after_freight.snapshot["costs"]
         assert (Decimal(cost["book_quantity"]), Decimal(cost["book_value_byn"]), cost["issue_cost_byn"]) == (
-            Decimal(16), Decimal(320), "40.00",
+            Decimal(17), Decimal(340), "40.00",
         )
-        migration = runpy.run_path("migrations/versions/0389_weighted_freight_replay.py")
+        migration = runpy.run_path("migrations/versions/0390_weighted_freight_return.py")
 
         def downgrade(connection):
             with Operations.context(MigrationContext.configure(connection)):
                 migration["downgrade"]()
 
         connection = await session.connection()
-        with pytest.raises(DBAPIError, match="Cannot downgrade posted weighted freight history"):
+        with pytest.raises(DBAPIError, match="Cannot downgrade posted weighted freight return history"):
             async with connection.begin_nested():
                 await connection.run_sync(downgrade)
 
