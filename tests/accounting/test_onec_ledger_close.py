@@ -8,10 +8,16 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import func, select, text
 
+from core.domain.document_source import DocumentSourceMove, DocumentSourceRevision
 from core.domain.models import CatalogSourceIdentity, CatalogSourceRevision, Sku, SyncLink, User
 from core.domain.reference import Currency
 from core.services.native_catalog_import import NOMENCLATURE
-from core.services.native_document_stage import BOUND, REQUIRED_HOLDS, stage_documents
+from core.services.native_document_stage import (
+    BOUND,
+    REQUIRED_HOLDS,
+    DocumentStageConflict,
+    stage_documents,
+)
 from modules.accounting import (
     inventory_cost,
     inventory_issues,
@@ -355,6 +361,76 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
         "created": 0, "corrected": 0, "moved": 0, "replayed": 2, "held": 2,
     }
     assert await close(trial) == closed
+
+    saved_before_failure = await api.get(closed["report_path"])
+    assert saved_before_failure.status_code == 200 and saved_before_failure.json()["digest"] == closed["digest"]
+
+    failure_rows = []
+    for row in archive["rows"]:
+        header = json.loads(row["source_text"])
+        header["DataVersion"] = "cutover-v3"
+        failure_rows.append(_held_revision(entity, header))
+    ordered_failure_rows = sorted(failure_rows, key=lambda row: (row["entity"], row["source_guid"]))
+    previous_by_identity = {
+        (row["entity"], row["source_guid"]): row["source_sha256"] for row in archive["rows"]
+    }
+    stale_previous = {
+        (row["entity"], row["source_guid"]): previous_by_identity[(row["entity"], row["source_guid"])]
+        for row in ordered_failure_rows
+    }
+    first_identity = ordered_failure_rows[0]["entity"], ordered_failure_rows[0]["source_guid"]
+    second_identity = ordered_failure_rows[1]["entity"], ordered_failure_rows[1]["source_guid"]
+    assert stale_previous[first_identity] == previous_by_identity[first_identity]
+    stale_previous[second_identity] = next(
+        row["source_sha256"] for row in originals
+        if (row["entity"], row["source_guid"]) == second_identity
+    )
+    assert stale_previous[second_identity] != previous_by_identity[second_identity]
+    invalid_archive = {**archive, "rows": failure_rows, "expected_previous": [
+        {"entity": entity_name, "source_guid": source_guid, "sha256": digest}
+        for (entity_name, source_guid), digest in stale_previous.items()
+    ]}
+
+    async def archive_state():
+        async with factory() as session:
+            revisions = (await session.scalars(select(DocumentSourceRevision).where(
+                DocumentSourceRevision.organization_sha256 == sha256(org_ref.encode()).hexdigest(),
+                DocumentSourceRevision.source_guid.in_([cash_header["Ref_Key"], moved_header["Ref_Key"]]),
+            ).order_by(DocumentSourceRevision.namespace, DocumentSourceRevision.source_guid,
+                       DocumentSourceRevision.revision_no))).all()
+            revision_state = tuple((
+                row.id, row.namespace, row.entity, row.source_guid, row.revision_no, row.data_version,
+                row.source_sha, row.previous_sha, row.period_start, row.period_end,
+            ) for row in revisions)
+            revision_ids = [row.id for row in revisions]
+            moves = tuple((await session.execute(select(
+                DocumentSourceMove.previous_revision_id, DocumentSourceMove.next_revision_id,
+            ).where(
+                DocumentSourceMove.previous_revision_id.in_(revision_ids),
+            ).order_by(DocumentSourceMove.previous_revision_id))).all())
+            return revision_state, moves
+
+    revisions_before_failure = await archive_state()
+    current_archive_sha = {
+        (row["entity"], row["source_guid"]): row["source_sha256"] for row in archive["rows"]
+    }
+    known_source_sha = {item[6] for item in revisions_before_failure[0]}
+    assert current_archive_sha[first_identity] in known_source_sha
+    assert current_archive_sha[second_identity] in known_source_sha
+    assert stale_previous[first_identity] == current_archive_sha[first_identity]
+    assert stale_previous[second_identity] != current_archive_sha[second_identity]
+    assert current_archive_sha[first_identity] != next(
+        row["source_sha256"] for row in invalid_archive["rows"]
+        if (row["entity"], row["source_guid"]) == first_identity
+    )
+    with pytest.raises(DocumentStageConflict, match="EXPECTED_PREVIOUS_SHA"):
+        await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, invalid_archive)
+    assert await archive_state() == revisions_before_failure
+    assert await ledger_state() == before
+    assert await close(trial) == closed
+    after_archive_failure = await api.get(closed["report_path"])
+    assert after_archive_failure.status_code == 200 and after_archive_failure.json() == saved_before_failure.json()
+
     with pytest.raises(service.AccountingError, match="другой контрольной ОСВ"):
         await close(mismatched)
     assert await ledger_state() == before
