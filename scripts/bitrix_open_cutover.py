@@ -43,6 +43,34 @@ def _activity_deadline(activity: dict) -> datetime | None:
     return deadline
 
 
+def reviewed_card_contact_links(card: dict) -> list[dict] | None:
+    """Return the ordered links declared for this card, including an explicit empty list."""
+    source = card["source"]
+    if "contacts" not in card or "contactIds" not in source:
+        return None
+    links, contact_ids = card["contacts"], source["contactIds"]
+    error = "Card contacts differ from captured links"
+    card_id = _positive_source_id(source["id"])
+    _require(isinstance(links, list) and isinstance(contact_ids, list), error)
+    _require(all(type(contact_id) is int and 0 < contact_id < 10**20 for contact_id in contact_ids), error)
+    _require(all(
+        isinstance(link, dict)
+        and type(link.get("entityType")) is int and link["entityType"] == card["entityType"]
+        and type(link.get("cardId")) is int and link["cardId"] == card_id
+        and type(link.get("contactId")) is int
+        and type(link.get("position")) is int and 0 <= link["position"] <= 2_147_483_647
+        and type(link.get("primary")) is bool and type(link.get("sourceAvailable")) is bool
+        for link in links
+    ), error)
+    _require(
+        set(contact_ids) == {link["contactId"] for link in links}
+        and len(set(contact_ids)) == len(contact_ids) == len(links) == len({link["position"] for link in links})
+        and sum(link["primary"] for link in links) == bool(links),
+        error,
+    )
+    return sorted(links, key=lambda link: link["position"])
+
+
 def prepare_bitrix_open_tasks(
     task_rows: list[dict],
     source_deals: list[dict],
@@ -73,6 +101,7 @@ def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
     contacts_unavailable = set()
     cards_missing_companies = 0
     cards_missing_contacts = 0
+    unverified_contacts = 0
     for card in capture["cards"]:
         readiness = card.get("readiness")
         if not isinstance(readiness, dict) or readiness.get("accessPolicyVerified") is not True:
@@ -81,9 +110,12 @@ def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
         if company is not None and company.get("sourceAvailable") is not True:
             companies_unavailable.add(company["companyId"])
             cards_missing_companies += 1
+        contacts = reviewed_card_contact_links(card)
+        if contacts is None:
+            unverified_contacts += 1
+            continue
         missing_contacts = {
-            contact["contactId"] for contact in card.get("contacts", ())
-            if contact.get("sourceAvailable") is not True
+            contact["contactId"] for contact in contacts if not contact["sourceAvailable"]
         }
         if missing_contacts:
             contacts_unavailable.update(missing_contacts)
@@ -107,6 +139,8 @@ def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
             "reason": "crm_linked_contacts_unavailable", "cardCount": cards_missing_contacts,
             "contactCount": len(contacts_unavailable),
         })
+    if unverified_contacts:
+        blockers.append({"reason": "crm_card_contacts_unverified", "cardCount": unverified_contacts})
     return blockers
 
 
@@ -289,14 +323,7 @@ def prepare_bitrix_open_cutover(
         _require(
             (row["companyId"] or None) == (company and company["companyId"]), "Card company differs"
         )
-        _require(
-            set(row["contactIds"]) == {link["contactId"] for link in contacts}
-            and len(row["contactIds"])
-            == len(contacts)
-            == len({link["position"] for link in contacts})
-            and sum(link["primary"] for link in contacts) == bool(contacts),
-            "Card contacts differ from captured links",
-        )
+        _require("contactIds" in row, "Card contacts differ from captured links")
         next_activity = next_rows[key]
         card_activities = sorted(activity_links.get(key, ()), key=lambda link: link["activityId"])
         dated = [

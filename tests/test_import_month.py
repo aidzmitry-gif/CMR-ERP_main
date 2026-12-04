@@ -1984,6 +1984,74 @@ def test_reviewed_open_bitrix_rejects_an_unsafe_postgres_url(monkeypatch, url):
 
 
 @pytest.mark.asyncio
+async def test_bitrix_contact_links_migration_preserves_per_card_sets(pg_factory):
+    from importlib import import_module
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    from core.domain.bitrix_card_contact import BitrixCardContactLink
+    from modules.sales.models import CrmClient, CrmClientContact, Deal
+
+    migration = import_module("migrations.versions.0398_bitrix_card_contacts")
+
+    def downgrade(connection):
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.downgrade()
+
+    async with pg_factory.begin() as session:
+        client = CrmClient(
+            name="Fixture", name_key="fixture", owner_id=1, request_key="fixture", request_hash="a" * 64,
+            created_by="fixture",
+        )
+        session.add(client)
+        await session.flush()
+        first_deal, second_deal = [
+            Deal(number=f"BX-{number}", title="Fixture deal", counterparty=client.name, crm_client_id=client.id)
+            for number in (1, 2)
+        ]
+        first_contact, second_contact = [
+            CrmClientContact(crm_client_id=client.id, full_name=name, contact_key=name, request_key=name,
+                             request_hash="a" * 64)
+            for name in ("First", "Second")
+        ]
+        session.add_all((first_deal, second_deal, first_contact, second_contact))
+        await session.flush()
+        session.add_all((
+            BitrixCardContactLink(deal_id=first_deal.id, crm_contact_id=first_contact.id, source_contact_id="5",
+                                  position=0, is_primary=True),
+            BitrixCardContactLink(deal_id=first_deal.id, crm_contact_id=second_contact.id, source_contact_id="9",
+                                  position=3),
+            BitrixCardContactLink(deal_id=second_deal.id, crm_contact_id=second_contact.id, source_contact_id="9",
+                                  position=0, is_primary=True),
+        ))
+        await session.flush()
+        with pytest.raises(IntegrityError, match="uq_bitrix_card_contact_link_deal_source_id"):
+            async with session.begin_nested():
+                session.add(BitrixCardContactLink(
+                    deal_id=second_deal.id, crm_contact_id=first_contact.id, source_contact_id="9", position=1,
+                ))
+                await session.flush()
+        with pytest.raises(IntegrityError, match="uq_bitrix_card_contact_link_deal_primary"):
+            async with session.begin_nested():
+                session.add(BitrixCardContactLink(
+                    deal_id=second_deal.id, crm_contact_id=first_contact.id, source_contact_id="5", position=1,
+                    is_primary=True,
+                ))
+                await session.flush()
+        with pytest.raises(RuntimeError, match="Cannot downgrade while Bitrix card contact links are populated"):
+            await (await session.connection()).run_sync(downgrade)
+        rows = (await session.scalars(select(BitrixCardContactLink).order_by(
+            BitrixCardContactLink.deal_id, BitrixCardContactLink.position,
+        ))).all()
+        assert [(row.deal_id, row.source_contact_id, row.position, row.is_primary) for row in rows] == [
+            (first_deal.id, "5", 0, True), (first_deal.id, "9", 3, False), (second_deal.id, "9", 0, True),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, monkeypatch, tmp_path, capsys):
     import asyncio
 
@@ -2241,6 +2309,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     assert scope_gap["cutover_blockers"] == scope_report["cutover_blockers"] == [
         {"reason": "crm_access_policy_unverified", "cardCount": 3},
         {"reason": "task_details_unverified", "taskReferenceCount": 1},
+        {"reason": "crm_card_contacts_unverified", "cardCount": 3},
     ]
     assert scope_gap["task_pagination"] == scope_report["task_pagination"] == {
         "scope": "visible_to_connection", "task_count": 2,

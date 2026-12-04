@@ -242,6 +242,12 @@ def test_reports_owner_directory_coverage_without_blocking_rehearsal(
     ("source", "field", "mutation", "error"),
     [
         ("directory", "contactLinks", lambda rows: rows + rows[:1], "Duplicate card-contact link"),
+        ("directory", "contactLinks", lambda rows: [{**rows[0], "entityType": 1}, rows[1]],
+         "Card contacts differ from captured links"),
+        ("directory", "contactLinks", lambda rows: [{**rows[0], "position": -1}, rows[1]],
+         "Card contacts differ from captured links"),
+        ("directory", "contactLinks", lambda rows: [{**rows[0], "position": True}, rows[1]],
+         "Card contacts differ from captured links"),
         ("tasks", "associatedCardLinks", lambda rows: rows[:1], "Task associations differ"),
         (
             "crm_activities",
@@ -276,9 +282,18 @@ def test_rejects_mixed_or_duplicate_source_evidence(capture, source, field, muta
         ("missing-semantic", "CARDS_MISMATCH"),
         ("stage-drift", "CARDS_MISMATCH"),
         ("owner-drift", "CARDS_MISMATCH"),
+        ("foreign-contact-link", "CONTACT_LINKS_MISMATCH"),
+        ("duplicate-contact-link", "CONTACT_LINKS_MISMATCH"),
+        ("invalid-contact-position", "CONTACT_LINKS_MISMATCH"),
         ("duplicate-lead", "CARDS_MISMATCH"),
         ("empty-task-pages", None),
         ("matched-task-pages", None),
+        ("raw-primary-contact-drift", "CONTACT_LINKS_MISMATCH"),
+        ("compact-contact-scope", None),
+        ("compact-contact-list-missing", None),
+        ("compact-contact-ids-missing", None),
+        ("zero-contact-position", None),
+        ("zero-raw-primary-contact", None),
         ("invalid-task-pages", "BITRIX_TASK_PAGINATION_INVALID"),
         ("duplicate-task-pages", "BITRIX_TASK_PAGINATION_INVALID"),
     ],
@@ -295,9 +310,33 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
     if change == "empty-task-pages":
         capture["tasks"]["summary"]["fullTaskApiVerified"] = True
     source = prepare_bitrix_open_cutover(**capture)
+    deal_capture = next(card for card in source["cards"] if card["entityType"] == 2)
+    if change == "foreign-contact-link":
+        deal_capture["contacts"][0]["cardId"] = 9
+    elif change == "duplicate-contact-link":
+        deal_capture["contacts"][1]["contactId"] = 14
+    elif change == "invalid-contact-position":
+        deal_capture["contacts"][0]["position"] = -1
+    elif change is not None and change.startswith("compact-contact"):
+        target = deal_capture if change != "compact-contact-scope" else None
+        cards = source["cards"] if target is None else [target]
+        if change in {"compact-contact-scope", "compact-contact-list-missing"}:
+            for card in cards:
+                card.pop("contacts")
+        if change in {"compact-contact-scope", "compact-contact-ids-missing"}:
+            for card in cards:
+                card["source"].pop("contactIds")
+        source["cutoverBlockers"] = [
+            blocker for blocker in source["cutoverBlockers"]
+            if blocker["reason"] != "crm_linked_contacts_unavailable"
+        ]
+    elif change == "zero-contact-position":
+        next(contact for contact in deal_capture["contacts"] if contact["primary"])["position"] = 0
     lead = {"ID": "8", "STATUS_ID": "NEW", "STATUS_SEMANTIC_ID": "P", "ASSIGNED_BY_ID": "22",
             "OPENED": "N", "TITLE": "Synthetic private title"}
     deal = {"ID": "8", "STAGE_ID": "C21:NEW", "STAGE_SEMANTIC_ID": "P", "CATEGORY_ID": "21",
+            "CONTACT_ID": "15" if change == "raw-primary-contact-drift"
+            else "0" if change == "zero-raw-primary-contact" else "14",
             "ASSIGNED_BY_ID": "22", "OPENED": "Y"}
     leads = [lead]
     if change == "missing-lead":
@@ -378,6 +417,12 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
                 {"reason": "crm_linked_contacts_unavailable", "cardCount": 1, "contactCount": 1},
             ],
         }
+        if change is not None and change.startswith("compact-contact"):
+            expected["cutover_blockers"] = [
+                {"reason": "crm_access_policy_unverified", "cardCount": 2},
+                {"reason": "task_details_unverified", "taskReferenceCount": 1},
+                {"reason": "crm_card_contacts_unverified", "cardCount": 2 if change == "compact-contact-scope" else 1},
+            ]
         if has_task_pages:
             expected["task_pagination"] = {
                 "scope": "visible_to_connection", "task_count": len(task_ids),
@@ -387,7 +432,7 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
             expected["cutover_blockers"].append({
                 "reason": "captured_tasks_missing_from_export", "taskCount": 1,
             })
-        else:
+        elif change is None or not change.startswith("compact-contact"):
             expected["cutover_blockers"].insert(1, {"reason": "task_details_unverified", "taskReferenceCount": 1})
         assert "Private task title" not in output.out
         assert json.loads(output.out) == expected
@@ -457,7 +502,9 @@ def test_compare_open_scopes_cli_checks_both_pins_and_counts_typed_changes(tmp_p
         report = json.loads(output.out)
         assert report["source_visibility_verified"] is False
         assert report["current"]["cutover_blockers"] == [
-            {"reason": "crm_access_policy_unverified", "cardCount": 3}, {"reason": "task_details_unverified"},
+            {"reason": "crm_access_policy_unverified", "cardCount": 3},
+            {"reason": "task_details_unverified"},
+            {"reason": "crm_card_contacts_unverified", "cardCount": 3},
         ]
         assert report["changes"] == {
             "bx_leads": {"added_to_capture": 1, "absent_from_capture": 0, "unchanged": 1, "changed": 0,

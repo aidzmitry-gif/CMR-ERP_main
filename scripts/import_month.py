@@ -3688,7 +3688,10 @@ def _verify_bitrix_open_scope(
     for_load: bool = False,
     scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
 ) -> tuple[dict, set[tuple[str, str]] | None, set[str]]:
-    from scripts.bitrix_open_cutover import bitrix_open_cutover_blockers
+    from scripts.bitrix_open_cutover import (
+        bitrix_open_cutover_blockers,
+        reviewed_card_contact_links,
+    )
 
     path = Path(os.getenv(scope_env, ""))
     expected_sha = os.getenv(f"{scope_env}_SHA256", "")
@@ -3725,6 +3728,7 @@ def _verify_bitrix_open_scope(
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
 
     expected = {}
+    primary_contacts_by_deal: dict[str, str | None] = {}
     known_task_links = None
     explicit_task_bindings: set[str] = set()
     for card in capture["cards"]:
@@ -3739,6 +3743,14 @@ def _verify_bitrix_open_scope(
         if key in expected:
             raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
         expected[key] = values
+        try:
+            contacts = reviewed_card_contact_links(card)
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH") from None
+        if key[0] == 2 and contacts is not None:
+            primary_contacts_by_deal[key[1]] = next(
+                (str(link["contactId"]) for link in contacts if link["primary"]), None,
+            )
         if "taskIds" in card:
             task_ids = card["taskIds"]
             if not isinstance(task_ids, list) or any(type(task_id) is not int or task_id <= 0 for task_id in task_ids):
@@ -3756,6 +3768,12 @@ def _verify_bitrix_open_scope(
     counts = {name: len(card_rows[name]) for name in _BITRIX_OPEN_CARD_GROUPS}
     if expected:
         raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
+    for row in card_rows["bx_deals"]:
+        deal_id = str(row["ID"])
+        cached_primary = str(row.get("CONTACT_ID") or "")
+        if (deal_id in primary_contacts_by_deal and cached_primary not in {"", "0"}
+                and cached_primary != primary_contacts_by_deal[deal_id]):
+            raise ValueError("BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH")
     if for_load and any(
         LEAD_STATUS_MAP.get(row["STATUS_ID"]) not in {"new", "qualified", "routed"}
         for row in card_rows["bx_leads"]
@@ -8023,7 +8041,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE", "BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH",
-        "BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE",
+        "BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE", "BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH",
         "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_OPEN_SKU_UNRESOLVED",
         "BITRIX_OPEN_COUNTERPARTY_UNRESOLVED", "BITRIX_TASK_CONFLICT",
