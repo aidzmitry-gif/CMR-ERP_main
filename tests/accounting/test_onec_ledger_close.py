@@ -1033,10 +1033,12 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         kind, group = ("vat", "output_accrual") if case == "historical-evidence" else ("cashflow", "operating")
         path = closed["report_path"] + "/sources"
         params = {"kind": kind, "group": group, "digest": closed["digest"], "limit": 1}
+        query = {"digest": closed["digest"]}
         sources = await api.get(path, params=params)
         assert sources.status_code == 200 and sources.headers["Cache-Control"] == "private, no-store"
         assert sources.json()["total"] == 1
         row, = sources.json()["rows"]
+        document_url = f"{path}/{kind}/{row['line_id']}/document"
         assert row["group"] == group and row["cents"] == 100
         assert row["has_archived_document"] is False
         posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
@@ -1053,6 +1055,10 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                   "Posted": True, "DeletionMark": False, "Организация_Key": org_ref}
 
         first_revision = _held_revision(entity, {**header, "Number": "Archived document", "PrivateField": "never expose"})
+        latest_header = {
+            **header, "DataVersion": "current-v2",
+            "Posted": case != "historical-evidence", "DeletionMark": case == "bank-cashflow",
+        }
         archive_scope = {"actor": "historical-reviewer", "entity_scopes": {entity: BOUND},
                          "organization_sha256": sha256(org_ref.encode()).hexdigest(),
                          "period_start": datetime(2026, 7, 1), "period_end": datetime(2026, 10, 1)}
@@ -1064,11 +1070,20 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                                  origin="1c", direction="in", state="synced"))
             await session.flush()
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [first_revision], **archive_scope))
-            updated = _held_revision(entity, {**header, "DataVersion": "current-v2", "Number": "Changed after cutover"})
+            updated = _held_revision(entity, {**latest_header, "Number": "Changed after cutover"})
             await session.run_sync(lambda sync: stage_documents(sync, "cutover-archive", [updated], **archive_scope,
                                    expected_previous={(entity, guid): first_revision["source_sha256"]}))
 
         monkeypatch.setenv("ONEC_REPORT_COPY_DB_URL", factory.kw["bind"].url.render_as_string(hide_password=False))
+        invalid_evidence = {**evidence, "headers": {"source": {"sets": {entity: {"rows": [latest_header]}}}}}
+        invalid = await verify_target(
+            org_id, "2026-Q3", closed["receipt_id"], closed["digest"], invalid_evidence, record=True,
+        )
+        assert invalid["summary"] == {kind: {"source_not_posted": 1}}
+        assert not invalid["complete"] and not invalid["bindings"]
+        assert (await api.get(document_url, params=query)).status_code == 404
+        after_rejection = await api.get(closed["report_path"])
+        assert after_rejection.status_code == 200 and after_rejection.json() == first.json()
         scope = expected_scope((1, 0), (1, 0))
         short = await verify_target(
             org_id, "2026-Q3", closed["receipt_id"], closed["digest"], evidence,
@@ -1117,8 +1132,6 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             session.add(AccessGrant(organization_id=org_id, subject="historical-observer", role="reader"))
         frozen_lines = await api.get(path, params=params)
         assert frozen_lines.json()["rows"][0]["has_archived_document"] is True
-        document_url = f"{path}/{kind}/{row['line_id']}/document"
-        query = {"digest": closed["digest"]}
         document = await api.get(document_url, params=query)
         assert document.status_code == 200 and document.headers["Cache-Control"] == "private, no-store"
         assert document.json()["number"] == "Archived document" and document.json()["revision"] == 1

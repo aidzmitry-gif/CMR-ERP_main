@@ -1577,6 +1577,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("missing-captured-task-link", None),
         ("full-task-cache", None),
         ("full-task-missing-link", "TASK_LINKS_MISMATCH"),
+        ("full-task-unreviewed-card", "TASK_REVIEW_INCOMPLETE"),
         ("full-task-shared-outside", None),
         ("unexpected-task-link", "TASK_LINKS_MISMATCH"),
         ("closed-card", "CARDS_MISMATCH"),
@@ -1636,7 +1637,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         if change == "full-task-shared-outside":
             bindings.append("L_99")
         tasks = [_bitrix_task_row(ufCrmTask=bindings)]
-        if change in {"full-task-cache", "full-task-shared-outside", "full-task-missing-link", "unexpected-task-link"}:
+        if change in {"full-task-cache", "full-task-shared-outside", "full-task-missing-link",
+                      "full-task-unreviewed-card", "unexpected-task-link"}:
             tasks.append(_bitrix_task_row(task_id="102", responsibleId="8888", ufCrmTask=["D_99", "L_99"]))
             task_pagination = {
                 "scope": "visible_to_connection", "api_total": 2, "page_sizes": [2],
@@ -1694,6 +1696,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     elif change == "unexpected-task-link":
         source["cards"][0]["taskIds"] = []
         source["cards"][1]["taskIds"] = [101]
+    elif change == "full-task-unreviewed-card":
+        source["cards"][1]["taskIds"] = [101]
     scope = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests, "source": source,
     }).encode()
@@ -1713,12 +1717,17 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             module._run_cli()
         assert failure.value.code == 2
         assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
-        if change in {"unmapped-lead", "terminal-route", "unexpected-task-link"}:
+        if change in {"unmapped-lead", "terminal-route", "unexpected-task-link", "full-task-unreviewed-card"}:
             monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
             with pytest.raises(SystemExit) as failure:
                 module._run_cli()
             assert failure.value.code == 2
             assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
+        if change == "full-task-unreviewed-card":
+            monkeypatch.setattr(sys, "argv", ["import_month.py", "verify-bitrix-open-scope"])
+            module._run_cli()
+            report = json.loads(capsys.readouterr().out)
+            assert {"reason": "crm_task_links_unreviewed", "cardCount": 1} in report["cutover_blockers"]
         assert not db_path.exists()
         return
 

@@ -3756,11 +3756,18 @@ def _verify_bitrix_open_scope(
         for row in card_rows["bx_leads"]
     ):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
+    blockers = bitrix_open_cutover_blockers(capture)
+    if snapshot.task_ids_from_pagination is not None:
+        unreviewed_cards = len(capture["cards"]) - len(explicit_task_bindings)
+        if unreviewed_cards:
+            if for_load:
+                raise ValueError("BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE")
+            blockers.append({"reason": "crm_task_links_unreviewed", "cardCount": unreviewed_cards})
     return (
         {
             "captured_at_utc": observed.astimezone(timezone.utc).isoformat(),
             "open_card_counts": counts,
-            "cutover_blockers": bitrix_open_cutover_blockers(capture),
+            "cutover_blockers": blockers,
         },
         known_task_links,
         explicit_task_bindings,
@@ -7940,6 +7947,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE", "BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH",
+        "BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE",
         "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
         "BITRIX_TASK_LEAD_UNRESOLVED", "BITRIX_POSTGRES_REHEARSAL_TARGET",
