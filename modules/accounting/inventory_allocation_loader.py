@@ -172,7 +172,11 @@ async def load_authenticated_inventory_dispositions(session, organization_id: in
 
 async def _verify_historical_cost(session, entry, receipt, document, policy, prior_events, procurement):
     """Rebuild the saved preview from only evidence registered before this entry."""
-    from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
+    from modules.accounting.inventory_cost import (
+        issue_result,
+        load_shipment_quantity_credits,
+        load_weighted_zero_return_events,
+    )
     from modules.accounting.late_cost_receipts import verified_value_lines
     from modules.accounting.onec_inventory_scope import valuation_rows
     from modules.accounting.production_output_inventory import (
@@ -198,10 +202,16 @@ async def _verify_historical_cost(session, entry, receipt, document, policy, pri
                                                                before_registration_token=entry.id, procurement=procurement)
     request = InventoryIssuePreviewInput(**document.model_dump(include=set(InventoryIssuePreviewInput.model_fields)))
     shipment_credits = await load_shipment_quantity_credits(session, entry.organization_id, document.account)
+    return_events = ()
+    if policy.inventory_method == "weighted_average":
+        return_events = await load_weighted_zero_return_events(
+            session, entry.organization_id, request.account, request.warehouse, request.sku,
+            request.posting_date, before_registration_token=entry.id,
+        )
     calculated = issue_result(policy, rows, entry.organization_id, request, verified_value_lines=values,
         verified_output_lines=outputs, finished_goods=finished, zero_value_disposals=zeros,
         authenticated_dispositions=prior_events, before_registration_token=entry.id, include_source_identity=True,
-        shipment_quantity_credits=shipment_credits)
+        shipment_quantity_credits=shipment_credits, weighted_zero_return_events=return_events)
     calculated["source_allocation_version"] = 1
     if json.loads(json.dumps(calculated, default=str)) != receipt.cost:
         raise AccountingError("Inventory allocation saved cost differs from its historical calculation")

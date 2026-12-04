@@ -1,5 +1,6 @@
 """Exercise the accepted 0378 freight-after-resale-return path on current head."""
 
+import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -10,8 +11,9 @@ from sqlalchemy import func, select, text
 
 from core.domain.models import Counterparty, Sku
 from core.services.auth import CurrentUser
-from modules.accounting import shipment_auto_post
+from modules.accounting import inventory_cost, shipment_auto_post
 from modules.accounting.models import AccessGrant, Entry, Line, ShipmentAccountingReceipt
+from modules.accounting.schemas import InventoryLotQuery
 from modules.accounting.shipment_return_posting import (
     ShipmentReturnAccountingLine,
     ShipmentReturnAccountingReceipt,
@@ -1325,3 +1327,460 @@ async def test_ordered_freight_resale_return_before_reversal(issuance_pg, monkey
             )) == 1
             await session.execute(text("SELECT accounting.verify_pool_expense_reversal(:id)"),
                                   {"id": reversal["entry_id"]})
+
+
+@pytest.mark.asyncio
+async def test_weighted_quantity_only_zero_cost_slice_returns_once(issuance_pg, monkeypatch):  # noqa: F811
+    api, factory = issuance_pg
+    core = api._transport.app.state.core
+    first_day, second_day, issue_day = date(2026, 9, 1), date(2026, 9, 2), date(2026, 9, 3)
+    origins = []
+
+    async def receive_in_two_parts(http, session, ids, quantity, **options):
+        assert quantity == "10.00"
+        first = await _accepted_origin(
+            http, session, ids, "2.00",
+            **{**options, "purchase_quantity": quantity, "net_amount": "0.03",
+               "arrival_date": first_day.isoformat(),
+               "source_dates": (first_day.isoformat(), first_day.isoformat())},
+        )
+        command = PrimaryReceiptCommand.model_validate({
+            "request_key": str(uuid4()), "expected_version": 1,
+            "warehouse_id": first["warehouse_id"], "warehouse": first["warehouse_name"],
+            "arrival_date": second_day.isoformat(),
+            "evidence": "Synthetic second receipt line for the same purchase lot",
+            "lines": [{"position": 1, "sku_code": ids["code"], "quantity": "8.00"}],
+        })
+        second = await create_from_primary(
+            session, core, CurrentUser("issuer", ["director"]), ids["org"],
+            first["purchase_document_id"], command,
+        )
+        receipt_line_id = second.line_bindings[0]["receipt_line_id"]
+        line = await session.get(ReceiptLine, receipt_line_id)
+        assert line is not None
+        line.accepted_qty, line.rejected_qty = Decimal("8.00"), Decimal("0.00")
+        await session.commit()
+        accepted = await http.post(f"/wms/receipts/{second.receipt_id}/accept")
+        assert accepted.status_code == 200, accepted.text
+        movement_id = await session.scalar(select(StockMovement.id).where(
+            StockMovement.receipt_line_id == receipt_line_id, StockMovement.kind == "in",
+        ))
+        assert movement_id is not None
+        origins.extend([first, {**first, "receipt_line_id": receipt_line_id, "source_movement_id": movement_id}])
+        return first
+
+    async def reserve_split_sale(ids, base):
+        body, _ = await issue_invoice_command(api, ids, base, key=str(uuid4()))
+        body["allocations"] = [
+            {"line_no": 1, "warehouse": "NATIVE", "qty": "10.00", "origin_slices": [
+                _slice(origins[0], "2.00"), _slice(origins[1], "8.00"),
+            ]},
+            {"line_no": 1, "warehouse": "SECOND", "qty": "5.00"},
+        ]
+        return await issue_invoice(api, ids, body)
+
+    monkeypatch.setattr("tests.integration._invoice_issue_quarter._accepted_origin", receive_in_two_parts)
+    world = await _world(
+        api, factory, mode="wms", accountant=True, arrival_date=first_day.isoformat(),
+        purchase_net_amount="0.03", issue_sale=reserve_split_sale,
+    )
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    async with factory() as session:
+        earlier_origin = await _accepted_origin(
+            api, session, world["ids"], "1.00", wms_enabled=True,
+            arrival_date=first_day.isoformat(), net_amount="0.01",
+            source_dates=(first_day.isoformat(), first_day.isoformat()),
+        )
+    earlier_world = {**world, "origin": earlier_origin, "receipt_quantity": "1.00"}
+    invoice = await _issued_snapshot(factory, world)
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    template_code = f"weighted-zero-return-{uuid4().hex[:8]}"
+    async with factory.begin() as session:
+        session.add(ContractTemplate(
+            code=template_code, name="Synthetic zero-cost return", body="<p>{{number}}</p>",
+        ))
+    deal = f"/sales/deals/{world['ids']['deal']}"
+    linked = await api.patch(deal, json={"counterparty_id": invoice["buyer"]["counterparty_id"]})
+    assert linked.status_code == 200, linked.text
+    contract = await api.post(deal + "/contract", json={"template_code": template_code})
+    assert contract.status_code == 201, contract.text
+    approved = await api.post(f"/sales/documents/{contract.json()['id']}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    packaged = await api.post(deal + "/send-package", json={
+        "invoice_id": world["document_id"], "contract_id": contract.json()["id"],
+    })
+    assert packaged.status_code == 200 and not packaged.json()["sent"], packaged.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(
+        api, factory, org, auto_shipments=True, return_credit_account="62.2", inventory_method="weighted_average",
+    )
+    [earlier_lot] = (await _post_receipt_lot_costs(
+        api, factory, org, policy_id, [earlier_world], on=first_day,
+    )).values()
+    [purchase_lot] = (await _post_receipt_lot_costs(
+        api, factory, org, policy_id, [{**world, "receipt_quantity": "2.00"}], on=second_day,
+    )).values()
+    async with factory() as session:
+        lines = [await session.get(ReceiptLine, origin["receipt_line_id"]) for origin in origins]
+        assert len({line.id for line in lines}) == 2
+        assert {line.batch_ref for line in lines} == {purchase_lot}
+        assert earlier_lot != purchase_lot
+
+    async def inventory_expense_share(origin, amount):
+        async with factory() as session:
+            [entry] = (await session.scalars(select(Entry).where(
+                Entry.organization_id == org,
+                Entry.source == f"procurement:receipt:{origin['purchase_document_id']}",
+                Entry.operation == "inventory_purchase",
+            ))).all()
+            lines = (await session.scalars(select(Line).where(Line.entry_id == entry.id))).all()
+            [line] = [row for row in lines if row.account_code == "41.2" and row.side == "debit"
+                      and row.dimensions.get("warehouse") == origin["warehouse_name"]
+                      and row.dimensions.get("sku") == world["ids"]["code"]]
+            assert line.amount == Decimal(amount)
+            return {
+                "receipt_id": origin["purchase_document_id"], "version": 1, "line_number": 1,
+                "source_entry_id": entry.id, "source_line_id": line.id, "amount_byn": amount,
+            }
+
+    earlier_share = await inventory_expense_share(earlier_origin, "0.01")
+    async with factory() as session:
+        earlier_entry = await session.get(Entry, earlier_share["source_entry_id"])
+        assert earlier_entry is not None and earlier_entry.posting_date < issue_day
+        assert await session.scalar(text("""
+            SELECT accounting.rounded_purchase_return_expense_conflict(
+                :org,CAST(:before_entry AS integer),CAST(:shares AS jsonb))
+        """), {"org": org, "before_entry": None, "shares": json.dumps([earlier_share])}) is False
+
+    _actor(api, world, "wms")
+    endpoint, issue = await _one_native_partial(api, world, "2.00")
+    issue["operation_date"] = issue_day.isoformat()
+    issue["lines"][0]["qty"] = "4.00"
+    issue["lines"][0]["origin_slices"] = [_slice(origin, "2.00") for origin in origins]
+    shipped = await api.post(endpoint, json=issue)
+    assert shipped.status_code == 201, shipped.text
+    act = shipped.json()
+    [physical] = act["snapshot"]["lines"]
+    assert physical["origin_slices"] == [_slice(origin, "2.00") for origin in origins]
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    accounting_path = f"/accounting/organizations/{org}/shipments/{act['source_key']}"
+    basis = await api.get(accounting_path + "/return-basis", params={"cost_as_of": today.isoformat()})
+    assert basis.status_code == 200, basis.text
+    [basis_line] = basis.json()["lines"]
+    lots = {row["receipt_line_id"]: row for row in basis_line["lots"]}
+    zero_receipt_line = origins[0]["receipt_line_id"]
+    assert lots[zero_receipt_line]["original_cogs_byn"] == "0.00"
+    assert lots[origins[1]["receipt_line_id"]]["original_cogs_byn"] == "0.01"
+    context = {
+        "api": api, "factory": factory, "world": world, "org": org, "today": today,
+        "policy_id": policy_id, "acts": [act],
+        **await _r998_return_baseline(api, factory, world, act, today),
+    }
+    intake_basis = await api.get(f"/wms/organizations/{org}/shipments/{act['source_key']}/return-intake-basis")
+    assert intake_basis.status_code == 200, intake_basis.text
+    context["selected_lot"] = next(
+        row for row in intake_basis.json()["lots"] if row["receipt_line_id"] == zero_receipt_line
+    )
+    prepared = await _r998_receive_return(context, "1.00")
+
+    intake_key = prepared["intake_key"]
+    intake_command = {
+        "request_key": intake_key, "expected_previous_intake_id": None,
+        "warehouse_id": context["selected_lot"]["warehouse_id"], "act_digest": act["digest"],
+        "custody_reference": f"Synthetic R998 return {intake_key}",
+        "evidence_refs": [f"test:return-tag:{intake_key}"],
+        "baseline_record_id": context["baseline"]["record_id"],
+        "baseline_record_digest": context["baseline"]["record_digest"],
+        "lots": [{key: context["selected_lot"][key] for key in ("line_source", "lot", "receipt_line_id")}
+                  | {"accepted_quantity": "1.00"}],
+    }
+    intake_path = f"/wms/organizations/{org}/shipments/{act['source_key']}/return-intakes"
+    _actor(api, world, "wms")
+    intake_replay = await api.post(intake_path, json=intake_command)
+    assert intake_replay.status_code == 201 and intake_replay.json()["replayed"] is True, intake_replay.text
+    assert intake_replay.json()["receipt"]["receipt_id"] == context["latest_intake_id"]
+
+    _actor(api, world, "accounting")
+    plan, returned = await _r998_post_return(context, prepared)
+    assert plan["totals"]["restored_cost_byn"] == "0.00"
+    [return_line] = returned["lines"]
+    assert (return_line["receipt_line_id"], return_line["source_movement_id"],
+            return_line["original_cogs_byn"], return_line["late_cogs_byn"],
+            return_line["restored_cost_byn"]) == (
+        zero_receipt_line, origins[0]["source_movement_id"], "0.00", "0.00", "0.00",
+    )
+    assert len(plan["return_lines"]) == 1 and "quantity_origin" in plan["return_lines"][0]
+    assert all(
+        line["account"] not in {"41.2", "90.4"}
+        for page in plan["postings"] for line in page["posting"]["lines"]
+    )
+    async with factory() as session:
+        [saved_return] = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        ))).all()
+        [saved_sale] = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org,
+            ShipmentAccountingReceipt.source == f"wms:physical-shipment:{org}:{act['source_key']}",
+        ))).all()
+        assert await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission
+            WHERE organization_id=:org AND intake_request_key=:intake
+        """), {"org": org, "intake": intake_key}) == 0
+        before_registration = await session.scalar(text("""
+            SELECT accounting.weighted_zero_slice_return_origin(
+                :org,:shipment,:line_source,:receipt_line,:movement,CAST(:qty AS numeric),:cutoff,:before_entry)
+        """), {
+            "org": org, "shipment": saved_sale.id, "line_source": physical["source"],
+            "receipt_line": zero_receipt_line, "movement": origins[0]["source_movement_id"],
+            "qty": "1.00", "cutoff": today, "before_entry": saved_return.anchor_entry_id,
+        })
+        assert before_registration is not None
+        assert Decimal(before_registration["previous_quantity"]) == Decimal("0.00")
+        assert await session.scalar(text("""
+            SELECT accounting.rounded_purchase_return_expense_conflict(
+                :org,:before_entry,CAST(:shares AS jsonb))
+        """), {"org": org, "before_entry": saved_return.anchor_entry_id,
+               "shares": json.dumps([earlier_share])}) is False
+    admission = await _admit_verified_return(context, prepared, returned)
+    [admitted_line] = admission["lines"]
+    assert (admitted_line["accounting_line_id"], Decimal(admitted_line["quantity"])) == (None, Decimal("1.00"))
+
+    async with factory() as session:
+        [saved_return] = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        ))).all()
+        [saved_line] = (await session.scalars(select(ShipmentReturnAccountingLine).where(
+            ShipmentReturnAccountingLine.receipt_id == saved_return.id,
+        ))).all()
+        assert saved_line.accounting_line_id is None and saved_line.restored_cost_byn == Decimal("0.00")
+        page_entry_ids = [page["entry_id"] for page in saved_return.snapshot["pages"]]
+        posted_lines = (await session.scalars(select(Line).where(Line.entry_id.in_(page_entry_ids)))).all()
+        assert posted_lines and all(line.account_code not in {"41.2", "90.4"} for line in posted_lines)
+        intake_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_intake
+            WHERE organization_id=:org AND source_key=:source AND request_key=:request
+        """), {"org": org, "source": act["source_key"], "request": intake_key})
+        assert intake_count == 1
+        admission_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission a
+            JOIN wms.shipment_return_stock_admission_line l ON l.admission_id=a.id
+            WHERE a.organization_id=:org AND a.intake_request_key=:intake
+              AND l.accounting_line_id IS NULL AND l.quantity=1.00
+        """), {"org": org, "intake": intake_key})
+        assert admission_count == 1
+        stock_move = await session.get(StockMovement, admitted_line["source_movement_id"])
+        assert stock_move is not None and stock_move.qty == Decimal("1.00")
+        assert (stock_move.kind, stock_move.sku_code, stock_move.warehouse) == (
+            "in", world["ids"]["code"], admitted_line["warehouse"],
+        )
+
+    _actor(api, world, "wms")
+    async with factory() as session:
+        later_origin = await _accepted_origin(
+            api, session, world["ids"], "1.00", wms_enabled=True,
+            arrival_date=date(2026, 9, 4).isoformat(), net_amount="0.07",
+            source_dates=(date(2026, 9, 4).isoformat(), date(2026, 9, 4).isoformat()),
+        )
+    later_world = {**world, "origin": later_origin, "receipt_quantity": "1.00"}
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [later_world], on=date(2026, 9, 4))
+    later_share = await inventory_expense_share(later_origin, "0.07")
+    async with factory() as session:
+        [saved_return] = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        ))).all()
+        [later_entry] = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org,
+            Entry.id == later_share["source_entry_id"],
+        ))).all()
+        assert later_entry.id > saved_return.anchor_entry_id and later_entry.posting_date > issue_day
+        after_return_earlier_purchase = await session.scalar(text("""
+            SELECT accounting.rounded_purchase_return_expense_conflict(
+                :org,:before_entry,CAST(:shares AS jsonb))
+        """), {"org": org, "before_entry": later_entry.id,
+               "shares": json.dumps([earlier_share])})
+        after_return_later_purchase = await session.scalar(text("""
+            SELECT accounting.rounded_purchase_return_expense_conflict(
+                :org,:before_entry,CAST(:shares AS jsonb))
+        """), {"org": org, "before_entry": later_entry.id,
+               "shares": json.dumps([later_share])})
+        assert after_return_earlier_purchase is True
+        assert after_return_later_purchase is False
+
+    _actor(api, world, "wms")
+    endpoint, next_issue = await _one_native_partial(api, world, "2.00")
+    assert next_issue["lines"][0]["origin_slices"][0]["receipt_line_id"] == origins[1]["receipt_line_id"]
+    next_issue["operation_date"] = today.isoformat()
+    next_issue["lines"][0]["qty"] = "2.00"
+    next_issue["lines"][0]["origin_slices"] = [_slice(origins[1], "2.00")]
+    next_shipment = await api.post(endpoint, json=next_issue)
+    assert next_shipment.status_code == 201, next_shipment.text
+    next_act = next_shipment.json()
+    [next_physical] = next_act["snapshot"]["lines"]
+    assert next_physical["origin_slices"] == [_slice(origins[1], "2.00")]
+    assert next_act["snapshot"]["document_id"] == act["snapshot"]["document_id"] == world["document_id"]
+    assert await core.event_bus.relay_pending(factory, core.services,
+                                               event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+    retry = await api.post(endpoint, json=next_issue)
+    assert retry.status_code == 201 and retry.json() == next_act, retry.text
+    assert await core.event_bus.relay_pending(factory, core.services,
+                                               event_types=[shipment_auto_post.EVENT_TYPE]) == 0
+
+    next_source = f"wms:physical-shipment:{org}:{next_act['source_key']}"
+    async with factory() as session:
+        [next_receipt] = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org,
+            ShipmentAccountingReceipt.source == next_source,
+        ))).all()
+        await session.execute(text("SELECT accounting.validate_weighted_shipment_costs(:receipt_id)"),
+                              {"receipt_id": next_receipt.id})
+        [next_cost] = next_receipt.snapshot["costs"]
+        assert (Decimal(next_cost["book_quantity"]), next_cost["book_value_byn"],
+                Decimal(next_cost["issue_quantity"]), next_cost["issue_cost_byn"]) == (
+            Decimal("9.00"), "0.10", Decimal("2.00"), "0.02",
+        ), ("weighted_pool_after_zero_return", next_cost)
+        event_scope = {
+            "org": org, "account": "41.2", "warehouse": origins[1]["warehouse_name"],
+            "sku": world["ids"]["code"], "on": today,
+        }
+        pool_events = text("""
+            SELECT side,quantity,registration_token,source_id
+            FROM accounting.weighted_zero_return_events(:org,:account,:warehouse,:sku,:on,:before_entry)
+        """)
+        [included] = (await session.execute(
+            pool_events, {**event_scope, "before_entry": next_receipt.anchor_entry_id},
+        )).all()
+        assert included[:2] == ("debit", Decimal("1.00"))
+        assert saved_return.anchor_entry_id < included.registration_token < next_receipt.anchor_entry_id
+        admission_line_id = await session.scalar(text("""
+            SELECT l.id FROM wms.shipment_return_stock_admission a
+            JOIN wms.shipment_return_stock_admission_line l ON l.admission_id=a.id
+            WHERE a.organization_id=:org AND a.intake_request_key=:intake
+                AND l.source_movement_id=:movement_id
+        """), {"org": org, "intake": intake_key, "movement_id": admitted_line["source_movement_id"]})
+        assert included.source_id == admission_line_id
+        excluded = await session.execute(pool_events, {**event_scope, "before_entry": included.registration_token})
+        assert excluded.first() is None
+        posted_lines = (await session.scalars(select(Line).where(
+            Line.entry_id == next_receipt.anchor_entry_id,
+        ))).all()
+        [inventory_credit] = [line for line in posted_lines if line.account_code == "41.2" and line.side == "credit"]
+        [cost_debit] = [line for line in posted_lines if line.account_code == "90.4" and line.side == "debit"]
+        assert (inventory_credit.amount, inventory_credit.quantity, inventory_credit.dimensions["lot"]) == (
+            Decimal("0.02"), Decimal("2.00"), purchase_lot,
+        )
+        assert cost_debit.amount == Decimal("0.02")
+        assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == next_source,
+        )) == 1
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.source == next_source, Entry.operation == "inventory_sale",
+        )) == 1
+        lot_query = InventoryLotQuery(
+            policy_id=policy_id, posting_date=today, account="41.2", warehouse=event_scope["warehouse"],
+            sku=event_scope["sku"],
+        )
+        lots = (await inventory_cost.available_lots(session, org, lot_query))["lots"]
+        [return_lot] = [lot for lot in lots if lot["lot"] == admitted_line["lot"]]
+        assert (Decimal(return_lot["book_quantity"]), return_lot["book_value_byn"], return_lot["selectable"]) == (
+            Decimal("1.00"), "0.01", False,
+        )
+        assert sum(Decimal(lot["book_quantity"]) for lot in lots) == Decimal("7.00")
+        assert sum(Decimal(lot["book_value_byn"]) for lot in lots) == Decimal("0.08")
+
+    _actor(api, world, "accounting")
+    report_path = f"/accounting/organizations/{org}/reports"
+    report = await api.get(report_path, params={"start": first_day.isoformat(), "end": today.isoformat()})
+    assert report.status_code == 200, report.text
+    sku_balances = [
+        row for row in report.json()["trial_balance"] if row["account"] == "41.2"
+        and row["dimensions"].get("warehouse") == event_scope["warehouse"]
+        and row["dimensions"].get("sku") == event_scope["sku"]
+    ]
+    [returned_balance] = [row for row in sku_balances if row["dimensions"]["lot"] == admitted_line["lot"]]
+    assert (returned_balance["debit"], returned_balance["credit"], returned_balance["closing"]) == (
+        "0.00", "0.00", "0.00",
+    )
+    assert Decimal(returned_balance["quantity_debit"]) == Decimal("1.00")
+    assert Decimal(returned_balance["quantity_closing"]) == Decimal("1.00")
+    assert sum(Decimal(row["quantity_closing"]) for row in sku_balances) == Decimal("7.00")
+    assert sum(Decimal(row["closing"]) for row in sku_balances) == Decimal("0.08")
+
+    import runpy
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.exc import DBAPIError
+
+    from modules.accounting.models import Audit
+
+    _, resale_act = await _resell_returned_unit(api, factory, world, admitted_line, today, template_code)
+    resale_source = f"wms:physical-shipment:{org}:{resale_act['source_key']}"
+    async with factory() as session:
+        new_receipt = await session.scalar(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == resale_source,
+        ))
+        reason = await session.scalar(select(Audit.detail["code"].as_string()).where(
+            Audit.organization_id == org, Audit.action == "shipment_auto_held",
+            Audit.detail["source"].as_string() == resale_source,
+        ).order_by(Audit.id.desc()).limit(1))
+        assert new_receipt is not None, ("weighted_returned_lot_resale_automatic", reason)
+        await session.execute(text("SELECT accounting.validate_weighted_shipment_costs(:receipt_id)"),
+                              {"receipt_id": new_receipt.id})
+        [inventory_line] = (await session.scalars(select(Line).where(
+            Line.entry_id == new_receipt.anchor_entry_id, Line.account_code == "41.2", Line.side == "credit",
+        ))).all()
+        assert (inventory_line.quantity, inventory_line.amount, inventory_line.dimensions["lot"]) == (
+            Decimal("1.00"), Decimal("0.01"), admitted_line["lot"],
+        )
+
+        [resale_cost] = new_receipt.snapshot["costs"]
+        [resale_layer] = resale_cost["inventory_layers"]
+        assert (Decimal(resale_cost["book_quantity"]), resale_cost["book_value_byn"]) == (Decimal("7.00"), "0.08")
+        assert resale_layer["origin_kind"] == "weighted_zero_return"
+        assert resale_layer["return_admission_line_id"] == admission_line_id
+        assert resale_layer["registration_token"] == included.registration_token
+        assert resale_layer["source_entry_id"] is None and resale_layer["source_line_id"] is None
+        availability = (await session.execute(text("""
+            SELECT accounting.weighted_zero_return_shipment_source(:org,:admission,:on,:before_entry)
+        """), {"org": org, "admission": admission_line_id, "on": today, "before_entry": None})).scalar_one()
+        assert Decimal(availability["consumed_quantity"]) == Decimal("1.00")
+        assert Decimal(availability["available_quantity"]) == 0
+        events_after_sale = (await session.execute(pool_events, {**event_scope, "before_entry": None})).all()
+        assert [event[:2] for event in events_after_sale] == [("debit", Decimal("1.00"))]
+        after_resale = (await inventory_cost.available_lots(session, org, lot_query))["lots"]
+        assert sum(Decimal(lot["book_quantity"]) for lot in after_resale) == Decimal("6.00")
+        assert sum(Decimal(lot["book_value_byn"]) for lot in after_resale) == Decimal("0.07")
+        assert await session.scalar(select(func.count()).select_from(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.source == resale_source,
+        )) == 1
+        migration = runpy.run_path("migrations/versions/0397_weighted_zero_return_shipment.py")
+        connection = await session.connection()
+
+        def downgrade_weighted_resale(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                migration["downgrade"]()
+
+        with pytest.raises(DBAPIError, match="Cannot downgrade posted weighted zero-return shipments"):
+            async with connection.begin_nested():
+                await connection.run_sync(downgrade_weighted_resale)
+
+    _actor(api, world, "accounting")
+    resale_report = await api.get(report_path, params={"start": first_day.isoformat(), "end": today.isoformat()})
+    assert resale_report.status_code == 200, resale_report.text
+    balances = [row for row in resale_report.json()["trial_balance"] if row["account"] == "41.2"
+                and row["dimensions"].get("warehouse") == event_scope["warehouse"]
+                and row["dimensions"].get("sku") == event_scope["sku"]]
+    [sold_return] = [row for row in balances if row["dimensions"]["lot"] == admitted_line["lot"]]
+    assert (Decimal(sold_return["quantity_debit"]), Decimal(sold_return["quantity_credit"]),
+            Decimal(sold_return["quantity_closing"])) == (Decimal("1.00"), Decimal("1.00"), Decimal("0.00"))
+    assert sum(Decimal(row["quantity_closing"]) for row in balances) == Decimal("6.00")
+    assert sum(Decimal(row["closing"]) for row in balances) == Decimal("0.07")

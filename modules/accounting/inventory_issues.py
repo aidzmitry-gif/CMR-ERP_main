@@ -218,11 +218,17 @@ async def historical_cost(session, organization_id, entry_id, document, *, procu
     allocations = await load_authenticated_inventory_dispositions(session, organization_id, before_entry_id=entry_id,
         procurement=procurement, inventory_account=document.account)
     shipment_credits = await inventory_cost.load_shipment_quantity_credits(session, organization_id, document.account)
+    return_events = ()
+    if policy.inventory_method == "weighted_average":
+        return_events = await inventory_cost.load_weighted_zero_return_events(
+            session, organization_id, request.account, request.warehouse, request.sku,
+            request.posting_date, before_registration_token=entry_id,
+        )
     cost = inventory_cost.issue_result(policy, rows, organization_id, request, verified_value_lines=verified,
                                        verified_output_lines=output_lines, finished_goods=finished_goods,
                                        zero_value_disposals=receipts, before_registration_token=entry_id,
                                        authenticated_dispositions=allocations, include_source_identity=allocation_version == 1,
-                                       shipment_quantity_credits=shipment_credits)
+                                       shipment_quantity_credits=shipment_credits, weighted_zero_return_events=return_events)
     if allocation_version == 1:
         cost["source_allocation_version"] = 1
     return cost

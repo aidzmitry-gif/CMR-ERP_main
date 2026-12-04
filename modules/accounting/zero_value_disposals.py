@@ -564,7 +564,11 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     from modules.accounting.inventory_allocation_loader import (
         load_authenticated_inventory_dispositions,
     )
-    from modules.accounting.inventory_cost import issue_result, load_shipment_quantity_credits
+    from modules.accounting.inventory_cost import (
+        issue_result,
+        load_shipment_quantity_credits,
+        load_weighted_zero_return_events,
+    )
     from modules.accounting.late_cost_receipts import verified_value_lines
     from modules.accounting.models import Entry, Line, Policy
     from modules.accounting.onec_inventory_scope import valuation_rows
@@ -599,10 +603,17 @@ async def verify_allocated_zero_selection(session, organization_id, command, *,
     dispositions = await load_authenticated_inventory_dispositions(session, organization_id,
         before_entry_id=before_registration_token, inventory_account=data.account, procurement=procurement)
     shipment_credits = await load_shipment_quantity_credits(session, organization_id, data.account)
+    return_events = ()
+    if policy.inventory_method == "weighted_average":
+        return_events = await load_weighted_zero_return_events(
+            session, organization_id, data.account, data.warehouse, data.sku,
+            data.posting_date, before_registration_token=before_registration_token,
+        )
     result = issue_result(policy, rows, organization_id, data, verified_value_lines=values,
         verified_output_lines=outputs, finished_goods=finished, zero_value_disposals=prior_zeros,
         authenticated_dispositions=dispositions, before_registration_token=before_registration_token,
-        include_source_identity=True, shipment_quantity_credits=shipment_credits)
+        include_source_identity=True, shipment_quantity_credits=shipment_credits,
+        weighted_zero_return_events=return_events)
     allocation = InventoryDispositionAllocation.model_validate({
         "allocation_version": 1, "valuation_method": result["method"],
         "quantity": result["issue_quantity"], "amount_byn": result["issue_cost_byn"],

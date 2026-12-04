@@ -112,13 +112,29 @@ async def weighted_posting_available(session):
     )))
 
 
+async def _weighted_zero_return_posting_available(session):
+    return session.get_bind().dialect.name == "postgresql" and bool(await session.scalar(text(
+        "SELECT to_regprocedure('accounting.weighted_zero_return_shipment_source(integer,integer,date,integer)') "
+        "IS NOT NULL"
+    )))
+
+
+async def _weighted_zero_return_shipment_source(session, org_id, admission_line_id, on, *, before_entry=None):
+    return await session.scalar(text("""
+        SELECT accounting.weighted_zero_return_shipment_source(
+            :org,:admission_line,:on,:before_entry
+        )
+    """), {"org": org_id, "admission_line": admission_line_id,
+          "on": on, "before_entry": before_entry})
+
+
 async def _weighted_pool_costs(session, org_id, policy, on, buckets, procurement, *, preview):
     pools = defaultdict(list)
     for (account, warehouse, sku, lot), bucket in sorted(buckets.items()):
         pools[(account, warehouse, sku)].append((lot, bucket))
     pool_previews, lot_previews = [], []
     for (account, warehouse, sku), lots in pools.items():
-        origins = {(bucket["entry_id"], bucket["line_id"]): bucket["quantity"] for _, bucket in lots}
+        origins = {inventory_cost._weighted_source_key(bucket): bucket["quantity"] for _, bucket in lots}
         if len(origins) != len(lots):
             raise CostBasisBlocked("ambiguous_lot_acquisitions")
         settings = InventoryIssuePreviewInput(
@@ -131,9 +147,20 @@ async def _weighted_pool_costs(session, org_id, policy, on, buckets, procurement
                               "pool_quantity": cost["book_quantity"], "pool_value_byn": cost["book_value_byn"],
                               "quantity": cost["issue_quantity"], "cost_byn": cost["issue_cost_byn"],
                               "basis_digest": cost["basis_digest"], "lots": cost["inventory_layers"]})
-        by_origin = {(layer["source_entry_id"], layer["source_line_id"]): layer for layer in cost["inventory_layers"]}
+        by_origin = {inventory_cost._weighted_source_key(layer): layer for layer in cost["inventory_layers"]}
         for lot, bucket in lots:
-            layer = by_origin[(bucket["entry_id"], bucket["line_id"])]
+            layer = by_origin[inventory_cost._weighted_source_key(bucket)]
+            if bucket.get("origin_kind") == "weighted_zero_return":
+                if (layer.get("origin_kind") != "weighted_zero_return"
+                        or layer.get("return_admission_line_id") != bucket.get("return_admission_line_id")
+                        or layer.get("registration_token") != bucket.get("registration_token")
+                        or layer.get("posting_date") != bucket.get("posting_date")
+                        or layer.get("source_entry_id") is not None or layer.get("source_line_id") is not None
+                        or Decimal(str(layer["quantity"])) != bucket["quantity"]
+                        or layer["dimensions"] != {"warehouse": warehouse, "sku": sku, "lot": lot}):
+                    raise CostBasisBlocked("weighted_zero_return_layer_changed")
+                if Decimal(layer["amount_byn"]) <= 0:
+                    raise CostBasisBlocked("weighted_zero_return_positive_cost_required")
             lot_previews.append({
                 "account": account, "warehouse": warehouse, "sku_code": sku, "lot": lot,
                 "quantity": layer["quantity"], "cost_byn": layer["amount_byn"], "allocations": bucket["allocations"],
@@ -206,6 +233,10 @@ async def calculate(session, org_id, act, allocations, procurement, *, include_v
         raise CostBasisBlocked("weighted_average_shipment_schema_required")
 
     purchases, buckets, return_receipts, quantity_returns = {}, {}, {}, {}
+    weighted_return_events_by_scope = {}
+    weighted_return_admissions = {}
+    weighted_return_proofs = {}
+    weighted_return_schema_available = None
     for row in allocations:
         acq = row["acquisition"]
         target = (row["warehouse"], row["sku_code"], row["lot"])
@@ -255,10 +286,132 @@ async def calculate(session, org_id, act, allocations, procurement, *, include_v
                     raise CostBasisBlocked("return_accounting_receipt_unverified")
                 return_receipts[accounting_id] = {
                     "receipt": accounting_receipt,
+                    "record": verified,
                     "lines": {line["quality_line_id"]: line for line in verified["lines"]},
                 }
             verified_line = return_receipts[accounting_id]["lines"].get(admission_line.quality_line_id)
             if admission_line.accounting_line_id is None:
+                if policy.inventory_method == "weighted_average":
+                    if weighted_return_schema_available is None:
+                        weighted_return_schema_available = await _weighted_zero_return_posting_available(session)
+                    if not weighted_return_schema_available:
+                        raise CostBasisBlocked("return_accounting_line_unverified")
+                    if (accounting_id != acq.get("accounting_receipt_id")
+                            or verified_line is None or verified_line.get("accounting_line_id") is not None
+                            or verified_line.get("internal_lot_id") != admission_line.internal_lot_id
+                            or not _same_quantity(verified_line.get("quantity"), Decimal(admission_line.quantity))
+                            or any(not _same_quantity(verified_line.get(field), Decimal(0)) for field in (
+                                "original_cogs_byn", "late_cogs_byn", "restored_cost_byn",
+                            ))):
+                        raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                    origin_rows = [item for item in return_receipts[accounting_id]["record"].get("quantity_origins", [])
+                                   if item.get("quality_line_id") == admission_line.quality_line_id]
+                    if len(origin_rows) != 1:
+                        raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                    origin = origin_rows[0].get("origin")
+                    dimensions = origin.get("inventory_dimensions") if isinstance(origin, dict) else None
+                    expected_dimensions = {"warehouse": row["warehouse"], "sku": row["sku_code"], "lot": row["lot"]}
+                    original_lot = verified_line.get("original_lot")
+                    original_dimensions = {**expected_dimensions, "lot": original_lot}
+                    account = origin.get("account") if isinstance(origin, dict) else None
+                    if (not isinstance(origin, dict)
+                            or origin.get("kind") != "rounded_purchase_return"
+                            or origin.get("weighted_receipt_slice") is not True
+                            or not _same_quantity(origin.get("source_cost_byn"), Decimal(0))
+                            or not isinstance(account, str) or account.split(".")[0] != "41"
+                            or not original_lot or not isinstance(dimensions, dict)
+                            or any(dimensions.get(key) != value for key, value in original_dimensions.items())):
+                        raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                    source_event = weighted_return_admissions.get(admission_line.id)
+                    if source_event is None:
+                        scoped_key = (account, row["warehouse"], row["sku_code"])
+                        events = weighted_return_events_by_scope.get(scoped_key)
+                        if events is None:
+                            events = await inventory_cost.load_weighted_zero_return_events(
+                                session, org_id, account, row["warehouse"], row["sku_code"], on,
+                            )
+                            weighted_return_events_by_scope[scoped_key] = events
+                        matching = [event for event in events
+                                    if event.source_id == admission_line.id and event.side == "debit"]
+                        if (len(matching) != 1 or matching[0].account != account
+                                or matching[0].registration_token <= return_receipts[accounting_id]["receipt"].anchor_entry_id
+                                or matching[0].posting_date != admission.admitted_on
+                                or matching[0].quantity != Decimal(admission_line.quantity)
+                                or matching[0].dimensions != expected_dimensions):
+                            raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                        source_event = matching[0]
+                        weighted_return_admissions[admission_line.id] = source_event
+                    if (source_event is None or source_event.account != account
+                            or source_event.dimensions != expected_dimensions
+                            or source_event.quantity != Decimal(admission_line.quantity)):
+                        raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                    source_proof = weighted_return_proofs.get(admission_line.id)
+                    if source_proof is None:
+                        source_proof = await _weighted_zero_return_shipment_source(
+                            session, org_id, admission_line.id, on,
+                        )
+                        if not isinstance(source_proof, dict):
+                            raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                        try:
+                            proof_quantity = Decimal(str(source_proof["quantity"]))
+                            consumed_quantity = Decimal(str(source_proof["consumed_quantity"]))
+                            available_quantity = Decimal(str(source_proof["available_quantity"]))
+                            proof_token = int(source_proof["registration_token"])
+                        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+                            raise CostBasisBlocked("weighted_zero_return_source_unverified") from exc
+                        if (not all(value.is_finite() for value in (proof_quantity, consumed_quantity, available_quantity))
+                                or source_proof.get("kind") != "weighted_zero_return"
+                                or source_proof.get("admission_line_id") != admission_line.id
+                                or source_proof.get("admission_id") != admission.id
+                                or source_proof.get("accounting_receipt_id") != accounting_id
+                                or source_proof.get("return_anchor_entry_id")
+                                != return_receipts[accounting_id]["receipt"].anchor_entry_id
+                                or source_proof.get("quality_line_id") != admission_line.quality_line_id
+                                or proof_token != source_event.registration_token
+                                or source_proof.get("posting_date") != source_event.posting_date.isoformat()
+                                or source_event.posting_date > on
+                                or source_proof.get("receipt_line_id") != admission_line.receipt_line_id
+                                or source_proof.get("source_movement_id") != admission_line.source_movement_id
+                                or source_proof.get("receipt_line_id") != row["receipt_line_id"]
+                                or source_proof.get("source_movement_id") != row["source_movement_id"]
+                                or source_proof.get("origin_receipt_line_id") != verified_line.get("receipt_line_id")
+                                or source_proof.get("origin_source_movement_id") != verified_line.get("source_movement_id")
+                                or source_proof.get("origin_inventory_dimensions") != dimensions
+                                or source_proof.get("account") != account
+                                or source_proof.get("inventory_dimensions") != expected_dimensions
+                                or proof_quantity != Decimal(admission_line.quantity)
+                                or consumed_quantity < 0 or available_quantity < 0
+                                or consumed_quantity + available_quantity != proof_quantity
+                                or Decimal(row["qty"]) > available_quantity
+                                or source_proof.get("source_entry_id") is not None
+                                or source_proof.get("source_line_id") is not None):
+                            raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                        weighted_return_proofs[admission_line.id] = source_proof
+                    elif (source_proof.get("account") != account
+                          or source_proof.get("inventory_dimensions") != expected_dimensions
+                          or source_proof.get("registration_token") != source_event.registration_token
+                          or source_proof.get("posting_date") != source_event.posting_date.isoformat()
+                          or source_proof.get("receipt_line_id") != row["receipt_line_id"]
+                          or source_proof.get("source_movement_id") != row["source_movement_id"]
+                          or Decimal(row["qty"]) > Decimal(str(source_proof["available_quantity"]))):
+                        raise CostBasisBlocked("weighted_zero_return_source_unverified")
+                    bucket = buckets.setdefault((account, *target), {
+                        "quantity": Decimal(0), "acquisition": acq, "entry_id": None, "line_id": None,
+                        "origin_kind": "weighted_zero_return", "return_admission_line_id": admission_line.id,
+                        "registration_token": source_event.registration_token,
+                        "posting_date": source_proof["posting_date"], "allocations": [],
+                    })
+                    if (inventory_cost._weighted_source_key(bucket)
+                            != ("weighted_zero_return", admission_line.id)
+                            or bucket["acquisition"] != acq):
+                        raise CostBasisBlocked("ambiguous_lot_acquisitions")
+                    bucket["quantity"] += Decimal(row["qty"])
+                    if bucket["quantity"] > Decimal(str(source_proof["available_quantity"])):
+                        raise CostBasisBlocked("weighted_zero_return_quantity_unavailable")
+                    bucket["allocations"].append({"line_source": row["line_source"], "qty": row["qty"],
+                                                  "receipt_line_id": row["receipt_line_id"],
+                                                  "source_movement_id": row["source_movement_id"]})
+                    continue
                 if policy.inventory_method != "fifo" or accounting_id != acq.get("accounting_receipt_id"):
                     raise CostBasisBlocked("return_accounting_line_unverified")
                 if admission_line.id not in quantity_returns:
