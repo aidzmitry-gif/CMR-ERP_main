@@ -264,7 +264,8 @@ async def _native_invoice(api, session, *, invoice_qty="10.00", origin_qty="10.0
     )
     origin = await _accepted_origin(
         api, session, ids, origin_qty, wms_enabled=wms_enabled, arrival_date=arrival_date,
-        net_amount=purchase_net_amount, lot_metadata=lot_metadata, source_dates=purchase_source_dates,
+        net_amount=purchase_net_amount, lot_metadata=lot_metadata,
+        **({"source_dates": purchase_source_dates} if purchase_source_dates is not None else {}),
     )
     allocations = [{
         "line_no": 1,
