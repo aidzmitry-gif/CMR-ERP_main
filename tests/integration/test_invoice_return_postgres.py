@@ -1402,7 +1402,8 @@ async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuan
     import asyncio
 
     api, factory = issuance_pg
-    context = await _r998_prepare(api, factory)
+    return_on = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    context = await _r998_prepare(api, factory, return_on=return_on)
     first_intake = await _r998_receive_return(context, "2.00")
     before_payment = await api.post(first_intake["path"] + "/preview", json=first_intake["body"])
     assert before_payment.status_code == 200, before_payment.text
@@ -1502,6 +1503,61 @@ async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuan
     assert denied.status_code == 404, denied.text
     denied = await api.get(context["progress_path"], headers=context["other_seller_headers"])
     assert denied.status_code == 404, denied.text
+
+    principal = _actor(api, context["world"], "wms")
+    org = context["org"]
+    accounting_url = f"/accounting/organizations/{org}"
+    period = return_on.strftime("%Y-%m")
+    worksheet = await api.get(accounting_url + "/output-vat-lines", params={
+        "start": return_on.replace(day=1).isoformat(),
+        "end": return_on.replace(day=monthrange(return_on.year, return_on.month)[1]).isoformat(),
+        "review": "unregistered",
+    })
+    assert worksheet.status_code == 200, worksheet.text
+    rows = worksheet.json()["rows"]
+    assert {row["return_origin"]["return_receipt_id"] for row in rows if row["side"] == "credit"} == {
+        first_return["receipt_id"], second_return["receipt_id"],
+    }
+    vat_url = accounting_url + "/output-vat-register"
+    for row in rows:
+        evidence = {
+            "request_key": str(uuid4()), "entry_id": row["entry_id"], "line_id": row["line_id"],
+            "expected_entry_digest": row["entry_digest"], "tax_period": period,
+            "invoice_reference": f"Synthetic return VAT source {row['entry_id']}", "tax_treatment": "standard",
+            "eschf_status": "provided", "eschf_identifier": f"SYNTHETIC-PAID-RETURN-{row['line_id']}",
+            "treatment_basis": "Posted sales and both accepted customer returns",
+            "evidence": "Synthetic output VAT evidence for the quarter",
+        }
+        preview = await api.post(vat_url + "/preview", json=evidence)
+        assert preview.status_code == 200, preview.text
+        registered = await api.post(vat_url + "/confirm", json={**evidence, "digest": preview.json()["digest"]},
+                                    headers={"X-Expected-Principal": principal})
+        assert registered.status_code == 201, registered.text
+
+    quarter = (return_on.month - 1) // 3 + 1
+    closing = f"{accounting_url}/quarters/{return_on.year}-Q{quarter}/financial-closing"
+    ready = await api.get(closing + "-readiness", params={"automatic_evidence": True})
+    assert ready.status_code == 200 and ready.json()["status"] == "ready", ready.text
+    closing_command = {
+        "request_key": str(uuid4()), "expected_basis_digest": ready.json()["basis_digest"], "automatic_evidence": True,
+    }
+    closed = await api.post(closing + "-confirm", json=closing_command)
+    assert closed.status_code == 201, closed.text
+    archive_path = f"{closing}-history/{closed.json()['receipt_id']}/report"
+    archive = await api.get(archive_path)
+    assert archive.status_code == 200, archive.text
+    report = archive.json()["report"]
+    assert report["balance"]["difference"] == "0.00"
+    payouts = [line for line in report["cash_movements"] if line["entry_id"] in payout_entries]
+    assert {line["entry_id"] for line in payouts} == set(payout_entries)
+    assert sorted((line["side"], line["amount"]) for line in payouts) == [
+        ("credit", "100.00"), ("credit", "120.00"), ("credit", "80.00"),
+    ]
+    assert report["cashflow"]["closing"] == "600.00"
+    replayed_close = await api.post(closing + "-confirm", json=closing_command)
+    assert replayed_close.status_code == 201 and replayed_close.json() == closed.json(), replayed_close.text
+    read_again = await api.get(archive_path)
+    assert read_again.status_code == 200 and read_again.json() == archive.json(), read_again.text
 
 
 @pytest.mark.parametrize("accounting_pg_revision", ["0386"], indirect=True)
