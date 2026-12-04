@@ -14,7 +14,7 @@ from modules.accounting.shipment_source_valuation import _text, _units, signed_c
 
 async def _adjustments(session, org, on, pages, shipment_ids, *, before_entry=None, include_split_sales=False):
     return (await session.execute(text("""
-        SELECT r.entry_id,r.original_entry_id,original.posting_date,j.adjustment,
+        SELECT r.entry_id,r.original_entry_id,original.posting_date,j.adjustment,r.basis->>'method' AS method,
                reversal.posting_date AS reversal_date,(r.basis->>'expense_id')::integer AS expense_id,
                credit.shipment_receipt_id AS returned_shipment_id,sale.entry_id AS sale_entry_id,
                rt.original_lot,rt.sku_code,rt.warehouse,rt.line_source,rt.receipt_line_id,rt.source_movement_id
@@ -100,6 +100,14 @@ async def apply_to_return_basis(session, org, on, shipment, lines, *, before_ent
     page_ids = [page["entry_id"] for page in shipment.snapshot["pages"]]
     shipment_end = date.fromisoformat(shipment.command["posting_date"]), max(page_ids)
     receipt_rows = await _adjustments(session, org, on, page_ids, [shipment.id], before_entry=before_entry)
+    if any(row["method"] == "weighted_average" for row in receipt_rows):
+        if not await session.scalar(text("""
+            SELECT to_regprocedure(
+                'accounting.weighted_reversal_return_sources(integer,integer,text,text,jsonb,date,integer,integer,integer)'
+            ) IS NOT NULL
+        """)):
+            raise service.AccountingError("Для возврата после сторно нужно сверить среднюю стоимость по партиям.")
+        receipt_rows = [row for row in receipt_rows if row["method"] != "weighted_average"]
     if not receipt_rows:
         return
 

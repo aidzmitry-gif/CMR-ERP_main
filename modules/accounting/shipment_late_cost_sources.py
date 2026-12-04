@@ -68,6 +68,13 @@ async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=Fa
                     "posting_date": entry.posting_date.isoformat(), "amount_byn": amount, **origin,
                     **({"reversed_by": reversal} if reversal is not None else {}),
                 })
+    if exact_fifo_lots and weighted_return:
+        for rows in weighted_return.values():
+            for shipment_entry, amount, origin in rows:
+                if "weighted_reversal_of" in origin:
+                    adjustments[shipment_entry].append({
+                        "shipment_entry_id": shipment_entry, "amount_byn": amount, **origin,
+                    })
     return adjustments
 
 
@@ -132,6 +139,9 @@ async def weighted_return_adjustments(session, org_id, cutoff, shipment, lines):
             "receipt_id": receipt_id, "receipt_version": version, "receipt_line_number": line_number,
             **({"split_receipt_line_id": row.receipt_line_id,
                 "split_source_movement_id": row.source_movement_id} if sliced else {}),
+            **({key: row.allocation[key] for key in
+                ("weighted_reversal_of", "expense_id", "expense_entry_id", "posting_date")}
+               if "weighted_reversal_of" in row.allocation else {}),
         }))
     return adjustments
 

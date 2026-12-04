@@ -535,6 +535,170 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
             async with connection.begin_nested():
                 await connection.run_sync(downgrade_reversal)
 
+    second_accounting_root = f"/accounting/organizations/{org}/shipments/{next_act.json()['source_key']}"
+    second_basis = await api.get(second_accounting_root + "/return-basis", params={
+        "cost_as_of": return_date.isoformat(),
+    })
+    assert second_basis.status_code == 200, second_basis.text
+    [second_basis_line] = second_basis.json()["lines"]
+    [second_basis_lot] = second_basis_line["lots"]
+    assert (second_basis_lot["original_cogs_byn"], second_basis_lot["posted_late_cost_byn"]) == (
+        "40.00", "-10.00",
+    )
+    [weighted_reversal] = [source for source in second_basis_lot["late_cost_sources"]
+                           if source.get("weighted_reversal_of") == freight_entry_id]
+    assert weighted_reversal["expense_entry_id"] == reversal_confirm.json()["entry_id"]
+
+    second_return_context = {
+        "api": api,
+        "factory": factory,
+        "world": world,
+        "org": org,
+        "today": return_date,
+        "policy_id": policy_id,
+        "acts": [next_act.json()],
+        **await _r998_return_baseline(api, factory, world, next_act.json(), return_date),
+    }
+    selected_lot = second_return_context["selected_lot"]
+    assert (selected_lot["receipt_line_id"], selected_lot["lot"]) == (
+        second_basis_lot["receipt_line_id"], second_basis_lot["lot"],
+    )
+    prepared_second_return = await _r998_receive_return(second_return_context, "1.00")
+    second_return_plan, second_return_receipt = await _r998_post_return(
+        second_return_context, prepared_second_return,
+    )
+    [second_return_line] = second_return_receipt["lines"]
+    assert second_return_line["receipt_line_id"] == second_basis_lot["receipt_line_id"]
+    assert Decimal(second_return_line["quantity"]) == Decimal("1.00")
+    assert (second_return_line["original_cogs_byn"], second_return_line["late_cogs_byn"],
+            second_return_line["restored_cost_byn"]) == ("20.00", "-5.00", "15.00")
+    assert second_return_plan["totals"]["restored_cost_byn"] == "15.00"
+    second_admission = await _admit_verified_return(
+        second_return_context, prepared_second_return, second_return_receipt,
+    )
+    [second_admission_line] = second_admission["lines"]
+    assert second_admission_line["receipt_line_id"] != second_return_line["receipt_line_id"]
+    assert Decimal(second_admission_line["quantity"]) == Decimal("1.00")
+    assert second_admission_line["accounting_line_id"] == second_return_line["accounting_line_id"]
+    async with factory() as session:
+        second_return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == next_act.json()["source_key"],
+        ))).all()
+        assert len(second_return_records) == 1
+        [saved_second_return_line] = second_return_records[0].snapshot["return_lines"]
+        assert (saved_second_return_line["original_cogs_byn"], saved_second_return_line["late_cogs_byn"],
+                saved_second_return_line["restored_cost_byn"]) == ("20.00", "-5.00", "15.00")
+        assert Decimal(saved_second_return_line["quantity"]) == Decimal("1.00")
+        admission_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission_line
+            WHERE organization_id=:org AND receipt_line_id=:receipt AND source_movement_id=:movement
+        """), {"org": org, "receipt": second_admission_line["receipt_line_id"],
+               "movement": second_admission_line["source_movement_id"]})
+        assert admission_count == 1
+
+    _actor(api, world, "accounting")
+    first_post_reversal_basis = await api.get(accounting_root + "/return-basis", params={
+        "cost_as_of": return_date.isoformat(),
+    })
+    assert first_post_reversal_basis.status_code == 200, first_post_reversal_basis.text
+    [first_post_reversal_lot] = [
+        lot for line in first_post_reversal_basis.json()["lines"] for lot in line["lots"]
+        if lot["receipt_line_id"] == returned_line["receipt_line_id"]
+    ]
+    _actor(api, world, "wms")
+    first_intake_basis = await api.get(
+        f"/wms/organizations/{org}/shipments/{issued.json()['source_key']}/return-intake-basis",
+    )
+    assert first_intake_basis.status_code == 200 and first_intake_basis.json()["post_eligible"], first_intake_basis.text
+    [first_selected_lot] = [
+        lot for lot in first_intake_basis.json()["lots"]
+        if lot["receipt_line_id"] == first_post_reversal_lot["receipt_line_id"]
+        and lot["source_movement_id"] == first_post_reversal_lot["source_movement_id"]
+    ]
+    assert return_context["latest_intake_id"] is not None
+    first_post_reversal_context = {
+        **return_context,
+        "selected_lot": first_selected_lot,
+        "latest_intake_id": return_context["latest_intake_id"],
+    }
+    prepared_first_post_reversal_return = await _r998_receive_return(first_post_reversal_context, "1.00")
+    first_post_reversal_plan, first_post_reversal_receipt = await _r998_post_return(
+        first_post_reversal_context, prepared_first_post_reversal_return,
+    )
+    [first_post_reversal_line] = first_post_reversal_receipt["lines"]
+    assert first_post_reversal_line["receipt_line_id"] == first_selected_lot["receipt_line_id"]
+    assert first_post_reversal_line["source_movement_id"] == first_selected_lot["source_movement_id"]
+    assert Decimal(first_post_reversal_line["quantity"]) == Decimal("1.00")
+    assert (first_post_reversal_line["original_cogs_byn"], first_post_reversal_line["late_cogs_byn"],
+            first_post_reversal_line["restored_cost_byn"]) == ("15.00", "0.00", "15.00")
+    assert first_post_reversal_plan["totals"]["restored_cost_byn"] == "15.00"
+    first_post_reversal_admission = await _admit_verified_return(
+        first_post_reversal_context, prepared_first_post_reversal_return, first_post_reversal_receipt,
+    )
+    [first_post_reversal_admission_line] = first_post_reversal_admission["lines"]
+    assert first_post_reversal_admission_line["receipt_line_id"] != first_post_reversal_line["receipt_line_id"]
+    assert first_post_reversal_admission_line["accounting_line_id"] == first_post_reversal_line["accounting_line_id"]
+    assert Decimal(first_post_reversal_admission_line["quantity"]) == Decimal("1.00")
+
+    _actor(api, world, "wms")
+    after_reversal_report = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit", params={
+        "start": "2026-09-03", "end": return_date.isoformat(), "deal_id": world["ids"]["deal"],
+        "include_late_costs": True,
+    })
+    assert after_reversal_report.status_code == 200, after_reversal_report.text
+    report_rows = {row["source"]: row for row in after_reversal_report.json()["rows"]}
+    original_source = f"wms:physical-shipment:{org}:{issued.json()['source_key']}"
+    second_source = f"wms:physical-shipment:{org}:{next_act.json()['source_key']}"
+    third_source = f"wms:physical-shipment:{org}:{posted_after_reversal.json()['source_key']}"
+    assert set(report_rows) == {original_source, second_source, third_source}
+    assert [report_rows[source]["with_late_costs"]["cogs_byn"]
+            for source in (original_source, second_source, third_source)] == ["60.00", "30.00", "15.00"]
+    [reported_reversal] = [source for source in report_rows[second_source]["with_late_costs"]["sources"]
+                           if source.get("reversal_entry_id") == reversal_confirm.json()["entry_id"]]
+    assert reported_reversal["amount_byn"] == "-10.00"
+    september_report = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit", params={
+        "start": "2026-09-01", "end": "2026-09-30", "deal_id": world["ids"]["deal"],
+        "include_late_costs": True,
+    })
+    assert september_report.status_code == 200, september_report.text
+    [september_shipment] = september_report.json()["rows"]
+    assert september_shipment["with_late_costs"]["cogs_byn"] == "80.00"
+
+    async with factory() as session:
+        first_return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == issued.json()["source_key"],
+        ).order_by(ShipmentReturnAccountingReceipt.id))).all()
+        assert len(first_return_records) == 2
+        saved_first_returns = {
+            line["quality_line_id"]: (
+                Decimal(line["quantity"]), line["original_cogs_byn"],
+                line["late_cogs_byn"], line["restored_cost_byn"],
+            )
+            for receipt in first_return_records for line in receipt.snapshot["return_lines"]
+        }
+        assert saved_first_returns == {
+            returned_line["quality_line_id"]: (Decimal("1.00"), "15.00", "5.00", "20.00"),
+            first_post_reversal_line["quality_line_id"]: (Decimal("1.00"), "15.00", "0.00", "15.00"),
+        }
+        first_admission_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission_line
+            WHERE organization_id=:org AND receipt_line_id=:receipt AND source_movement_id=:movement
+        """), {"org": org, "receipt": first_post_reversal_admission_line["receipt_line_id"],
+               "movement": first_post_reversal_admission_line["source_movement_id"]})
+        assert first_admission_count == 1
+        reversal_return_migration = runpy.run_path("migrations/versions/0393_weighted_reversal_return.py")
+        connection = await session.connection()
+
+        def downgrade_reversal_return(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                reversal_return_migration["downgrade"]()
+
+        with pytest.raises(DBAPIError, match="Cannot downgrade posted returns after a weighted freight reversal"):
+            async with connection.begin_nested():
+                await connection.run_sync(downgrade_reversal_return)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("purchase_amount,expenses,sale_cost,slice_costs,return_costs,next_cost", [
