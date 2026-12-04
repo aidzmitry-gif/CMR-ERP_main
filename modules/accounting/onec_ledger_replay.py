@@ -277,6 +277,8 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
         raise service.AccountingError("В книге репетиции отсутствует применимая подтверждённая учётная политика.")
 
     pending = []
+    account_blockers = set()
+    missing_analytics = None
     for source, day, fields in _plan(book, currencies, departments):
         policy = next((policy for policy in policies if policy.effective_from <= day), None)
         if policy is None or not policy.normative_verified:
@@ -285,12 +287,18 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
         for _, _, item in fields:
             account = next((row for row in accounts[item["account_code"]] if row.valid_from <= day), None)
             source_account = book["accountMetaByRef"][item["dimensions"]["onec_account"]]
-            if account is None or (account.category == "off_balance") != source_account["OffBalance"]:
-                raise service.AccountingError(f"В книге репетиции отсутствует исходный счёт {item['account_code']}.")
+            if account is None:
+                account_blockers.add((item["account_code"], "missing"))
+                continue
+            if (account.category == "off_balance") != source_account["OffBalance"]:
+                account_blockers.add((item["account_code"], "off_balance_mismatch"))
+                continue
             available = set(item["dimensions"])
             missing = set(account.required_dimensions) - available
             if missing:
-                raise service.MissingPostingAnalytics(account, missing, available)
+                if missing_analytics is None:
+                    missing_analytics = service.MissingPostingAnalytics(account, missing, available)
+                continue
             lines.append({**item, "account_id": account.id, "account_title": account.title,
                           "category": account.category, "cash": account.cash})
         entry = Entry(organization_id=org_id, source=source, source_version=1, operation=OPERATION,
@@ -299,7 +307,13 @@ async def _prepare_entries(session, org_id, payload, cutover, digest, currencies
                       opening=False, digest=checksum([source, day.isoformat(), digest]), actor=onec_ledger_intake.ACTOR)
         pending.append((entry, lines))
 
-    return _opening_command(payload["opening"], initial.id, currencies, departments), pending
+    if account_blockers:
+        return None, None, [
+            {"account_code": code, "reason": reason} for code, reason in sorted(account_blockers)
+        ]
+    if missing_analytics is not None:
+        raise missing_analytics
+    return _opening_command(payload["opening"], initial.id, currencies, departments), pending, []
 
 
 async def _prepare_destination(session, org, payload, cutover, through, digest, currencies, departments, inventory_map):
@@ -323,7 +337,13 @@ async def _prepare_destination(session, org, payload, cutover, through, digest, 
     if blockers:
         return {**result, "status": "blocked", "blockers": blockers}, None
 
-    opening, pending = await _prepare_entries(session, org_id, payload, cutover, digest, currencies, departments)
+    opening, pending, account_blockers = await _prepare_entries(
+        session, org_id, payload, cutover, digest, currencies, departments,
+    )
+    if account_blockers:
+        return {**result, "status": "blocked", "blockers": ["historical_chart_accounts"],
+                "account_blockers": account_blockers}, None
+
     opening_review = await opening_import.preview(session, org_id, opening)
     opening_id = opening_review.get("receipt_id")
     if opening_id is not None:

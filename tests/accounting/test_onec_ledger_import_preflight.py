@@ -4,7 +4,7 @@ import json
 import sys
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -214,16 +214,19 @@ def ledger_package(workbook):
     }
 
 
-async def seed_destination_chart(session, org_id, start):
+async def seed_destination_chart(session, org_id, start, *, expense_category="expense", expense_valid_from=None):
     policy = Policy(
         organization_id=org_id, effective_from=start, reference="Rehearsal",
         inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
         normative_reference="Training", normative_verified=True, approved_by="tester",
     )
     session.add(policy)
-    for code, category in (("90.04.1", "expense"), ("84", "equity")):
+    for code, category, valid_from in (
+        ("90.04.1", expense_category, expense_valid_from or start),
+        ("84", "equity", start),
+    ):
         session.add(Account(
-            organization_id=org_id, code=code, valid_from=start, title=code, category=category,
+            organization_id=org_id, code=code, valid_from=valid_from, title=code, category=category,
             cash=False, currency_tracking=False, quantity_tracking=False,
             required_dimensions=[], normative_ref="Training",
         ))
@@ -271,6 +274,62 @@ async def test_cutover_rejects_missing_analytics_on_historical_movement(pg_facto
     async with pg_factory() as session:
         assert await session.scalar(select(func.count()).select_from(Entry)) == 1
         assert await session.scalar(select(func.count()).select_from(Line)) == 2
+
+
+async def test_cutover_preview_reports_missing_and_incompatible_historical_accounts_before_apply(
+    pg_factory, ledger_package, monkeypatch,  # noqa: F811
+):
+    package = ledger_package
+    digest = checksum(package)
+    start = date.fromisoformat(package["opening"]["cutover"])
+    chart = historical_chart(package)
+    missing_code = chart["accounts"][0]["code"]
+    async with pg_factory.begin() as session:
+        org = Organization(name="Historical chart blockers", unp=package["opening"]["organizationUNP"])
+        session.add(org)
+        await session.flush()
+        org_id = org.id
+        await seed_destination_chart(
+            session, org_id, start,
+            expense_category="off_balance", expense_valid_from=start - timedelta(days=1),
+        )
+
+    db_url = pg_factory.kw["bind"].url.render_as_string(hide_password=False)
+    monkeypatch.setenv("ONEC_PREFLIGHT_DB_URL", db_url)
+    monkeypatch.setenv("ONEC_CUTOVER_DB_URL", db_url)
+
+    preview = await preview_target(org_id, package, {})
+    assert preview["status"] == "blocked"
+    assert preview["blockers"] == ["historical_chart_accounts"]
+    assert preview["account_blockers"] == [
+        {"account_code": missing_code, "reason": "missing"},
+        {"account_code": "90.04.1", "reason": "off_balance_mismatch"},
+    ]
+    with pytest.raises(service.AccountingError):
+        await apply_cutover(org_id, package, {}, "0" * 64)
+    async with pg_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry)) == 0
+        assert await session.scalar(select(func.count()).select_from(Line)) == 0
+
+    async with pg_factory.begin() as session:
+        session.add(Account(
+            organization_id=org_id, code="90.04.1", valid_from=start,
+            title="90.04.1", category="expense", cash=False,
+            currency_tracking=False, quantity_tracking=False,
+            required_dimensions=[], normative_ref="Training",
+        ))
+        await onec_historical_chart.register(session, org_id, package, digest, chart)
+
+    initial = await preview_target(org_id, package, {}, include_opening_command=True)
+    assert initial["status"] == "compatible"
+    async with pg_factory.begin() as session:
+        await opening_import.confirm(
+            session, org_id, ImportInput.model_validate(initial["opening_command"]), "tester",
+        )
+    ready = await preview_target(org_id, package, {})
+    assert ready["status"] == "compatible" and ready["opening_already_confirmed"]
+    booked = await apply_cutover(org_id, package, {}, ready["plan_sha256"])
+    assert (booked["entries"], booked["lines"]) == (2, 4)
 
 
 async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, ledger_package):  # noqa: F811

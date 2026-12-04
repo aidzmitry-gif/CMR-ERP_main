@@ -3649,7 +3649,7 @@ def _verify_bitrix_open_scope(
     *,
     for_load: bool = False,
     scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
-) -> tuple[dict, set[tuple[str, str]] | None]:
+) -> tuple[dict, set[tuple[str, str]] | None, set[str]]:
     path = Path(os.getenv(scope_env, ""))
     expected_sha = os.getenv(f"{scope_env}_SHA256", "")
     since_value = os.getenv(f"{scope_env}_SINCE", "")
@@ -3686,6 +3686,7 @@ def _verify_bitrix_open_scope(
 
     expected = {}
     known_task_links = None
+    explicit_task_bindings: set[str] = set()
     for card in capture["cards"]:
         try:
             row = card["source"]
@@ -3706,6 +3707,7 @@ def _verify_bitrix_open_scope(
                 known_task_links = set()
             entity_type, card_id = key
             binding = f"{'L' if entity_type == 1 else 'D'}_{card_id}"
+            explicit_task_bindings.add(binding)
             known_task_links.update((f"{_BITRIX_TASK_PREFIX}{task_id}", binding) for task_id in task_ids)
 
     for key, values in _iter_bitrix_open_cards(card_rows):
@@ -3719,7 +3721,11 @@ def _verify_bitrix_open_scope(
         for row in card_rows["bx_leads"]
     ):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
-    return {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts}, known_task_links
+    return (
+        {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts},
+        known_task_links,
+        explicit_task_bindings,
+    )
 
 
 def _read_bitrix_open_scope(
@@ -3729,7 +3735,7 @@ def _read_bitrix_open_scope(
     if snapshot is None:
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
     rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-    report, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
+    report, _, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
     return report, rows
 
 
@@ -4034,6 +4040,29 @@ def _prepare_bitrix_tasks(
         "expected_semantics": expected_semantics,
         "source_semantic_rows": source_semantic_rows,
     }
+
+
+def _bind_reviewed_bitrix_task_owners(
+    prepared: dict[str, object], employee_by_portal: Mapping[str, int],
+) -> None:
+    """Apply DB-resolved owners to tasks prepared before opening the destination."""
+    expected_semantics = {}
+    source_semantic_rows = {
+        row["identity"]: row for row in prepared["source_semantic_rows"]
+    }
+    for task in prepared["tasks"]:
+        source_responsible_id = task["source_responsible_id"]
+        assignee_id = None
+        if source_responsible_id is not None:
+            assignee_id = employee_by_portal.get(source_responsible_id)
+            if assignee_id is None:
+                raise ValueError("BITRIX_OPEN_OWNER_UNRESOLVED")
+        task["assignee_id"] = assignee_id
+        semantics = (*task["semantics"][:7], assignee_id, *task["semantics"][8:])
+        task["semantics"] = semantics
+        expected_semantics[task["source_ref"]] = semantics
+        source_semantic_rows[task["source_ref"]]["assignee_id"] = assignee_id
+    prepared["expected_semantics"] = expected_semantics
 
 
 async def _validate_existing_bitrix_tasks(
@@ -5055,8 +5084,10 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
 
     lead_source_rows = read_cache("bx_leads")
     raw_deal_source_rows = read_cache("bx_deals")
+    known_task_links = None
+    explicit_task_bindings: set[str] = set()
     if reviewed_open_scope:
-        _verify_bitrix_open_scope(
+        _, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
             cache_snapshot, {"bx_leads": lead_source_rows, "bx_deals": raw_deal_source_rows},
             for_load=True,
         )
@@ -5104,10 +5135,30 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         or task_source_path.is_file()
     )
     task_source_rows = read_cache("bx_tasks") if task_source_available else None
-    prepared_bitrix_tasks = (
-        _prepare_bitrix_tasks(task_source_rows, raw_deal_source_rows)
-        if task_source_rows is not None and not reviewed_open_scope else None
-    )
+    prepared_bitrix_tasks = None
+    if task_source_rows is not None:
+        if reviewed_open_scope:
+            prepared_bitrix_tasks = _prepare_bitrix_tasks(
+                task_source_rows, raw_deal_source_rows,
+                admitted_lead_ids={str(row["ID"]) for row in lead_source_rows},
+                admitted_deal_numbers={
+                    deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
+                } if admitted_deal_ids is not None else None,
+            )
+            if explicit_task_bindings:
+                imported_task_links = {
+                    (task["source_ref"], link["raw_binding"])
+                    for task in prepared_bitrix_tasks["tasks"]
+                    for link in task["links"]
+                }
+                approved_task_links = known_task_links or set()
+                if any(
+                    binding in explicit_task_bindings and (task_ref, binding) not in approved_task_links
+                    for task_ref, binding in imported_task_links
+                ):
+                    raise ValueError("BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH")
+        else:
+            prepared_bitrix_tasks = _prepare_bitrix_tasks(task_source_rows, raw_deal_source_rows)
     onec_counterparties = read_cache("onec_counterparties")
     onec_sku_rows = read_cache("onec_sku")
     onec_sku_catalog = _prepare_onec_sku_catalog(onec_sku_rows)
@@ -5208,12 +5259,8 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                 for row in raw_deal_source_rows
             }
             if task_source_rows is not None:
-                prepared_bitrix_tasks = _prepare_bitrix_tasks(
-                    task_source_rows, raw_deal_source_rows, employee_by_portal=reviewed_employees,
-                    admitted_lead_ids={str(row["ID"]) for row in lead_source_rows},
-                    admitted_deal_numbers={
-                        deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
-                    } if admitted_deal_ids is not None else None,
+                _bind_reviewed_bitrix_task_owners(
+                    prepared_bitrix_tasks, reviewed_employees,
                 )
         if reviewed_route_book is not None and reviewed_route_book.by_source_stage is not None:
             await _validate_reviewed_bitrix_target_stages(s, reviewed_route_book, lock=True)
@@ -7083,7 +7130,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     known_task_links = None
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-        _, known_task_links = _verify_bitrix_open_scope(
+        _, known_task_links, _ = _verify_bitrix_open_scope(
             cache_snapshot, source_cards, for_load=True,
         )
         reviewed_routes = _require_reviewed_deal_routes(
@@ -7769,7 +7816,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_DEAL_ROUTES_DESTINATION_STAGE",
         "BITRIX_LEAD_CONFLICT", "BITRIX_OPEN_SCOPE_APPROVAL_REQUIRED", "BITRIX_OPEN_SCOPE_APPROVAL_INVALID",
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
-        "BITRIX_OPEN_SCOPE_DESTINATION_STAGE",
+        "BITRIX_OPEN_SCOPE_DESTINATION_STAGE", "BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH",
         "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_TASK_CONFLICT",
         "BITRIX_TASK_LEAD_UNRESOLVED", "BITRIX_POSTGRES_REHEARSAL_TARGET",

@@ -1572,6 +1572,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("mid-run-reseal", None),
         ("missing-task-source", None),
         ("missing-captured-task-link", None),
+        ("unexpected-task-link", "TASK_LINKS_MISMATCH"),
         ("closed-card", "CARDS_MISMATCH"),
         ("duplicate-deal", "CARDS_MISMATCH"),
         ("unmapped-lead", "DESTINATION_STAGE"),
@@ -1668,6 +1669,9 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     if change in {None, "missing-captured-task-link"}:
         for card in source["cards"]:
             card["taskIds"] = [101]
+    elif change == "unexpected-task-link":
+        source["cards"][0]["taskIds"] = []
+        source["cards"][1]["taskIds"] = [101]
     scope = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests, "source": source,
     }).encode()

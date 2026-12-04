@@ -1219,7 +1219,12 @@ async def test_stale_second_electronic_waybill_does_not_consume_number_or_issue(
 
 
 @pytest.mark.asyncio
-async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance_pg):  # noqa: F811
+@pytest.mark.parametrize("mixed_waybill", [False, True], ids=("paper", "paper-then-electronic"))
+async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa: F811
+    issuance_pg, monkeypatch, mixed_waybill,  # noqa: F811
+):
+    from hashlib import sha256
+
     from tests.integration._invoice_issue_quarter import (
         _actor,
         _cargo_issue_payload,
@@ -1279,7 +1284,34 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance
     })
     assert appointment.status_code == 200 and appointment.json()["appointed"], appointment.text
 
-    async def prepare(number):
+    class LocalOperator:
+        name = "synthetic-loopback"
+        training_only = True
+
+        def __init__(self):
+            self.replies = {}
+
+        async def verified_reply(self, attempt):
+            return self.replies.get(attempt["request_key"])
+
+        def result(self, attempt, decision, **changes):
+            document_id = attempt["snapshot"]["message_identity"]["document_id"]
+            self.replies[attempt["request_key"]] = {
+                "organization_id": attempt["organization_id"], "attempt_key": attempt["request_key"],
+                "attempt_digest": attempt["digest"], "reference": f"TEST-{attempt['submission_id']}",
+                "decision": decision,
+                **({"evidence": {
+                    "message_type": "BLRAPN", "code": "2550", "subject_type": "BLRWBL",
+                    "subject_document_id": document_id,
+                    "message_sha256": sha256(f"Synthetic receipt for {document_id}".encode()).hexdigest(),
+                }} if decision == "accepted" else {}),
+                **changes,
+            }
+
+    operator = LocalOperator()
+    monkeypatch.setattr(core.services, "electronic_waybill_operator", operator, raising=False)
+
+    async def prepare(number, *, electronic=False):
         _actor(api, world, "wms")
         endpoint, shipment = await _one_native_partial(api, world)
         assert shipment["lines"][0]["qty"] == "4.00"
@@ -1296,6 +1328,59 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance
         root = endpoint.replace("/wms/", "/accounting/", 1).replace(
             "/physical-shipments", "/document-shipments",
         )
+        if electronic:
+            electronic_url = root + "/electronic-waybill"
+            command = {
+                **world["identity"], "source_key": shipment["source_key"],
+                "cargo_confirmation_id": cargo["confirmation_id"],
+                "expected_cargo_confirmation_digest": cargo["digest"],
+            }
+            _actor(api, world, "document")
+
+            async def stage(document_number):
+                submitted = await api.post(electronic_url, json={
+                    **command, "request_key": str(uuid4()), "document_number": document_number,
+                })
+                assert submitted.status_code == 201, submitted.text
+                return submitted.json()
+
+            async def check(attempt):
+                return await api.post(f"{electronic_url}/{attempt['submission_id']}/check", json={
+                    **world["identity"], "expected_attempt_digest": attempt["digest"],
+                })
+
+            rejected_attempt = await stage("EDO-TTN-REJECTED")
+            operator.result(rejected_attempt, "rejected", reason="Synthetic processing refusal")
+            rejected_response = await check(rejected_attempt)
+            assert rejected_response.status_code == 200, rejected_response.text
+            rejected = rejected_response.json()
+            assert rejected["decision"] == "rejected"
+
+            _actor(api, world, "wms")
+            denied = await api.post(endpoint, json={
+                **shipment, "electronic_waybill": {
+                    "receipt_id": rejected["receipt_id"], "digest": rejected["digest"],
+                },
+            })
+            assert denied.status_code == 409, denied.text
+            assert denied.json()["detail"] == "electronic_waybill_acceptance_required"
+
+            _actor(api, world, "document")
+            accepted_attempt = await stage("EDO-TTN-ACCEPTED")
+            operator.result(accepted_attempt, "accepted")
+            accepted_response = await check(accepted_attempt)
+            assert accepted_response.status_code == 200, accepted_response.text
+            accepted = accepted_response.json()
+            assert accepted["decision"] == "accepted"
+
+            _actor(api, world, "wms")
+            recovered = await api.get(f"{endpoint}/cargo/{shipment['source_key']}")
+            assert recovered.status_code == 200, recovered.text
+            assert recovered.json()["release"] == {"electronic_waybill": {
+                "receipt_id": accepted["receipt_id"], "digest": accepted["digest"],
+            }}
+            return endpoint, shipment, root, cargo, accepted
+
         blank = {"kind": "tn", "series": "AB", "number": number}
         _actor(api, world, "accounting")
         checked = await api.post(f"{book}/paper-waybill-blank-checks", json={
@@ -1378,23 +1463,28 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance
     cancelled_print = await api.get(second_url, params=second_params)
     assert cancelled_print.status_code == 409, cancelled_print.text
 
-    replacement = await prepare("000265")
-    replacement_url = f"{replacement[2]}/cargo/{replacement[1]['source_key']}/paper-preview"
-    replacement_params = {
-        "kind": "tn", "confirmation_id": replacement[3]["confirmation_id"],
-        "confirmation_digest": replacement[3]["digest"],
-        "registration_id": replacement[4]["registration_id"],
-        "registration_digest": replacement[4]["digest"],
-    }
-    replacement_print = await api.get(replacement_url, params=replacement_params)
-    assert replacement_print.status_code == 200, replacement_print.text
-    assert "с НДС 480,09 BYN" in replacement_print.text
-    assert replacement[4]["snapshot"]["goods_amounts"]["totals"] == {
-        "gross": "480.09", "net": "400.08", "tax": "80.01",
-    }
+    replacement = await prepare("000265", electronic=mixed_waybill)
+    if not mixed_waybill:
+        replacement_url = f"{replacement[2]}/cargo/{replacement[1]['source_key']}/paper-preview"
+        replacement_params = {
+            "kind": "tn", "confirmation_id": replacement[3]["confirmation_id"],
+            "confirmation_digest": replacement[3]["digest"],
+            "registration_id": replacement[4]["registration_id"],
+            "registration_digest": replacement[4]["digest"],
+        }
+        replacement_print = await api.get(replacement_url, params=replacement_params)
+        assert replacement_print.status_code == 200, replacement_print.text
+        assert "с НДС 480,09 BYN" in replacement_print.text
+        assert replacement[4]["snapshot"]["goods_amounts"]["totals"] == {
+            "gross": "480.09", "net": "400.08", "tax": "80.01",
+        }
     _actor(api, world, "wms")
     ready = await api.get(f"{replacement[0]}/cargo/{replacement[1]['source_key']}")
     assert ready.status_code == 200 and ready.json()["may_issue"], ready.text
+    if mixed_waybill:
+        assert ready.json()["release"] == {"electronic_waybill": {
+            "receipt_id": replacement[4]["receipt_id"], "digest": replacement[4]["digest"],
+        }}
     second_issue_path = f"{replacement[0]}/cargo/{replacement[1]['source_key']}/issue"
     second_command = _cargo_issue_payload(ready.json())
     second_issue = await api.post(second_issue_path, json=second_command)
@@ -1405,7 +1495,16 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(issuance
         all_acts = (await session.scalars(text(
             "SELECT id FROM wms.physical_shipment_act WHERE document_id = :invoice ORDER BY id",
         ), {"invoice": world["document_id"]})).all()
+        waybill_links = (await session.execute(text(
+            "SELECT electronic_waybill_receipt_id, paper_waybill_id "
+            "FROM wms.physical_shipment_act WHERE document_id = :invoice ORDER BY id",
+        ), {"invoice": world["document_id"]})).all()
     assert all_acts == [first_issue.json()["act_id"], second_issue.json()["act_id"]]
+    assert waybill_links == (
+        [(None, first[4]["registration_id"]), (replacement[4]["receipt_id"], None)]
+        if mixed_waybill
+        else [(None, first[4]["registration_id"]), (None, replacement[4]["registration_id"])]
+    )
 
     async def postings():
         async with factory() as session:
