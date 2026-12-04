@@ -408,6 +408,133 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
             async with connection.begin_nested():
                 await connection.run_sync(downgrade)
 
+    principal = _actor(api, world, "accounting")
+    async with factory.begin() as session:
+        grant = await session.scalar(select(AccessGrant).where(
+            AccessGrant.organization_id == org, AccessGrant.subject == principal,
+        ))
+        assert grant is not None
+        grant.role = "chief"
+        entries_before_reversal = await session.scalar(select(func.count()).select_from(Entry))
+
+    reversal = {
+        "posting_date": return_date.isoformat(),
+        "policy_id": policy_id,
+        "document_reference": "WEIGHTED-FREIGHT-UNPAID-REVERSAL",
+        "reason": "Synthetic correction of unpaid freight after return and subsequent sale",
+    }
+    reversal_root = f"/accounting/organizations/{org}/additional-expenses/{expense['id']}"
+    reversal_headers = {"X-Expected-Principal": principal}
+    reversal_preview = await api.post(
+        reversal_root + "/reversal-preview", json=reversal, headers=reversal_headers,
+    )
+    assert reversal_preview.status_code == 200, reversal_preview.text
+    basis = reversal_preview.json()["basis"]
+
+    def reversal_credit(row):
+        if "side" in row:
+            return Decimal(row["amount_byn"]) * (1 if row["side"] == "credit" else -1)
+        return Decimal(row["credit_byn"])
+
+    sold = [row for row in basis["lines"] if row["kind"] == "sold"]
+    inventory = [row for row in basis["lines"] if row["kind"] == "inventory"]
+    assert basis["original_supplier_byn"] == "100.00"
+    assert sum((reversal_credit(row) for row in sold), Decimal()) == Decimal("25.00")
+    assert sum((reversal_credit(row) for row in inventory), Decimal()) == Decimal("75.00")
+    assert sorted(reversal_credit(row) for row in inventory) == [Decimal(5), Decimal(20), Decimal(50)]
+    assert [reversal_credit(row) for row in inventory
+            if row["source_line_id"] == returned_line["accounting_line_id"]] == [Decimal(5)]
+    assert all(row["account"].startswith("90.4") for row in sold)
+    assert all(row["account"].startswith("41") for row in inventory)
+
+    reversal_command = {
+        **reversal,
+        "request_key": str(uuid4()),
+        "expected_basis_digest": reversal_preview.json()["basis_digest"],
+    }
+    reversal_confirm = await api.post(
+        reversal_root + "/reversal-confirm", json=reversal_command, headers=reversal_headers,
+    )
+    assert reversal_confirm.status_code == 201, reversal_confirm.text
+    reversal_replay = await api.post(
+        reversal_root + "/reversal-confirm", json=reversal_command, headers=reversal_headers,
+    )
+    assert reversal_replay.status_code == 201 and reversal_replay.json() == reversal_confirm.json()
+    reversal_status = await api.get(reversal_root + "/reversal", headers=reversal_headers)
+    assert reversal_status.status_code == 200 and reversal_status.json() == reversal_confirm.json()
+    changed_replay = await api.post(
+        reversal_root + "/reversal-confirm",
+        json={**reversal_command, "document_reference": "WEIGHTED-FREIGHT-UNPAID-OTHER"},
+        headers=reversal_headers,
+    )
+    assert changed_replay.status_code == 409, changed_replay.text
+
+    async with factory() as session:
+        [reversal_entry] = (await session.scalars(select(Entry).where(
+            Entry.organization_id == org,
+            Entry.id == reversal_confirm.json()["entry_id"],
+        ))).all()
+        reversal_lines = (await session.scalars(select(Line).where(Line.entry_id == reversal_entry.id))).all()
+        assert sum((line.amount for line in reversal_lines if line.side == "credit"
+                    and line.account_code.startswith("90.4")), Decimal()) == Decimal("25.00")
+        assert sum((line.amount for line in reversal_lines if line.side == "credit"
+                    and line.account_code.startswith("41")), Decimal()) == Decimal("75.00")
+        assert sum((line.amount for line in reversal_lines if line.side == "debit"
+                    and line.account_code.startswith("60")), Decimal()) == Decimal("100.00")
+        assert not any(line.account_code.startswith("76.3") for line in reversal_lines)
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.correction_of == freight_entry_id,
+            Entry.operation == "pool_expense_reversal",
+        )) == 1
+        assert await session.scalar(select(func.count()).select_from(Entry)) == entries_before_reversal + 1
+        await session.execute(text("SELECT accounting.verify_pool_expense_reversal(:entry)"),
+                              {"entry": reversal_entry.id})
+
+    _actor(api, world, "wms")
+    endpoint, after_reversal_issue = await _one_native_partial(api, world, "1.00")
+    after_reversal_issue["operation_date"] = return_date.isoformat()
+    [next_slice] = after_reversal_issue["lines"][0]["origin_slices"]
+    assert Decimal(next_slice["qty"]) == Decimal("1.00")
+    posted_after_reversal = await api.post(endpoint, json=after_reversal_issue)
+    assert posted_after_reversal.status_code == 201, posted_after_reversal.text
+    issue_replay = await api.post(endpoint, json=after_reversal_issue)
+    assert issue_replay.status_code == 201 and issue_replay.json() == posted_after_reversal.json()
+    assert await core.event_bus.relay_pending(factory, core.services,
+                                               event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+
+    _actor(api, world, "accounting")
+    reversal_after_issue = await api.post(
+        reversal_root + "/reversal-confirm", json=reversal_command, headers=reversal_headers,
+    )
+    assert reversal_after_issue.status_code == 201
+    assert reversal_after_issue.json() == reversal_confirm.json()
+    async with factory() as session:
+        [after_reversal_shipment] = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org,
+            ShipmentAccountingReceipt.act_digest == posted_after_reversal.json()["digest"],
+        ))).all()
+        costs = after_reversal_shipment.snapshot["costs"]
+        assert {(Decimal(row["book_quantity"]), Decimal(row["book_value_byn"])) for row in costs} == {
+            (Decimal("15.00"), Decimal("225.00")),
+        }
+        assert sum((Decimal(row["issue_cost_byn"]) for row in costs), Decimal()) == Decimal("15.00")
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.correction_of == freight_entry_id,
+            Entry.operation == "pool_expense_reversal",
+        )) == 1
+        await session.execute(text("SELECT accounting.verify_pool_expense_reversal(:entry)"),
+                              {"entry": reversal_confirm.json()["entry_id"]})
+        reversal_migration = runpy.run_path("migrations/versions/0392_weighted_freight_reversal.py")
+        connection = await session.connection()
+
+        def downgrade_reversal(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                reversal_migration["downgrade"]()
+
+        with pytest.raises(DBAPIError, match="Cannot downgrade posted weighted freight reversal history"):
+            async with connection.begin_nested():
+                await connection.run_sync(downgrade_reversal)
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("purchase_amount,expenses,sale_cost,slice_costs,return_costs,next_cost", [

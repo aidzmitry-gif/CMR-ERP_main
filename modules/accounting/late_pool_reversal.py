@@ -1,4 +1,4 @@
-"""Prepare and post a dated BYN FIFO expense reversal."""
+"""Prepare and post a dated BYN inventory expense reversal."""
 
 import json
 from collections import defaultdict
@@ -317,6 +317,27 @@ async def _ordered_freight_basis(session, org, entry, position):
             "as_of": position["as_of"], "expense_entry_id": entry.id, "confirmation_available": False}
 
 
+async def _weighted_freight_basis(session, org, entry, on):
+    if on < entry.posting_date or on > today():
+        raise service.AccountingError("Укажите дату от проведения расхода до сегодняшнего дня.")
+    if session.get_bind().dialect.name != "postgresql" or not await session.scalar(text("""
+        SELECT to_regprocedure('accounting.weighted_freight_reversal_basis(integer,integer,date,integer)') IS NOT NULL
+    """)):
+        raise service.AccountingError("Сторно по средней стоимости требует подтверждённого расчёта в PostgreSQL.")
+    try:
+        async with session.begin_nested():
+            return await session.scalar(text("""
+                SELECT accounting.weighted_freight_reversal_basis(:org,:expense,:cutoff,NULL)
+            """), {"org": org, "expense": entry.id, "cutoff": on})
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) not in {"P0001", "P0002", "P0003"}:
+            raise
+        message = getattr(getattr(exc.orig, "diag", None), "message_primary", None)
+        if message == "Reverse the latest active weighted freight first":
+            raise service.AccountingError("Сначала сторнируйте более поздний акт доставки по этому товару.") from exc
+        raise service.AccountingError("Проводки по запасам, выдачам и возвратам не прошли сверку для сторно.") from exc
+
+
 async def preview(session, org, original, command, procurement):
     from modules.accounting.late_pool_cost import load_package
     from modules.accounting.late_pool_position import position
@@ -329,6 +350,7 @@ async def preview(session, org, original, command, procurement):
     calculation = package["preview"]["calculation"]
     destinations = calculation["destinations"]
     routed = any("return_origin_shipment_id" in row for row in destinations)
+    weighted = calculation["inventory_method"] == "weighted_average"
     if routed:
         supports_routed = await session.scalar(text("""
             SELECT to_regprocedure('accounting.monetary_freight_reversal_supported(jsonb)') IS NOT NULL
@@ -341,9 +363,11 @@ async def preview(session, org, original, command, procurement):
     if command.document_reference == calculation["document"]["invoice_reference"]:
         raise service.AccountingError("Укажите отдельный номер документа сторно.")
     entry = await session.get(Entry, original)
-    signed = routed or any(row["kind"] == "shipment_split" for row in destinations)
+    signed = weighted or routed or any(row["kind"] == "shipment_split" for row in destinations)
     if routed:
         basis = await _routed_freight_basis(session, org, entry, command)
+    elif weighted:
+        basis = await _weighted_freight_basis(session, org, entry, command.posting_date)
     else:
         split_basis = None
         if signed:
@@ -355,7 +379,7 @@ async def preview(session, org, original, command, procurement):
                                  split_basis=split_basis)
         basis = await reversal_basis(session, org, entry, package, current, split_basis=split_basis)
         signed = signed or basis.get("method") == "signed_fifo"
-    if signed and not routed and "return_allocation" not in basis:
+    if signed and not weighted and not routed and "return_allocation" not in basis:
         basis.update(method="signed_fifo")
         basis.pop("posting_blocked_reason", None)
         try:
