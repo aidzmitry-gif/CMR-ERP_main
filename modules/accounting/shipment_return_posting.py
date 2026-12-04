@@ -990,6 +990,99 @@ async def _compensate_overlapping_split_history(session, org, basis, current_lin
     return compensated
 
 
+async def _compensate_weighted_reversal_return_history(session, org, shipment_id, cutoff, selected_lots, prior):
+    """Use the verified, repriced weighted return groups as the cumulative boundary."""
+    candidates = []
+    candidate_movement_by_identity = {}
+    for sku, lot in selected_lots:
+        identity = _identity(lot)
+        if not prior["prior_quantity"].get(identity, 0):
+            continue
+        matched_reversal = False
+        for source in lot.get("late_cost_sources", ()):
+            dimensions = source.get("split_inventory_dimensions")
+            if (not isinstance(dimensions, dict) or source.get("weighted_reversal_of") is None
+                    or source.get("shipment_receipt_id") != shipment_id
+                    or source.get("split_line_source") != lot["line_source"]
+                    or source.get("split_receipt_line_id") != lot["receipt_line_id"]
+                    or source.get("split_source_movement_id") != lot["source_movement_id"]
+                    or (dimensions.get("lot"), dimensions.get("warehouse"), dimensions.get("sku"))
+                    != (lot["lot"], lot["warehouse"], sku)):
+                continue
+            matched_reversal = True
+            break
+        if not matched_reversal:
+            continue
+        previous_movement = candidate_movement_by_identity.setdefault(identity, lot["source_movement_id"])
+        if previous_movement != lot["source_movement_id"]:
+            raise service.AccountingError(
+                "Партия возврата неоднозначна по строке поступления и движению склада."
+            )
+        candidates.append((identity, lot))
+    if not candidates or session.get_bind().dialect.name != "postgresql":
+        return
+    available = await session.scalar(text("""
+        SELECT to_regprocedure(
+            'accounting.weighted_reversal_prior_return_groups(integer,integer,text,text,integer,integer,date,integer)'
+        ) IS NOT NULL
+    """))
+    if not available:
+        return
+
+    seen = set()
+    for identity, lot in candidates:
+        if identity in seen:
+            continue
+        seen.add(identity)
+        try:
+            async with session.begin_nested():
+                groups = await session.scalar(text("""
+                    SELECT accounting.weighted_reversal_prior_return_groups(
+                        :org,:shipment,:physical,:lot,:receipt_line,:movement,:cutoff,NULL
+                    )
+                """), {
+                    "org": org,
+                    "shipment": shipment_id,
+                    "physical": lot["line_source"],
+                    "lot": lot["lot"],
+                    "receipt_line": lot["receipt_line_id"],
+                    "movement": lot["source_movement_id"],
+                    "cutoff": cutoff,
+                })
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) not in {"P0001", "P0002", "P0003"}:
+                raise
+            raise service.AccountingError(
+                "История частичного возврата не подтверждена после сторно доставки."
+            ) from exc
+        if groups is None:
+            continue
+        if not isinstance(groups, list) or not groups:
+            raise service.AccountingError("Сторно не вернуло проверенные статьи предыдущего возврата.")
+
+        historical = defaultdict(lambda: [0, 0])
+        for group in groups:
+            try:
+                key = shipment_return_split.group_key(group)
+                original = signed_cost_units(group["original_byn"])
+                adjusted = signed_cost_units(group["adjusted_byn"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise service.AccountingError(
+                    "Статьи предыдущего возврата не совпадают с проверенным сторно."
+                ) from exc
+            historical[key][0] += original
+            historical[key][1] += adjusted
+
+        original_total = sum(amounts[0] for amounts in historical.values())
+        adjusted_total = sum(amounts[1] for amounts in historical.values())
+        if original_total != prior["prior_original_cost"].get(identity, 0):
+            raise service.AccountingError(
+                "Исходная стоимость предыдущего возврата не совпадает с проведённым документом."
+            )
+        prior["prior_split_cogs"][identity] = historical
+        prior["prior_late_cost"][identity] = adjusted_total - original_total
+
+
 async def _earlier_intakes(session, organization_id: int, source_key: str, current: ShipmentReturnIntake,
                            posted_quality_ids: set[int], posting_date: date):
     prior = (await session.scalars(select(ShipmentReturnIntake).where(
@@ -1413,6 +1506,10 @@ async def _prepare(session, organization_id: int, key: UUID, intake_key: UUID,
     selected_keys = {(item["line_source"], item["lot"], item["receipt_line_id"]) for item in current_quality}
     selected_lots = [(line["sku"], lot) for line in basis["lines"] for lot in line["lots"]
                      if (lot["line_source"], lot["lot"], lot["receipt_line_id"]) in selected_keys]
+    if not foreign:
+        await _compensate_weighted_reversal_return_history(
+            session, organization_id, saved.id, data.posting_date, selected_lots, prior,
+        )
     zero_origins = {}
     zero_candidates = [lot for _, lot in selected_lots if lot["original_cogs_byn"] == "0.00"
                        and not lot.get("late_cost_sources")]

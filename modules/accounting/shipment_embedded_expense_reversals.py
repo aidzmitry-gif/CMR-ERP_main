@@ -58,11 +58,26 @@ async def for_shipment_profit(session, org, on, receipts):
         pages = [page["entry_id"] for page in receipt.snapshot["pages"]]
         last_page[receipt.id] = max(pages)
         by_page.update(dict.fromkeys(pages, receipt))
+    result = defaultdict(list)
+    has_weighted_report = await session.scalar(text("""
+        SELECT to_regprocedure('accounting.weighted_shipment_gross_reversal_sources(integer,date,integer[])') IS NOT NULL
+    """))
+    if has_weighted_report:
+        weighted_sources = await session.scalar(text("""
+            SELECT accounting.weighted_shipment_gross_reversal_sources(:org,:day,CAST(:ids AS integer[]))
+        """), {"org": org, "day": on, "ids": list(by_receipt)})
+        for source in weighted_sources:
+            receipt_id = source["shipment_receipt_id"]
+            if receipt_id not in by_receipt or by_page.get(source["shipment_entry_id"]) is not by_receipt[receipt_id]:
+                raise service.AccountingError("Источник сторно не относится к выбранной отгрузке.")
+            result[receipt_id].append(source)
     rows = await _adjustments(session, org, on, list(by_page), list(by_receipt), include_split_sales=True)
     amounts = defaultdict(int)
     sources = {}
     verified = set()
     for row in rows:
+        if has_weighted_report and row["method"] == "weighted_average":
+            continue
         adjustment = row["adjustment"]
         if adjustment["kind"] == "sold":
             sale_entry = row["sale_entry_id"]
@@ -86,7 +101,6 @@ async def for_shipment_profit(session, org, on, receipts):
             source_field: source_entry, "shipment_receipt_id": receipt.id,
             "posting_date": row["reversal_date"].isoformat(), "reversal_entry_id": reversal,
         }
-    result = defaultdict(list)
     for key, amount in amounts.items():
         if amount:
             result[key[0]].append({**sources[key], "amount_byn": _text(amount)})

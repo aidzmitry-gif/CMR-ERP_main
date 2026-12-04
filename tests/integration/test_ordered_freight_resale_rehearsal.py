@@ -13,6 +13,7 @@ from core.services.auth import CurrentUser
 from modules.accounting import shipment_auto_post
 from modules.accounting.models import AccessGrant, Entry, Line, ShipmentAccountingReceipt
 from modules.accounting.shipment_return_posting import (
+    ShipmentReturnAccountingLine,
     ShipmentReturnAccountingReceipt,
     returns_linked_to_expense,
 )
@@ -408,6 +409,40 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
             async with connection.begin_nested():
                 await connection.run_sync(downgrade)
 
+    second_accounting_root = f"/accounting/organizations/{org}/shipments/{next_act.json()['source_key']}"
+    second_return_context = {
+        "api": api,
+        "factory": factory,
+        "world": world,
+        "org": org,
+        "today": return_date,
+        "policy_id": policy_id,
+        "acts": [next_act.json()],
+        **await _r998_return_baseline(api, factory, world, next_act.json(), return_date),
+    }
+    _actor(api, world, "accounting")
+    second_pre_return_basis = await api.get(second_accounting_root + "/return-basis")
+    assert second_pre_return_basis.status_code == 200, second_pre_return_basis.text
+    [second_pre_return_lot] = [lot for line in second_pre_return_basis.json()["lines"] for lot in line["lots"]]
+    assert second_pre_return_lot["original_cogs_byn"] == "40.00"
+    prepared_second_pre_return = await _r998_receive_return(second_return_context, "1.00")
+    second_pre_return_plan, second_pre_return_receipt = await _r998_post_return(
+        second_return_context, prepared_second_pre_return,
+    )
+    [second_pre_return_line] = second_pre_return_receipt["lines"]
+    assert second_pre_return_line["receipt_line_id"] == second_pre_return_lot["receipt_line_id"]
+    assert Decimal(second_pre_return_line["quantity"]) == Decimal("1.00")
+    assert (second_pre_return_line["original_cogs_byn"], second_pre_return_line["late_cogs_byn"],
+            second_pre_return_line["restored_cost_byn"]) == ("20.00", "0.00", "20.00")
+    assert second_pre_return_plan["totals"]["restored_cost_byn"] == "20.00"
+    second_pre_admission = await _admit_verified_return(
+        second_return_context, prepared_second_pre_return, second_pre_return_receipt,
+    )
+    [second_pre_admission_line] = second_pre_admission["lines"]
+    assert second_pre_admission_line["receipt_line_id"] != second_pre_return_line["receipt_line_id"]
+    assert Decimal(second_pre_admission_line["quantity"]) == Decimal("1.00")
+    assert second_pre_admission_line["accounting_line_id"] == second_pre_return_line["accounting_line_id"]
+
     principal = _actor(api, world, "accounting")
     async with factory.begin() as session:
         grant = await session.scalar(select(AccessGrant).where(
@@ -439,11 +474,20 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
     sold = [row for row in basis["lines"] if row["kind"] == "sold"]
     inventory = [row for row in basis["lines"] if row["kind"] == "inventory"]
     assert basis["original_supplier_byn"] == "100.00"
-    assert sum((reversal_credit(row) for row in sold), Decimal()) == Decimal("25.00")
-    assert sum((reversal_credit(row) for row in inventory), Decimal()) == Decimal("75.00")
-    assert sorted(reversal_credit(row) for row in inventory) == [Decimal(5), Decimal(20), Decimal(50)]
-    assert [reversal_credit(row) for row in inventory
-            if row["source_line_id"] == returned_line["accounting_line_id"]] == [Decimal(5)]
+    assert sum((reversal_credit(row) for row in sold), Decimal()) == Decimal("20.00")
+    assert sum((reversal_credit(row) for row in inventory), Decimal()) == Decimal("80.00")
+    [revalued_return] = basis["repriced_returns"]
+    assert revalued_return["source_line_id"] == second_pre_return_line["accounting_line_id"]
+    assert Decimal(revalued_return["expense_cents"]) == Decimal(500)
+    [second_shipment_reversal] = [row for row in sold if row["shipment_receipt_id"] == after_freight.id]
+    assert reversal_credit(second_shipment_reversal) == Decimal("5.00")
+    assert second_shipment_reversal["source_entry_id"] in {
+        page["entry_id"] for page in after_freight.snapshot["pages"]
+    }
+    for returned_source_line in (returned_line["accounting_line_id"], second_pre_return_line["accounting_line_id"]):
+        assert [reversal_credit(row) for row in inventory if row["source_line_id"] == returned_source_line] == [
+            Decimal(5),
+        ]
     assert all(row["account"].startswith("90.4") for row in sold)
     assert all(row["account"].startswith("41") for row in inventory)
 
@@ -476,9 +520,9 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         ))).all()
         reversal_lines = (await session.scalars(select(Line).where(Line.entry_id == reversal_entry.id))).all()
         assert sum((line.amount for line in reversal_lines if line.side == "credit"
-                    and line.account_code.startswith("90.4")), Decimal()) == Decimal("25.00")
+                    and line.account_code.startswith("90.4")), Decimal()) == Decimal("20.00")
         assert sum((line.amount for line in reversal_lines if line.side == "credit"
-                    and line.account_code.startswith("41")), Decimal()) == Decimal("75.00")
+                    and line.account_code.startswith("41")), Decimal()) == Decimal("80.00")
         assert sum((line.amount for line in reversal_lines if line.side == "debit"
                     and line.account_code.startswith("60")), Decimal()) == Decimal("100.00")
         assert not any(line.account_code.startswith("76.3") for line in reversal_lines)
@@ -515,7 +559,7 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         ))).all()
         costs = after_reversal_shipment.snapshot["costs"]
         assert {(Decimal(row["book_quantity"]), Decimal(row["book_value_byn"])) for row in costs} == {
-            (Decimal("15.00"), Decimal("225.00")),
+            (Decimal("16.00"), Decimal("240.00")),
         }
         assert sum((Decimal(row["issue_cost_byn"]) for row in costs), Decimal()) == Decimal("15.00")
         assert await session.scalar(select(func.count()).select_from(Entry).where(
@@ -549,20 +593,18 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
                            if source.get("weighted_reversal_of") == freight_entry_id]
     assert weighted_reversal["expense_entry_id"] == reversal_confirm.json()["entry_id"]
 
-    second_return_context = {
-        "api": api,
-        "factory": factory,
-        "world": world,
-        "org": org,
-        "today": return_date,
-        "policy_id": policy_id,
-        "acts": [next_act.json()],
-        **await _r998_return_baseline(api, factory, world, next_act.json(), return_date),
-    }
-    selected_lot = second_return_context["selected_lot"]
-    assert (selected_lot["receipt_line_id"], selected_lot["lot"]) == (
-        second_basis_lot["receipt_line_id"], second_basis_lot["lot"],
+    _actor(api, world, "wms")
+    second_intake_basis = await api.get(
+        f"/wms/organizations/{org}/shipments/{next_act.json()['source_key']}/return-intake-basis",
     )
+    assert second_intake_basis.status_code == 200 and second_intake_basis.json()["post_eligible"], second_intake_basis.text
+    [selected_lot] = [
+        lot for lot in second_intake_basis.json()["lots"]
+        if lot["receipt_line_id"] == second_pre_return_line["receipt_line_id"]
+        and lot["source_movement_id"] == second_pre_return_line["source_movement_id"]
+    ]
+    second_return_context["selected_lot"] = selected_lot
+    assert second_return_context["latest_intake_id"] is not None
     prepared_second_return = await _r998_receive_return(second_return_context, "1.00")
     second_return_plan, second_return_receipt = await _r998_post_return(
         second_return_context, prepared_second_return,
@@ -584,18 +626,31 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         second_return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
             ShipmentReturnAccountingReceipt.organization_id == org,
             ShipmentReturnAccountingReceipt.source_key == next_act.json()["source_key"],
-        ))).all()
-        assert len(second_return_records) == 1
-        [saved_second_return_line] = second_return_records[0].snapshot["return_lines"]
-        assert (saved_second_return_line["original_cogs_byn"], saved_second_return_line["late_cogs_byn"],
-                saved_second_return_line["restored_cost_byn"]) == ("20.00", "-5.00", "15.00")
-        assert Decimal(saved_second_return_line["quantity"]) == Decimal("1.00")
+        ).order_by(ShipmentReturnAccountingReceipt.id))).all()
+        assert len(second_return_records) == 2
+        saved_second_returns = {
+            line["quality_line_id"]: (
+                Decimal(line["quantity"]), line["original_cogs_byn"],
+                line["late_cogs_byn"], line["restored_cost_byn"],
+            )
+            for receipt in second_return_records for line in receipt.snapshot["return_lines"]
+        }
+        assert saved_second_returns == {
+            second_pre_return_line["quality_line_id"]: (Decimal("1.00"), "20.00", "0.00", "20.00"),
+            second_return_line["quality_line_id"]: (Decimal("1.00"), "20.00", "-5.00", "15.00"),
+        }
         admission_count = await session.scalar(text("""
             SELECT count(*) FROM wms.shipment_return_stock_admission_line
             WHERE organization_id=:org AND receipt_line_id=:receipt AND source_movement_id=:movement
         """), {"org": org, "receipt": second_admission_line["receipt_line_id"],
                "movement": second_admission_line["source_movement_id"]})
         assert admission_count == 1
+        pre_admission_count = await session.scalar(text("""
+            SELECT count(*) FROM wms.shipment_return_stock_admission_line
+            WHERE organization_id=:org AND receipt_line_id=:receipt AND source_movement_id=:movement
+        """), {"org": org, "receipt": second_pre_admission_line["receipt_line_id"],
+               "movement": second_pre_admission_line["source_movement_id"]})
+        assert pre_admission_count == 1
 
     _actor(api, world, "accounting")
     first_post_reversal_basis = await api.get(accounting_root + "/return-basis", params={
@@ -663,9 +718,41 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
     })
     assert september_report.status_code == 200, september_report.text
     [september_shipment] = september_report.json()["rows"]
+    assert september_shipment["source"] == original_source
     assert september_shipment["with_late_costs"]["cogs_byn"] == "80.00"
 
     async with factory() as session:
+        second_return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == next_act.json()["source_key"],
+        ).order_by(ShipmentReturnAccountingReceipt.id))).all()
+        assert len(second_return_records) == 2
+        second_return_ledger_lines = (await session.scalars(select(ShipmentReturnAccountingLine).where(
+            ShipmentReturnAccountingLine.receipt_id.in_([record.id for record in second_return_records]),
+        ))).all()
+        second_issue_entries = {page["entry_id"] for page in after_freight.snapshot["pages"]}
+        second_sale_cogs = (await session.scalars(select(Line).where(
+            Line.entry_id.in_(second_issue_entries), Line.side == "debit", Line.account_code.like("90.4%"),
+        ))).all()
+        second_return_entries = {line.accounting_entry_id for line in second_return_ledger_lines}
+        second_return_cogs = (await session.scalars(select(Line).where(
+            Line.entry_id.in_(second_return_entries), Line.side == "credit", Line.account_code.like("90.4%"),
+        ))).all()
+        posted_reversal_lines = (await session.scalars(select(Line).where(
+            Line.entry_id == reversal_confirm.json()["entry_id"],
+        ).order_by(Line.id))).all()
+        posted_second_reversal = posted_reversal_lines[basis["lines"].index(second_shipment_reversal)]
+        assert (posted_second_reversal.side, posted_second_reversal.account_code, posted_second_reversal.dimensions) == (
+            "credit", second_shipment_reversal["account"], second_shipment_reversal["dimensions"],
+        )
+        assert posted_second_reversal.amount == Decimal("5.00")
+        assert sum((line.amount for line in second_sale_cogs), Decimal()) == Decimal("40.00")
+        assert sum((line.amount for line in second_return_cogs), Decimal()) == Decimal("35.00")
+        assert Decimal(second_shipment_reversal["amount_byn"]) == Decimal("5.00")
+        assert sum((line.amount for line in second_sale_cogs), Decimal()) - Decimal("5.00") - sum(
+            (line.amount for line in second_return_cogs), Decimal(),
+        ) == Decimal("0.00")
+
         first_return_records = (await session.scalars(select(ShipmentReturnAccountingReceipt).where(
             ShipmentReturnAccountingReceipt.organization_id == org,
             ShipmentReturnAccountingReceipt.source_key == issued.json()["source_key"],
@@ -698,6 +785,16 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
         with pytest.raises(DBAPIError, match="Cannot downgrade posted returns after a weighted freight reversal"):
             async with connection.begin_nested():
                 await connection.run_sync(downgrade_reversal_return)
+
+        prior_return_migration = runpy.run_path("migrations/versions/0394_weighted_prior_return.py")
+
+        def downgrade_prior_return(sync_connection):
+            with Operations.context(MigrationContext.configure(sync_connection)):
+                prior_return_migration["downgrade"]()
+
+        with pytest.raises(DBAPIError, match="Cannot downgrade weighted freight reversals with earlier repriced returns"):
+            async with connection.begin_nested():
+                await connection.run_sync(downgrade_prior_return)
 
 
 @pytest.mark.asyncio
