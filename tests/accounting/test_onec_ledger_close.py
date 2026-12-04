@@ -418,9 +418,14 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
             {"entity": entity, "source_guid": row["source_guid"], "sha256": row["source_sha256"]} for row in originals
         ],
     }
-    assert await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive) == {
-        "created": 0, "corrected": 1, "moved": 1, "replayed": 0, "held": 2,
-    }
+    initial_results = await asyncio.gather(
+        apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive),
+        apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive),
+    )
+    assert sorted(initial_results, key=lambda result: result["replayed"]) == [
+        {"created": 0, "corrected": 1, "moved": 1, "replayed": 0, "held": 2},
+        {"created": 0, "corrected": 0, "moved": 0, "replayed": 2, "held": 2},
+    ]
     assert await ledger_state() == before
 
     closed = await close(trial)

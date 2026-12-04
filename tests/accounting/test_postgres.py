@@ -353,6 +353,9 @@ async def test_corrected_source_period_and_archive_history_are_guarded_in_postgr
     async with pg_factory() as session:
         await session.run_sync(test_period_move_keeps_revisions_replays_and_retires_old_namespace)
         for statement in (
+            "UPDATE document_source_revision SET actor='changed'",
+            "DELETE FROM document_source_revision",
+            "TRUNCATE document_source_revision, document_source_move",
             "UPDATE document_source_move SET next_revision_id=next_revision_id",
             "DELETE FROM document_source_move",
             "TRUNCATE document_source_move",
