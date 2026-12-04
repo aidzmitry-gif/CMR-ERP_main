@@ -73,7 +73,16 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
     from modules.procurement.ownership import PurchaseOwnership
     from modules.sales.models import Deal
     from modules.wms.models import StockMovement
-    from tests.test_catalog_invoice_issuance import _catalog_body, _publish_catalog_price
+    from tests.integration._invoice_issue_quarter import (
+        _accepted_origin,
+        _slice,
+        grant_shipment_access,
+    )
+    from tests.test_catalog_invoice_issuance import (
+        _catalog_body,
+        _grant_invoice_access,
+        _publish_catalog_price,
+    )
     from tests.test_invoice_issuance import create as issue_invoice
     from tests.test_invoice_issuance import seed as seed_invoice
     from tests.test_invoice_physical_shipments import endpoint as shipment_endpoint
@@ -205,20 +214,54 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
         ))
     async with factory() as session:
         await configure_shipment_fixture(api, session, ids["org"])
-    reserve_body = {
+        early_origin = await _accepted_origin(api, session, ids, "2.00", wms_enabled=True, arrival_date="2026-09-02")
+        selected_origin = await _accepted_origin(api, session, ids, "2.00", wms_enabled=True, arrival_date="2026-09-03")
+        await grant_shipment_access(session, ids["org"], selected_origin["warehouse_name"], username="issuer")
+    warehouse = selected_origin["warehouse_name"]
+    reservation_url = f"/sales/deals/{ids['deal']}/documents/{first_id}/reservation"
+    reservation_identity = {
         "organization_id": ids["org"],
-        "request_key": str(uuid4()),
         "expected_document_version": first["document_version"],
         "expected_content_sha256": first["content_sha256"],
-        "allocations": [{"line_no": 1, "warehouse": "W", "qty": "2.00"}],
+    }
+    preview_body = {**reservation_identity, "origin_requests": [{"line_no": 1, "warehouse": warehouse}]}
+    denied_preview = await api.post(reservation_url + "-preview", json=preview_body, headers=seller_headers)
+    assert denied_preview.status_code == 403, denied_preview.text
+    await _grant_invoice_access(api, ids, (warehouse,), can_select=True, username=seller_name)
+    origin_preview = await api.post(reservation_url + "-preview", json=preview_body, headers=seller_headers)
+    assert origin_preview.status_code == 200, origin_preview.text
+    origin, = origin_preview.json()["origin_previews"]
+    choices = origin["origin_choices"]
+    assert choices["policy"] == "receipt_bound_v1" and choices["certified"] is True
+    assert {(row["receipt_line_id"], row["source_movement_id"], row["free"]) for row in choices["choices"]} == {
+        (row["receipt_line_id"], row["source_movement_id"], "2.00") for row in (early_origin, selected_origin)
+    }
+    metadata = origin["origin_metadata"]
+    assert metadata["schema_version"] == 2 and metadata["origin_choices_digest"] == choices["digest"]
+    assert {row["receipt_id"]: row["arrival_date"] for row in metadata["rows"]} == {
+        early_origin["receipt_id"]: "2026-09-02", selected_origin["receipt_id"]: "2026-09-03",
+    }
+    reserve_body = {
+        **reservation_identity,
+        "request_key": str(uuid4()),
+        "allocations": [{
+            "line_no": 1, "warehouse": warehouse, "qty": "2.00",
+            "origin_slices": [_slice(selected_origin, "2.00")],
+        }],
         "evidence": "Synthetic arrival checked before late reserve",
         "journal_complete": True,
     }
-    reserved = await api.post(
-        f"/sales/deals/{ids['deal']}/documents/{first_id}/reservation", json=reserve_body,
-    )
+    mismatched_slice = {**_slice(selected_origin, "2.00"), "source_movement_id": early_origin["source_movement_id"]}
+    rejected = await api.post(reservation_url, headers=seller_headers, json={
+        **reserve_body, "allocations": [{**reserve_body["allocations"][0], "origin_slices": [mismatched_slice]}],
+    })
+    assert rejected.status_code == 409, rejected.text
+    assert await progress(first_id) == first_before
+    reserved = await api.post(reservation_url, json=reserve_body, headers=seller_headers)
     assert reserved.status_code == 201, reserved.text
     assert reserved.json()["document"]["id"] == first_id
+    repeated = await api.post(reservation_url, json=reserve_body, headers=seller_headers)
+    assert repeated.status_code == 200 and repeated.json() == {**reserved.json(), "replayed": True}, repeated.text
     core = api._transport.app.state.core
     assert await core.event_bus.relay_pending(
         factory, core.services, event_types={"sales.stock.reserved"},
@@ -239,11 +282,14 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
         "content_sha256": first["content_sha256"],
     }
     body = await shipment_request(api, ids["org"], identity, lines=[{
-        "line_no": 1, "warehouse": "W", "qty": "1.00",
+        "line_no": 1, "warehouse": warehouse, "qty": "1.00",
+        "origin_slices": [_slice(selected_origin, "1.00")],
     }])
     issue_url = shipment_endpoint(ids["org"], first_id)
     issued_act = await api.post(issue_url, json=body)
     assert issued_act.status_code == 201, issued_act.text
+    shipped_line, = issued_act.json()["snapshot"]["lines"]
+    assert shipped_line["origin_slices"] == [_slice(selected_origin, "1.00")]
     replay = await api.post(issue_url, json=body)
     assert replay.status_code == 201 and replay.json() == issued_act.json(), replay.text
 
