@@ -61,7 +61,7 @@ from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa
 
 
 def _quarter_source(unp, *, historical_vat=False, historical_cash=False, historical_cash_refund=False,
-                    historical_vat_return=False):
+                    historical_vat_return=False, historical_input_vat_purchase=False):
     deb = {"account": "41", "accountRef": "source-inventory", "dimensions": []}
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": []}
     for row in (deb, cr):
@@ -99,8 +99,15 @@ def _quarter_source(unp, *, historical_vat=False, historical_cash=False, histori
         for item in turnover:
             if item[0] == "2026-07":
                 item[3] += 100
+    if historical_vat or historical_vat_return or historical_input_vat_purchase:
+        accounts["source-input-vat"] = {
+            "Ref_Key": "source-input-vat", "Code": "18", "OffBalance": False,
+        }
+        accounts["source-vat-payable"] = {
+            "Ref_Key": "source-vat-payable", "Code": "68.02.1", "OffBalance": False,
+        }
         positions.append({**positions[0], "accountCode": "18", "accountRef": "source-input-vat"})
-        positions[1]["amountBynCents"] = -200
+        positions[1]["amountBynCents"] -= 100
     if historical_vat_return:
         ledger.append({"recorderType": RETURN_TYPE, "recorder": str(uuid4()), "line": 1,
                        "period": "2026-08-15T00:00:00", "bynCents": -100,
@@ -150,6 +157,54 @@ def _sales_register(posting):
             "registers": {name: {"complete": True, "http": 200, "duplicates": 0, "readbackStable": True,
                                  "inactiveInScope": 0, "rawCount": 1, "rows": [sales] if name == "sales" else []}
                           for name in REGISTERS},
+        },
+        "returns": {"directOData": {"returns": [], "invoices": []}},
+    }
+
+
+def _purchase_vat_register(purchase_posting, deduction_posting, input_vat_account_ref):
+    organization_ref = str(uuid4())
+    invoice_type = "StandardODATA." + purchase_posting["recorderType"]
+    invoice_ref = purchase_posting["recorder"]
+
+    def row(posting, number, record_type):
+        return {
+            "Active": True,
+            "LineNumber": str(number),
+            "Period": posting["period"],
+            "Recorder": posting["recorder"],
+            "Recorder_Type": "StandardODATA." + posting["recorderType"],
+            "RecordType": record_type,
+            "Организация_Key": organization_ref,
+            "СчетФактура": invoice_ref,
+            "СчетФактура_Type": invoice_type,
+            "СтавкаНДС": "20%",
+            "ВидЦенности": "Товары",
+            "ВидДеятельностиНДС": "ОблагаемыеНДС",
+            "НДС": "2.00",
+            "СчетУчетаНДС_Key": input_vat_account_ref,
+        }
+
+    registers = {name: [] for name in REGISTERS}
+    registers["purchases"] = [row(purchase_posting, 1, "Receipt")]
+    registers["presented"] = [
+        row(purchase_posting, 1, "Receipt"),
+        row(purchase_posting, 2, "Expense"),
+    ]
+    registers["deductions"] = [
+        row(deduction_posting, 1, "Expense"),
+        row(purchase_posting, 2, "Receipt"),
+    ]
+    return {
+        "organization_ref": organization_ref,
+        "registers": {
+            "format": 1,
+            "scope": "2026-Q3",
+            "registers": {
+                name: {"complete": True, "http": 200, "duplicates": 0, "readbackStable": True,
+                       "inactiveInScope": 0, "rawCount": len(rows), "rows": rows}
+                for name, rows in registers.items()
+            },
         },
         "returns": {"directOData": {"returns": [], "invoices": []}},
     }
@@ -616,6 +671,7 @@ async def test_cutover_stock_scope_preserves_native_lot_cost_and_issue_replay(pg
 
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
+                                   "historical-input-vat-purchase",
                                    "bank-cashflow", "historical-customer-refund", "historical-fx", "department-map"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
@@ -642,6 +698,12 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 required_dimensions=["department"] if case == "department-map" and code == "41" else [],
                 normative_ref="Fixture",
             ))
+        if case == "historical-input-vat-purchase":
+            session.add(Account(
+                organization_id=org_id, code="60", valid_from=start, title="Supplier payables",
+                category="liability", cash=False, currency_tracking=False, quantity_tracking=False,
+                required_dimensions=[], normative_ref="Fixture",
+            ))
         if case == "historical-fx":
             session.add(Currency(code="USD", title="Fixture USD"))
             session.add(Account(
@@ -652,8 +714,50 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     package = _quarter_source(unp, historical_vat=case in {"historical-evidence", "missing-evidence",
                                                            "historical-vat-return"},
                               historical_vat_return=case == "historical-vat-return",
+                              historical_input_vat_purchase=case == "historical-input-vat-purchase",
                               historical_cash=case == "bank-cashflow",
                               historical_cash_refund=case == "historical-customer-refund")
+    if case == "historical-input-vat-purchase":
+        book = package["book"]["source"]
+        normalized_side = book["ledger"][0]["sides"]["Dr"]
+        input_vat_ref = str(uuid4())
+        input_vat = {**normalized_side, "account": "18", "accountRef": input_vat_ref}
+        supplier = {**normalized_side, "account": "60", "accountRef": "source-supplier"}
+        deductible_vat = {**normalized_side, "account": "68.02.1", "accountRef": "source-vat-payable"}
+        book["accountMetaByRef"]["source-supplier"] = {
+            "Ref_Key": "source-supplier", "Code": "60", "OffBalance": False,
+        }
+        book["accountMetaByRef"].pop("source-input-vat")
+        book["accountMetaByRef"][input_vat_ref] = {
+            "Ref_Key": input_vat_ref, "Code": "18", "OffBalance": False,
+        }
+        for position in package["opening"]["positions"]:
+            if position["accountCode"] == "18":
+                position["accountRef"] = input_vat_ref
+        purchase_type = "Document_ПоступлениеТоваровУслуг"
+        deduction_type = "Document_ФормированиеЗаписейКнигиПокупок"
+        purchase_ref, deduction_ref = str(uuid4()), str(uuid4())
+        purchase_postings = [
+            {"recorderType": purchase_type, "recorder": purchase_ref, "line": 1,
+             "period": "2026-07-27T00:00:00", "bynCents": 1000,
+             "sides": {"Dr": book["ledger"][0]["sides"]["Dr"], "Cr": supplier}},
+            {"recorderType": purchase_type, "recorder": purchase_ref, "line": 2,
+             "period": "2026-07-27T00:00:00", "bynCents": 200,
+             "sides": {"Dr": input_vat, "Cr": supplier}},
+        ]
+        deduction_posting = {"recorderType": deduction_type, "recorder": deduction_ref, "line": 1,
+                             "period": "2026-07-29T00:00:00", "bynCents": 200,
+                             "sides": {"Dr": deductible_vat, "Cr": input_vat}}
+        book["ledger"].extend(purchase_postings)
+        book["ledger"].append(deduction_posting)
+        for month, closing in package["closing"]["months"].items():
+            closing["closingWithAllSourceMovementsCents"]["41"] += 1000
+            closing["closingWithoutCurrentMonthResultTransferCents"]["41"] += 1000
+        for control in book["monthDrCr"]:
+            if control[0] == "2026-07":
+                control[3] += 1400
+        purchase_posting = purchase_postings[0]
+        source_vat = _purchase_vat_register(purchase_posting, deduction_posting, input_vat_ref)
     currencies = {}
     if case == "historical-fx":
         currency_ref = str(uuid4())
@@ -707,6 +811,16 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         sale["НДС"] = "1.00"
         async with factory.begin() as session:
             vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+
+    if case == "historical-input-vat-purchase":
+        async with factory.begin() as session:
+            vat_receipt = await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat)
+            entries_after_registration = await session.scalar(select(func.count(Entry.id)).where(
+                Entry.organization_id == org_id,
+            ))
+        assert vat_receipt["signed_cents"] == {"input_accrual": 200, "input_distribution": 200}
+        assert vat_receipt["ledger_lines"] == {"input_accrual": 1, "input_distribution": 1}
+        assert vat_receipt["purchase_events"] == 1
 
     if case == "historical-vat-return":
         return_posting = next(row for row in package["book"]["source"]["ledger"]
@@ -770,7 +884,8 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     first = await api.get(closed["report_path"])
     assert first.status_code == 200 and first.json()["report"]["status"] == "closed_periods"
     assert first.headers["Cache-Control"] == "private, no-store"
-    assert first.json()["months"][-1]["closing_balances_cents"] == {"41": 1600}
+    expected_inventory_close = 2600 if case == "historical-input-vat-purchase" else 1600
+    assert first.json()["months"][-1]["closing_balances_cents"] == {"41": expected_inventory_close}
     saved_report = first.json()["report"]
     assert saved_report["statutory_certified"] is False
     assert saved_report["balance"]["difference"] == "0.00"
@@ -792,6 +907,44 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
     if case == "historical-evidence":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         assert vat_receipt["signed_cents"] == {"output_accrual": 100}
+    if case == "historical-input-vat-purchase":
+        assert first.json()["report"]["historical_vat"] == vat_receipt
+        path = closed["report_path"] + "/sources"
+        for group, recorder_type, recorder, account, side in (
+            ("input_accrual", purchase_type, purchase_ref, "18", "debit"),
+            ("input_distribution", deduction_type, deduction_ref, "18", "credit"),
+        ):
+            sources = await api.get(path, params={
+                "kind": "vat", "group": group, "digest": closed["digest"], "limit": 10,
+            })
+            assert sources.status_code == 200 and sources.headers["Cache-Control"] == "private, no-store"
+            assert sources.json()["total"] == 1
+            row, = sources.json()["rows"]
+            assert (row["group"], row["cents"], row["date"], row["direction"],
+                    row["recorder_type"], row["recorder"]) == (
+                group, 200, "2026-07-27" if group == "input_accrual" else "2026-07-29",
+                "Dr" if group == "input_accrual" else "Cr", recorder_type, recorder,
+            )
+            posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
+            assert posting.status_code == 200 and posting.json()["source"] == row["posting_source"]
+            line, = [line for line in posting.json()["lines"] if line["id"] == row["line_id"]]
+            assert (line["account_code"], line["side"], line["amount"]) == (
+                account, side, "2.00",
+            )
+        async with factory() as session:
+            [saved_vat_audit] = (await session.scalars(select(Audit).where(
+                Audit.organization_id == org_id, Audit.action == onec_vat_rehearsal.ACTION,
+            ))).all()
+        [purchase_event] = saved_vat_audit.detail["snapshot"]["purchase_events"]
+        assert (purchase_event["recorder_type"], purchase_event["recorder"]) == (purchase_type, purchase_ref)
+        assert {name: len(rows) for name, rows in purchase_event["evidence"].items()} == {
+            "purchases": 1, "deductions": 1, "presented": 1,
+        }
+        assert all(
+            row["СчетФактура"] == purchase_ref and row["СчетФактура_Type"] == "StandardODATA." + purchase_type
+            and row["НДС"] == "2.00"
+            for rows in purchase_event["evidence"].values() for row in rows
+        )
     if case == "historical-vat-return":
         assert first.json()["report"]["historical_vat"] == vat_receipt
         path = closed["report_path"] + "/sources"
@@ -988,11 +1141,15 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         assert len(periods) == 3 and all(period.closed and period.closed_generation == period.generation for period in periods)
         with pytest.raises(service.AccountingError, match="новая сверка"):
             await onec_ledger_close.require_reopening_supported(session, org_id, "2026-08")
-        if case in {"historical-evidence", "historical-vat-return"}:
+        if case in {"historical-evidence", "historical-vat-return", "historical-input-vat-purchase"}:
             assert await onec_vat_rehearsal.register(session, org_id, "2026-Q3", key, digest, source_vat) == vat_receipt
             assert await session.scalar(select(func.count(Audit.id)).where(
                 Audit.organization_id == org_id, Audit.action == onec_vat_rehearsal.ACTION,
             )) == 1
+        if case == "historical-input-vat-purchase":
+            assert await session.scalar(select(func.count(Entry.id)).where(
+                Entry.organization_id == org_id,
+            )) == entries_after_registration
         if case == "historical-vat-return":
             assert await session.scalar(select(func.count(Audit.id)).where(
                 Audit.organization_id == org_id, Audit.action == onec_ledger_close.ACTION,

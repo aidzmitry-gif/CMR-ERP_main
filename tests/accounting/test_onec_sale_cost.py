@@ -434,6 +434,50 @@ async def test_legacy_sale_red_storno_is_projected_once_in_osv_and_settlements(
     assert settlements["osv_reconciliation"]["status"] == "matched"
     assert any(item["code"] == "incomplete_analytics" for item in settlements["review_items"])
 
+    quarter = root + "/quarters/2026-Q3"
+    readiness = await api.get(quarter + "/financial-closing-readiness", params={"automatic_evidence": True})
+    assert readiness.status_code == 200 and readiness.json()["status"] == "ready", readiness.text
+    close_command = {
+        "request_key": str(uuid4()), "expected_basis_digest": readiness.json()["basis_digest"],
+        "automatic_evidence": True,
+    }
+    closed = await api.post(quarter + "/financial-closing-confirm", json=close_command)
+    assert closed.status_code == 201, closed.text
+    report_path = f"{quarter}/financial-closing-history/{closed.json()['receipt_id']}/report"
+    saved_response = await api.get(report_path)
+    assert saved_response.status_code == 200, saved_response.text
+    saved = saved_response.json()
+    assert saved["report"]["pnl"] == {"income": "0.00", "expenses": "0.00", "profit": "0.00"}
+    archived_sales = {row["entry_id"]: row for row in saved["report"]["onec_sales"]}
+    assert set(archived_sales) == set(entry_ids)
+    assert (archived_sales[reversal_id]["number"], archived_sales[reversal_id]["revenue"],
+            archived_sales[reversal_id]["cost"], archived_sales[reversal_id]["gross_profit"],
+            archived_sales[reversal_id]["original_number"]) == (
+        reversal_sale.number, "-400.00", "-40.00", "-360.00", source_sale.number,
+    )
+
+    original_evidence_path = f"{report_path}/onec-sale-cost/{source_sale.document}/{original_id}"
+    reversal_evidence_path = f"{report_path}/onec-sale-cost/{reversal_sale.document}/{reversal_id}"
+    original_evidence = await api.get(original_evidence_path, params={"digest": saved["digest"]})
+    reversal_evidence = await api.get(reversal_evidence_path, params={"digest": saved["digest"]})
+    assert original_evidence.status_code == reversal_evidence.status_code == 200
+    assert (original_evidence.json()["cost"], original_evidence.json()["entry_id"]) == ("40.00", original_id)
+    assert (reversal_evidence.json()["cost"], reversal_evidence.json()["entry_id"],
+            reversal_evidence.json()["original"], reversal_evidence.json()["original_number"],
+            reversal_evidence.json()["original_entry_id"]) == (
+        "-40.00", reversal_id, str(source_sale.document), source_sale.number, str(original_id),
+    )
+    assert (await api.get(original_evidence_path, params={"digest": saved["digest"]})).json() == original_evidence.json()
+    assert (await api.get(reversal_evidence_path, params={"digest": saved["digest"]})).json() == reversal_evidence.json()
+    assert await apply() == entry_ids
+    close_replay = await api.post(quarter + "/financial-closing-confirm", json=close_command)
+    assert close_replay.status_code == 201 and close_replay.json() == closed.json(), close_replay.text
+    assert (await api.get(report_path)).json() == saved
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org, Entry.operation.in_((onec_sale_cost.OPERATION, onec_sale_cost.REVERSAL)),
+        )) == 2
+
 
 async def test_registered_cost_intake_tick_and_outbox_replay_apply_once(issuance_pg, pg_book, monkeypatch):  # noqa: F811
     import asyncio
