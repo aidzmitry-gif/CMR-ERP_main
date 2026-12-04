@@ -9,14 +9,18 @@ from pathlib import Path
 import pytest
 from coverage import CoverageData
 
-# Keep whole files together while balancing the longest groups in three CI reports.
+# Keep whole files together. The overrides balance observed file times in full CI runs.
 FOUR_SHARD_FILE_ASSIGNMENTS = {
     "tests/accounting/test_financial_receipt_postgres.py": 1,
+    "tests/accounting/test_zero_value_sale_postgres.py": 2,
     "tests/test_catalog_invoice_issuance.py": 1,
     "tests/test_deal_loss.py": 0,
+    "tests/test_invoice_issuance.py": 2,
+    "tests/test_invoice_physical_shipments.py": 3,
     "tests/test_no_stock_source_contract.py": 1,
-    "tests/test_office_shipping_associations.py": 0,
+    "tests/test_office_shipping_associations.py": 2,
     "tests/test_sales_contract.py": 0,
+    "tests/test_wms_organization.py": 3,
 }
 
 
