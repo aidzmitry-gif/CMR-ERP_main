@@ -2390,6 +2390,10 @@ def _source_reconciliation(
     task_source_invalid = False
     if include_semantic_rows and task_source_available:
         try:
+            if reviewed_routes is not None:
+                task_rows = _select_reviewed_bitrix_tasks(
+                    cache_snapshot, task_rows, leads, deals, known_task_links,
+                )
             prepared_bitrix_tasks = _prepare_bitrix_tasks(
                 task_rows, deals,
                 admitted_lead_ids={str(row["ID"]) for row in leads} if reviewed_routes is not None else None,
@@ -3865,6 +3869,46 @@ _BITRIX_TASK_STATUS_MAP = {
 _BITRIX_TASK_BINDING_RE = re.compile(r"^([A-Za-z0-9]{1,32})_([1-9][0-9]*)$")
 
 
+def _bitrix_task_id(row: dict) -> str:
+    values = [_canonical_positive_id(row[key]) for key in ("id", "ID") if key in row]
+    if not values or len(set(values)) != 1:
+        raise ValueError("BITRIX_TASK_INVALID")
+    return values[0]
+
+
+def _bitrix_task_bindings(row: dict) -> list[str]:
+    fields = [row[field] for field in ("ufCrmTask", "UF_CRM_TASK") if field in row]
+    if len(fields) == 2 and fields[0] != fields[1]:
+        raise ValueError("BITRIX_TASK_INVALID")
+    bindings = fields[0] if fields else None
+    if bindings is None:
+        return []
+    if not isinstance(bindings, list) or any(
+        not isinstance(value, str) or not _BITRIX_TASK_BINDING_RE.fullmatch(value)
+        for value in bindings
+    ):
+        raise ValueError("BITRIX_TASK_INVALID")
+    return bindings
+
+
+def _select_reviewed_bitrix_tasks(
+    snapshot: _PrivateCacheSnapshot | None,
+    rows: list[dict],
+    leads: list[dict],
+    deals: list[dict],
+    known_task_links: set[tuple[str, str]] | None,
+) -> list[dict]:
+    if snapshot is None or snapshot.task_ids_from_pagination is None:
+        return rows
+    captured_refs = {source_ref for source_ref, _ in known_task_links or ()}
+    active_bindings = {f"L_{row['ID']}" for row in leads} | {f"D_{row['ID']}" for row in deals}
+    # Keep whole tasks. The importer still validates every link on a selected task.
+    return [
+        row for row in rows if active_bindings.intersection(_bitrix_task_bindings(row))
+        or f"{_BITRIX_TASK_PREFIX}{_bitrix_task_id(row)}" in captured_refs
+    ]
+
+
 def _prepare_bitrix_tasks(
     task_rows: list[dict], deal_rows: list[dict], *,
     admitted_deal_numbers: dict[str, str] | None = None,
@@ -3895,18 +3939,6 @@ def _prepare_bitrix_tasks(
             raise invalid
         supported_deal_numbers = admitted_deal_numbers
 
-    def task_id_of(row: dict) -> str:
-        values = [row[key] for key in ("id", "ID") if key in row]
-        if not values:
-            raise invalid
-        try:
-            canonical = [_canonical_positive_id(value) for value in values]
-        except ValueError:
-            raise invalid from None
-        if len(set(canonical)) != 1:
-            raise invalid
-        return canonical[0]
-
     def empty_source_value(value: object) -> bool:
         return value is None or value == "" or value == []
 
@@ -3917,7 +3949,10 @@ def _prepare_bitrix_tasks(
     for row in task_rows:
         if not isinstance(row, dict):
             raise invalid
-        task_id = task_id_of(row)
+        try:
+            task_id = _bitrix_task_id(row)
+        except ValueError:
+            raise invalid from None
         if task_id in seen_task_ids:
             raise invalid
         seen_task_ids.add(task_id)
@@ -3987,31 +4022,11 @@ def _prepare_bitrix_tasks(
             if not empty_source_value(value):
                 raise invalid
 
-        binding_fields = [
-            field for field in ("ufCrmTask", "UF_CRM_TASK") if field in row
-        ]
-        if len(binding_fields) == 2:
-            lower_bindings, upper_bindings = (
-                row["ufCrmTask"], row["UF_CRM_TASK"]
-            )
-            if type(lower_bindings) is not type(upper_bindings) or (
-                lower_bindings != upper_bindings
-            ):
-                raise invalid
-        raw_bindings = row[binding_fields[0]] if binding_fields else []
-        if raw_bindings is None:
-            raw_bindings = []
-        if not isinstance(raw_bindings, list):
-            raise invalid
+        raw_bindings = _bitrix_task_bindings(row)
         prepared_links: list[dict] = []
         resolved_deal_numbers: set[str] = set()
         for ordinal, raw_binding in enumerate(raw_bindings):
-            if not isinstance(raw_binding, str):
-                raise invalid
-            match = _BITRIX_TASK_BINDING_RE.fullmatch(raw_binding)
-            if match is None:
-                raise invalid
-            entity_type, source_id = match.groups()
+            entity_type, source_id = raw_binding.split("_", 1)
             if len(source_id) > 64:
                 raise invalid
             if entity_type == "L" and admitted_lead_ids is not None and source_id not in admitted_lead_ids:
@@ -5208,6 +5223,9 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
     prepared_bitrix_tasks = None
     if task_source_rows is not None:
         if reviewed_open_scope:
+            task_source_rows = _select_reviewed_bitrix_tasks(
+                cache_snapshot, task_source_rows, lead_source_rows, raw_deal_source_rows, known_task_links,
+            )
             prepared_bitrix_tasks = _prepare_bitrix_tasks(
                 task_source_rows, raw_deal_source_rows,
                 admitted_lead_ids={str(row["ID"]) for row in lead_source_rows},
@@ -6020,6 +6038,7 @@ async def _destination_reconciliation(
     *,
     reviewed_open_scope: bool = False,
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
+    known_task_links: set[tuple[str, str]] | None = None,
     postgres_target: URL | None = None,
     attachment_root: Path | None = None,
 ) -> dict:
@@ -6062,7 +6081,9 @@ async def _destination_reconciliation(
         if reviewed_open_scope and source_semantic_rows is not None:
             leads = _load_jsonl("bx_leads", cache_snapshot)
             deals = _load_jsonl("bx_deals", cache_snapshot)
-            tasks = _load_jsonl("bx_tasks", cache_snapshot)
+            tasks = _select_reviewed_bitrix_tasks(
+                cache_snapshot, _load_jsonl("bx_tasks", cache_snapshot), leads, deals, known_task_links,
+            )
             employees = await _reviewed_bitrix_employee_ids(session, leads, deals, tasks, lock=False)
             for group, rows, prefix in (
                 ("bitrix_leads", leads, LEAD_IMPORT_MARKER), ("bitrix_deals", deals, "BX-"),
@@ -7288,6 +7309,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             bitrix_task_expected_semantics,
             reviewed_open_scope=reviewed_open_scope,
             reviewed_routes=reviewed_routes,
+            known_task_links=known_task_links,
             postgres_target=postgres_target,
             attachment_root=attachment_root,
         )

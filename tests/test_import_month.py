@@ -128,6 +128,7 @@ def _seal_private_cache_for_test(
     ready: bool = True,
     include_tasks: bool = False,
     blocked: dict | None = None,
+    task_pagination: dict | None = None,
 ) -> None:
     if binary_v2 and binary_v3:
         raise AssertionError("choose one private cache format")
@@ -157,6 +158,8 @@ def _seal_private_cache_for_test(
             "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),
         }
+    if task_pagination is not None:
+        entries["bx_tasks"]["pagination"] = task_pagination
     cache_format = (
         "CRM-LIVE-001-private-cache-v3" if binary_v3
         else "CRM-LIVE-001-private-cache-v2" if binary_v2
@@ -1572,6 +1575,8 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("mid-run-reseal", None),
         ("missing-task-source", None),
         ("missing-captured-task-link", None),
+        ("full-task-cache", None),
+        ("full-task-shared-outside", None),
         ("unexpected-task-link", "TASK_LINKS_MISMATCH"),
         ("closed-card", "CARDS_MISMATCH"),
         ("duplicate-deal", "CARDS_MISMATCH"),
@@ -1621,9 +1626,19 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     _write_jsonl(cache, "bx_deals", [deal, deal] if change == "duplicate-deal" else [deal])
     _write_jsonl(cache, "bx_product_rows", [{"deal_id": "30", "rows": []}])
     linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
+    task_pagination = None
     if change != "missing-task-source":
         bindings = ["D_30"] if change == "missing-captured-task-link" else ["D_30", linked_lead]
-        _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=bindings)])
+        if change == "full-task-shared-outside":
+            bindings.append("L_99")
+        tasks = [_bitrix_task_row(ufCrmTask=bindings)]
+        if change in {"full-task-cache", "full-task-shared-outside", "unexpected-task-link"}:
+            tasks.append(_bitrix_task_row(task_id="102", responsibleId="8888", ufCrmTask=["D_99", "L_99"]))
+            task_pagination = {
+                "scope": "visible_to_connection", "api_total": 2, "page_sizes": [2],
+                "task_ids_sha256": hashlib.sha256(b"101\n102").hexdigest(),
+            }
+        _write_bitrix_tasks(cache, tasks)
     if explicit:
         from modules.sales import timeline_storage
 
@@ -1641,7 +1656,9 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         attachment = b"synthetic extra funnel attachment"
         _write_comment_binary_bundle(cache, [("30", "77", "901", attachment, "fixture.pdf", "application/pdf")])
         monkeypatch.setattr(timeline_storage, "storage_root", lambda: (tmp_path / "attachments").resolve())
-    _seal_private_cache_for_test(cache, include_tasks=change != "missing-task-source", binary_v2=explicit)
+    _seal_private_cache_for_test(
+        cache, include_tasks=change != "missing-task-source", binary_v2=explicit, task_pagination=task_pagination,
+    )
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
     routes = [{"category": category, "source_stage": source_stage,
@@ -1666,7 +1683,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                                           "stageSemanticId": "P", "assignedById": 1, "opened": "Y"}},
         ],
     }
-    if change in {None, "missing-captured-task-link"}:
+    if change in {None, "missing-captured-task-link", "full-task-cache", "full-task-shared-outside"}:
         for card in source["cards"]:
             card["taskIds"] = [101]
     elif change == "unexpected-task-link":
@@ -1760,11 +1777,12 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             assert db.execute("SELECT count(*) FROM deal_task").fetchone() == (0,)
         assert not (tmp_path / "attachments").exists()
         return
-    if change in {"missing-employee", "ineligible-employee", "lead-outside-scope"}:
+    outside_task_cases = {"lead-outside-scope", "full-task-shared-outside"}
+    if change in {"missing-employee", "ineligible-employee"} | outside_task_cases:
         with pytest.raises(SystemExit) as failure:
             module._run_cli()
         assert failure.value.code == 2
-        code = "BITRIX_TASK_LEAD_UNRESOLVED" if change == "lead-outside-scope" else "BITRIX_OPEN_OWNER_UNRESOLVED"
+        code = "BITRIX_TASK_LEAD_UNRESOLVED" if change in outside_task_cases else "BITRIX_OPEN_OWNER_UNRESOLVED"
         assert capsys.readouterr().err == f"import: failed; code={code}\n"
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("SELECT count(*) FROM deal").fetchone() == (0,)
@@ -1785,7 +1803,7 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         assert task_gap["missing_captured_activity_links"] == 1
         assert task_gap["blocker"] is True
         return
-    if change is None or explicit:
+    if change in {None, "full-task-cache"} or explicit:
         module._run_cli()
     lead_binding_sql = """
         SELECT id, task_id, ordinal, lead_id FROM deal_task_crm_link WHERE raw_binding = 'L_40'
@@ -1894,11 +1912,11 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as db:
             assert db.execute("SELECT source_responsible_id, assignee_id FROM deal_task").fetchall() == [("7001", 901)]
 
-    if change in {None, "manual-assignee", "explicit-funnel"}:
+    if change in {None, "manual-assignee", "explicit-funnel", "full-task-cache"}:
         report = reconcile_task_links()
         fidelity = report["destination"]["fidelity"]
         assert fidelity["bitrix_tasks"]["match"] is (change != "manual-assignee")
-        if change is None:
+        if change in {None, "full-task-cache"}:
             task_gap, = [gap for gap in report["gaps"] if gap["area"] == "bitrix_tasks"]
             assert task_gap["captured_activity_links"] == 2
             assert task_gap["missing_captured_activity_links"] == 0
