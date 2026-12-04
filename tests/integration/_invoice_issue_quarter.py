@@ -35,7 +35,8 @@ from tests.test_invoice_issuance import seed as seed_invoice
 
 
 async def _world(api, factory, *, mode, accountant=False, legacy_parent=False, arrival_date="2026-11-10",
-                 unit_price_net=None, purchase_net_amount="100.00", seed_sale=None, lot_metadata=None, issue_sale=None):
+                 unit_price_net=None, purchase_net_amount="100.00", seed_sale=None, lot_metadata=None, issue_sale=None,
+                 purchase_source_dates=None):
     """Build the accepted native-origin invoice world for PostgreSQL acceptance tests."""
     if legacy_parent:
         raise ValueError("This helper deliberately covers receipt-bound native invoices only")
@@ -56,6 +57,7 @@ async def _world(api, factory, *, mode, accountant=False, legacy_parent=False, a
             seed_sale=seed_sale or seed_invoice,
             lot_metadata=lot_metadata,
             issue_sale=issue_sale,
+            purchase_source_dates=purchase_source_dates,
         )
     world["identity"] = {
         "expected_version": world["response"].json()["document"]["version"],
@@ -255,14 +257,14 @@ async def _accepted_origin(api, session, ids, quantity, *, wms_enabled=False, ar
 async def _native_invoice(api, session, *, invoice_qty="10.00", origin_qty="10.00",
                           legacy_qty="0.00", wms_enabled=False, suffix=None, arrival_date="2026-11-10",
                           unit_price_net=None, purchase_net_amount="100.00", seed_sale=seed_invoice,
-                          lot_metadata=None, issue_sale=None):
+                          lot_metadata=None, issue_sale=None, purchase_source_dates=None):
     suffix = suffix or uuid4().hex[:8]
     ids, base = await seed_sale(
         api, session, qty=invoice_qty, physical=invoice_qty, suffix=suffix, wms_enabled=wms_enabled,
     )
     origin = await _accepted_origin(
         api, session, ids, origin_qty, wms_enabled=wms_enabled, arrival_date=arrival_date,
-        net_amount=purchase_net_amount, lot_metadata=lot_metadata,
+        net_amount=purchase_net_amount, lot_metadata=lot_metadata, source_dates=purchase_source_dates,
     )
     allocations = [{
         "line_no": 1,

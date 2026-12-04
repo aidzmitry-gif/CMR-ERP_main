@@ -1,5 +1,6 @@
 """Receive a returned lot against its posted shipment and restore its book value once."""
 
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -598,10 +599,12 @@ async def test_partial_return_restores_original_lot_value_once(issuance_pg):  # 
 
 
 async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count=2,
-                        additional_purchase=None):
-    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
-    arrival = date(2026, 9, 2)
-    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat())
+                        additional_purchase=None, return_on=None):
+    today = return_on or datetime.now(ZoneInfo("Europe/Minsk")).date()
+    arrival = return_on or date(2026, 9, 2)
+    source_dates = (arrival.isoformat(),) * 2 if return_on is not None else None
+    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=arrival.isoformat(),
+                         purchase_source_dates=source_dates)
     org = world["ids"]["org"]
     _actor(api, world, "wms")
     invoice = await _issued_snapshot(factory, world)
@@ -616,7 +619,7 @@ async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count
         async with factory() as session:
             origin = await _accepted_origin(
                 api, session, world["ids"], quantity,
-                arrival_date=arrival.isoformat(), net_amount=net_amount,
+                arrival_date=arrival.isoformat(), net_amount=net_amount, source_dates=source_dates,
             )
         receipt_worlds.append({**world, "origin": origin, "receipt_quantity": quantity})
 
@@ -664,6 +667,8 @@ async def _r998_prepare(api, factory, *, inventory_method="fifo", shipment_count
     acts = []
     for _ in range(shipment_count):
         endpoint, issue = await _one_native_partial(api, world)
+        if return_on is not None:
+            issue["operation_date"] = return_on.isoformat()
         issued = await api.post(endpoint, json=issue)
         assert issued.status_code == 201, issued.text
         acts.append(issued.json())
@@ -820,10 +825,12 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
     from tests.test_invoice_issuance import command as issue_invoice_command
     from tests.test_invoice_issuance import create as issue_invoice
 
+    # Physical return and admission are dated by PostgreSQL's actual Minsk day.
+    return_on = datetime.now(ZoneInfo("Europe/Minsk")).date()
     api, factory = issuance_pg
     context = await _r998_prepare(
         api, factory, inventory_method="weighted_average", shipment_count=1,
-        additional_purchase=("10.00", "200.00"),
+        additional_purchase=("10.00", "200.00"), return_on=return_on,
     )
     world, org = context["world"], context["org"]
     [act] = context["acts"]
@@ -886,6 +893,7 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
         warehouse_name = warehouse.name
 
     issue_day = date.fromisoformat(admission["admitted_on"])
+    assert issue_day == return_on
     resale_base = {
         "organization_id": org, "currency": "BYN", "document_date": issue_day.isoformat(),
         "valid_until": issue_day.isoformat(),
@@ -1007,6 +1015,74 @@ async def test_weighted_average_partial_return_reissues_admitted_lot_once(issuan
         assert (return_inventory.side, return_inventory.quantity, return_inventory.amount) == (
             "debit", Decimal("1.00"), Decimal("18.00"),
         )
+
+    principal = _actor(api, world, "wms")
+    accounting_url = f"/accounting/organizations/{org}"
+    tax_period = return_on.strftime("%Y-%m")
+    month_index, quarter_month = divmod(return_on.month - 1, 3)
+    quarter_url = f"{accounting_url}/quarters/{return_on.year}-Q{month_index + 1}/financial-closing"
+    readiness_query = {"automatic_evidence": True}
+    readiness = await api.get(quarter_url + "-readiness", params=readiness_query)
+    assert readiness.status_code == 200 and readiness.json()["status"] == "blocked", readiness.text
+    month_readiness = readiness.json()["months"][quarter_month]
+    assert [issue["code"] for issue in month_readiness.get("automatic_issues", [])] == [
+        "output_vat_register",
+    ], readiness.text
+
+    worksheet = await api.get(accounting_url + "/output-vat-lines", params={
+        "start": return_on.replace(day=1).isoformat(),
+        "end": return_on.replace(day=monthrange(return_on.year, return_on.month)[1]).isoformat(),
+        "review": "unregistered",
+    })
+    assert worksheet.status_code == 200, worksheet.text
+    vat_rows = worksheet.json()["rows"]
+    assert len(vat_rows) == 5
+    assert {row["return_origin"]["return_receipt_id"] for row in vat_rows if row["side"] == "credit"} == {
+        returned["receipt_id"], second_return["receipt_id"],
+    }
+    vat_url = accounting_url + "/output-vat-register"
+    for row in vat_rows:
+        assert row["review_issues"] == []
+        evidence = {
+            "request_key": str(uuid4()), "entry_id": row["entry_id"], "line_id": row["line_id"],
+            "expected_entry_digest": row["entry_digest"], "tax_period": tax_period,
+            "invoice_reference": f"Synthetic verified VAT source {row['entry_id']}", "tax_treatment": "standard",
+            "eschf_status": "provided", "eschf_identifier": f"SYNTHETIC-Q3-{row['line_id']}",
+            "treatment_basis": "Exact issued price and verified return lines in the rehearsal",
+            "evidence": "Synthetic output VAT evidence for the quarter calculation",
+        }
+        preview = await api.post(vat_url + "/preview", json=evidence)
+        assert preview.status_code == 200, preview.text
+        registered = await api.post(vat_url + "/confirm", json={**evidence, "digest": preview.json()["digest"]},
+                                    headers={"X-Expected-Principal": principal})
+        assert registered.status_code == 201, registered.text
+
+    readiness = await api.get(quarter_url + "-readiness", params=readiness_query)
+    assert readiness.status_code == 200 and readiness.json()["status"] == "ready", readiness.text
+    command = {"request_key": str(uuid4()), "expected_basis_digest": readiness.json()["basis_digest"],
+               "automatic_evidence": True}
+    closed = await api.post(quarter_url + "-confirm", json=command)
+    assert closed.status_code == 201, closed.text
+    quarter = closed.json()
+    archive_path = f"{quarter_url}-history/{quarter['receipt_id']}/report"
+    archive = await api.get(archive_path)
+    assert archive.status_code == 200, archive.text
+    report = archive.json()["report"]
+    assert report["balance"]["difference"] == "0.00"
+    assert (report["pnl"]["income"], report["pnl"]["expenses"], report["pnl"]["profit"]) == (
+        "275.00", "45.00", "230.00",
+    )
+    assert archive.json()["output_vat"]["totals"] == {
+        "debit": "110.00", "credit": "55.00", "opening_debit": "0.00", "opening_credit": "0.00",
+    }
+    async with factory() as session:
+        entry_count = await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org))
+    replay = await api.post(quarter_url + "-confirm", json=command)
+    assert replay.status_code == 201 and replay.json() == quarter, replay.text
+    read_again = await api.get(archive_path)
+    assert read_again.status_code == 200 and read_again.json() == archive.json(), read_again.text
+    async with factory() as session:
+        assert await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org)) == entry_count
 
 
 @pytest.mark.asyncio
