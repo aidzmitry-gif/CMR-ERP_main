@@ -5196,13 +5196,14 @@ async def _reviewed_bitrix_employee_ids(session, leads, deals, tasks, *, lock: b
     portal_ids.difference_update(("", "0"))
     if not portal_ids:
         return {}
+    if lock and session.get_bind().dialect.name == "postgresql":
+        # Row locks cannot prevent a competing new link for the same portal ID.
+        await session.execute(text("LOCK TABLE sync_link IN SHARE MODE NOWAIT"))
     matched = await _eligible_bitrix_employee_ids(session, portal_ids, lock=lock)
     crosswalk = select(SyncLink.external_ref, SyncLink.entity_id).where(
         SyncLink.entity_type == "employee", SyncLink.system == "bitrix", SyncLink.origin == "bitrix",
         SyncLink.direction == "in", SyncLink.state == "synced", SyncLink.external_ref.in_(portal_ids),
     ).order_by(SyncLink.external_ref, SyncLink.id)
-    if lock:
-        crosswalk = crosswalk.with_for_update(read=True)
     seen = set()
     for portal_id, employee_id in (await session.execute(crosswalk)).all():
         if portal_id in seen or matched.get(portal_id, employee_id) != employee_id:

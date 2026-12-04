@@ -1988,6 +1988,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     import asyncio
 
     from sqlalchemy import func, select, text
+    from sqlalchemy.exc import DBAPIError
 
     from core.domain.models import SyncLink, User
     from modules.leads.models import Lead
@@ -2127,6 +2128,15 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         await session.flush()
         for model in (Lead, Deal, DealItem, DealTask):
             assert await session.scalar(select(func.count()).select_from(model)) == (2 if model is Deal else 1)
+        async with pg_factory() as competing:
+            await competing.execute(text("SET LOCAL lock_timeout = '250ms'"))
+            competing.add(SyncLink(
+                entity_type="employee", entity_id=903, system="bitrix", external_ref="1",
+                origin="bitrix", direction="in", state="synced",
+            ))
+            with pytest.raises(DBAPIError) as busy:
+                await competing.flush()
+            assert busy.value.orig.sqlstate == "55P03"
         raise RuntimeError("synthetic late failure")
 
     with monkeypatch.context() as late:
