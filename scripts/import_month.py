@@ -2368,6 +2368,7 @@ def _source_reconciliation(
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
     known_task_links: set[tuple[str, str]] | None = None,
     explicit_task_bindings: Set[str] = frozenset(),
+    reviewed_open_scope: bool = False,
 ) -> dict:
     """Собрать безопасную агрегированную сверку кэша без вывода исходных значений."""
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
@@ -2963,6 +2964,10 @@ def _source_reconciliation(
                 "due_date": None,
             }
         )
+    sku_identity_rows = active_onec_sku
+    if reviewed_open_scope:
+        used_codes = {item["sku_code"] for item in (prepared_product_rows or {}).get("items", [])}
+        sku_identity_rows = [entry for entry in active_onec_sku if entry["code"] in used_codes]
     source_sku_semantic = [
         {
             "identity": entry["digest"],
@@ -2970,11 +2975,11 @@ def _source_reconciliation(
             "title": str(entry["row"].get("Description") or entry["code"])[:255],
             "active": True,
         }
-        for entry in active_onec_sku
+        for entry in sku_identity_rows
     ]
     source_identity_ids["onec_sku"] = {
         entry["digest"]: entry["digest"]
-        for entry in active_onec_sku
+        for entry in sku_identity_rows
     }
     source_identity_ids["onec_stock_prices"] = {
         f"{entry['code']}|Главный": entry["digest"]
@@ -3092,7 +3097,7 @@ def _source_reconciliation(
                 "code": entry["code"],
                 "title": str(entry["row"].get("Description") or entry["code"])[:255],
             }
-            for entry in active_onec_sku
+            for entry in sku_identity_rows
         }
         report["_bitrix_product_source_invalid"] = product_source_invalid
         report["_bitrix_product_expected_semantics"] = (
@@ -5317,6 +5322,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         ),
         admitted_deal_ids=admitted_deal_ids,
     )
+    if reviewed_open_scope:
+        used_codes = {item["sku_code"] for item in prepared_bitrix_items["items"]}
+        onec_sku_catalog = {"active_rows": [
+            entry for entry in onec_sku_catalog["active_rows"] if entry["code"] in used_codes
+        ]}
     stage_history_path = cache_dir / "bx_stage_history.jsonl"
     prepared_bitrix_stage_history = (
         _prepare_bitrix_stage_history(
@@ -7125,6 +7135,8 @@ async def _destination_reconciliation(
             marker_present = "onec_identity" in provenance
             digest = _onec_identity_digest_from_provenance(provenance)
             expected_digest_for_code = expected_code_digests.get(row.code)
+            if reviewed_open_scope and expected_digest_for_code is None and digest not in onec_sku_identity_expected:
+                continue
             if not marker_present:
                 if expected_digest_for_code is not None:
                     destination_missing_identity_rows += 1
@@ -7163,6 +7175,8 @@ async def _destination_reconciliation(
         source_sku_catalog_stats = source_report["sku_identity_catalog"]
         onec_sku_identity_audit = {
             **source_sku_catalog_stats,
+            "scope": "bitrix_deal_items" if reviewed_open_scope else "full_onec_catalog",
+            "required_active_rows": len(onec_sku_identity_expected),
             "destination_identity_rows": sum(destination_sku_identity_counts.values()),
             "destination_duplicate_identity_groups": destination_duplicate_identity_groups,
             "destination_unknown_identity_rows": destination_unknown_identity_rows,
@@ -7329,6 +7343,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
         reviewed_routes=reviewed_routes,
         known_task_links=known_task_links,
         explicit_task_bindings=explicit_task_bindings,
+        reviewed_open_scope=reviewed_open_scope,
     )
     source_semantic_rows = source_report.pop("_semantic_rows")
     source_identity_ids = source_report.pop("_source_identity_ids", {})
@@ -7853,6 +7868,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             },
             {
                 "area": "onec_sku_identity",
+                "scope": destination_report["onec_sku_identity"]["scope"],
+                "required_active_rows": destination_report["onec_sku_identity"]["required_active_rows"],
                 "status": (
                     "identity_mismatch"
                     if destination_report["onec_sku_identity"]["blocker"]
@@ -7891,7 +7908,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
                 ]["destination_identity_conflicts"],
                 "semantic_match": destination_report["onec_sku_identity"]["semantic_match"],
                 "reason": (
-                    "Active 1C SKU identities must map one-to-one to active destination rows"
+                    "1C SKU identities referenced by approved Bitrix deal items must match active destination rows"
+                    if reviewed_open_scope else "Active 1C SKU identities must map one-to-one to active destination rows"
                 ),
             },
         ],

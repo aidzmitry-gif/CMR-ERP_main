@@ -2012,6 +2012,10 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     cache = tmp_path / "cache"
     cache.mkdir()
     _make_cache(cache)
+    _write_jsonl(cache, "onec_sku", [
+        *_load_jsonl_for_test(cache, "onec_sku"),
+        {"Ref_Key": "sku-unused", "Code": "SKU-UNUSED", "Description": "Other source item"},
+    ])
     lead, = _load_jsonl_for_test(cache, "bx_leads")
     deal = _load_source_deal(cache)
     category, funnel, source_stage = "21", "purchase_import", "C21:QUEUE"
@@ -2088,6 +2092,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
                 origin="bitrix", direction="in", state="synced",
             ))
         session.add_all([Stage(code=code, title=code, funnel=funnel) for code in ("xi_start", "xi_queue")])
+        session.add(Sku(code="SKU-UNUSED", title="Unrelated ERP catalog item"))
         session.add(StockItem(sku_code="SKU-1", warehouse="Главный", qty_available=17, qty_reserved=4, price=350))
         session.add(Payment(ref="Existing receipt", entity_ref="synthetic:existing-receivable", amount=75))
 
@@ -2222,6 +2227,9 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     report = json.loads(capsys.readouterr().out)
     assert report["destination"]["financial"]["import_contract"] == "read_only_reference"
     assert {"onec_payments", "onec_stock_prices"}.isdisjoint(report["destination"]["fidelity"])
+    sku_audit = report["destination"]["onec_sku_identity"]
+    assert sku_audit["scope"] == "bitrix_deal_items" and sku_audit["required_active_rows"] == 1
+    assert sku_audit["active_rows"] == 2 and not sku_audit["blocker"]
     assert all(report["destination"]["fidelity"][area]["match"] for area in (
         "bitrix_deals", "bitrix_leads", "bitrix_tasks", "bitrix_calls",
     ))
@@ -2229,6 +2237,14 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
                  "bitrix_timeline_comments", "bitrix_timeline_attachments"):
         assert gaps[area]["source_ref_semantic_match"] and not gaps[area]["blocker"]
+    async with pg_factory.begin() as session:
+        expected_sku = await session.scalar(select(Sku).where(Sku.code == "SKU-1"))
+        session.add(Sku(code="SKU-DUPLICATE", title="Conflicting ERP item", provenance=expected_sku.provenance))
+    await asyncio.to_thread(module._run_cli)
+    sku_conflict = json.loads(capsys.readouterr().out)["destination"]["onec_sku_identity"]
+    assert sku_conflict["blocker"] and sku_conflict["destination_duplicate_identity_groups"] == 1
+    with pytest.raises(ValueError, match="^ONEC_SKU_IDENTITY_CONFLICT$"):
+        await module.load(reviewed_open_scope=True)
     monkeypatch.setenv("IMPORT_RECONCILE_REPORT", str(recovered_blob))
     with pytest.raises(ValueError, match="^BITRIX_POSTGRES_REHEARSAL_STORAGE$"):
         await module.reconcile(reviewed_open_scope=True)
@@ -6902,7 +6918,8 @@ async def _seed_confirmed_onec_crm_directory(session, module, cache):
     await session.flush()
     session.add(CounterpartyAlias(counterparty_id=counterparty.id, source="1c", external_ref="cp-1"))
     catalog = module._prepare_onec_sku_catalog(_load_jsonl_for_test(cache, "onec_sku"))
-    module._upsert_onec_sku_rows(session, catalog, {"by_code": {}}, {})
+    imported_skus = {"active_rows": [entry for entry in catalog["active_rows"] if entry["code"] == "SKU-1"]}
+    module._upsert_onec_sku_rows(session, imported_skus, {"by_code": {}}, {})
 
 
 @pytest.mark.asyncio
