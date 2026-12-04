@@ -2058,6 +2058,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     from sqlalchemy import func, select, text
     from sqlalchemy.exc import DBAPIError
 
+    from core.domain.bitrix_card_contact import BitrixCardContactLink
     from core.domain.models import Counterparty, CounterpartyAlias, Sku, SyncLink, User
     from modules.finance.models import Payment
     from modules.integrations.models import StockItem
@@ -2080,6 +2081,14 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     cache = tmp_path / "cache"
     cache.mkdir()
     _make_cache(cache)
+    _write_jsonl(cache, "bx_contacts", [
+        *_load_jsonl_for_test(cache, "bx_contacts"),
+        {
+            "ID": "21", "NAME": "Second", "LAST_NAME": "Contact", "COMPANY_ID": "0",
+            "PHONE": [{"VALUE": "+375 29 765-43-21"}],
+            "EMAIL": [{"VALUE": "second-contact@example.invalid"}],
+        },
+    ])
     _write_jsonl(cache, "onec_sku", [
         *_load_jsonl_for_test(cache, "onec_sku"),
         {"Ref_Key": "sku-unused", "Code": "SKU-UNUSED", "Description": "Other source item"},
@@ -2087,12 +2096,17 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     lead, = _load_jsonl_for_test(cache, "bx_leads")
     deal = _load_source_deal(cache)
     category, funnel, source_stage = "21", "purchase_import", "C21:QUEUE"
-    _write_jsonl(cache, "bx_leads", [{**lead, "STATUS_SEMANTIC_ID": "P", "OPENED": "N"}])
+    _write_jsonl(cache, "bx_leads", [{
+        **lead, "STATUS_SEMANTIC_ID": "P", "OPENED": "N", "COMPANY_ID": "10", "CONTACT_ID": "20",
+    }])
     open_deal = {
         **deal, "CATEGORY_ID": category, "STAGE_ID": source_stage, "STAGE_SEMANTIC_ID": "P",
         "OPENED": "Y", "DATE_CREATE": "2024-11-02T10:00:00+03:00",
     }
-    _write_jsonl(cache, "bx_deals", [open_deal, {**open_deal, "ID": "31", "TITLE": "Synthetic second deal"}])
+    _write_jsonl(cache, "bx_deals", [
+        open_deal,
+        {**open_deal, "ID": "31", "TITLE": "Synthetic second deal", "CONTACT_ID": "21"},
+    ])
     _write_bitrix_tasks(cache, [
         _bitrix_task_row(ufCrmTask=["D_30", "D_31", "L_40"]),
         _bitrix_task_row(task_id="102", responsibleId="8888", ufCrmTask=["D_99"]),
@@ -2128,16 +2142,32 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     })
     captured_at = "2026-11-30T12:00:00+00:00"
     scope_file = tmp_path / "verified-open.json"
+
+    def pinned_contact(card_id, contact_id, position, primary, *, entity_type=2):
+        return {
+            "entityType": entity_type,
+            "cardId": card_id,
+            "contactId": contact_id,
+            "position": position,
+            "primary": primary,
+            "sourceAvailable": True,
+        }
+
     scope_bytes = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests,
         "source": {"format": 1, "capturedAt": captured_at, "taskDetailsVerified": False,
                    "taskReferences": [{"taskId": 101}], "cards": [
-            {"entityType": 1, "taskIds": [101], "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
-                                         "assignedById": 1, "opened": "N"}},
-            {"entityType": 2, "taskIds": [101], "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
-                                         "categoryId": 21, "assignedById": 1, "opened": "Y"}},
-            {"entityType": 2, "taskIds": [101], "source": {"id": 31, "stageId": source_stage, "stageSemanticId": "P",
-                                         "categoryId": 21, "assignedById": 1, "opened": "Y"}},
+            {"entityType": 1, "taskIds": [101], "contacts": [pinned_contact(40, 20, 0, True, entity_type=1)],
+             "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
+                        "assignedById": 1, "opened": "N", "contactIds": [20]}},
+            {"entityType": 2, "taskIds": [101], "contacts": [
+                 pinned_contact(30, 20, 0, True), pinned_contact(30, 21, 1, False),
+             ], "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
+                            "categoryId": 21, "assignedById": 1, "opened": "Y", "contactIds": [20, 21]}},
+            {"entityType": 2, "taskIds": [101], "contacts": [
+                 pinned_contact(31, 21, 0, True),
+             ], "source": {"id": 31, "stageId": source_stage, "stageSemanticId": "P",
+                            "categoryId": 21, "assignedById": 1, "opened": "Y", "contactIds": [21]}},
         ]},
     }).encode()
     scope_file.write_bytes(scope_bytes)
@@ -2169,12 +2199,21 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         async with pg_factory.begin() as session:
             await session.execute(text(f'COMMENT ON DATABASE "{target.database}" IS \'{marker}\''))
 
-    models = (Lead, Deal, DealItem, DealTask, DealTaskCrmLink, CallLog, DealStageEvent,
+    models = (Lead, Deal, DealItem, DealTask, DealTaskCrmLink, BitrixCardContactLink, CallLog, DealStageEvent,
               CrmTimelineComment, CrmTimelineAttachment)
 
     async def rows_snapshot(session):
         rows = [tuple(await session.scalars(select(model.id).order_by(model.id))) for model in models]
         return tuple(rows)
+
+    async def card_contact_snapshot(session):
+        rows = (await session.scalars(select(BitrixCardContactLink).order_by(
+            BitrixCardContactLink.deal_id.nulls_last(), BitrixCardContactLink.position,
+        ))).all()
+        return tuple(
+            (row.deal_id, row.lead_id, row.crm_contact_id, row.source_contact_id, row.position, row.is_primary)
+            for row in rows
+        )
 
     async def protected_rows(session):
         preserved = [
@@ -2268,8 +2307,16 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         assert saved_lead.owner_id == first_deal.owner_id == second_deal.owner_id == 901
         assert (await session.scalars(select(CallLog))).one().owner_id == 901
         assert first_deal.crm_client_id is not None and first_deal.crm_contact_id is not None
-        assert second_deal.crm_client_id == first_deal.crm_client_id
-        assert second_deal.crm_contact_id == first_deal.crm_contact_id
+        assert saved_lead.crm_client_id == second_deal.crm_client_id == first_deal.crm_client_id
+        assert first_deal.crm_contact_id != second_deal.crm_contact_id
+        assert saved_lead.crm_contact_id == first_deal.crm_contact_id
+        imported_card_contacts = await card_contact_snapshot(session)
+        assert imported_card_contacts == (
+            (first_deal.id, None, first_deal.crm_contact_id, "20", 0, True),
+            (first_deal.id, None, second_deal.crm_contact_id, "21", 1, False),
+            (second_deal.id, None, second_deal.crm_contact_id, "21", 0, True),
+            (None, saved_lead.id, first_deal.crm_contact_id, "20", 0, True),
+        )
         expected_links = [
             ("D_30", first_deal.id, None), ("D_31", second_deal.id, None), ("L_40", None, saved_lead.id),
         ]
@@ -2277,6 +2324,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     await asyncio.to_thread(module._run_cli)
     async with pg_factory() as session:
         assert await rows_snapshot(session) == imported
+        assert await card_contact_snapshot(session) == imported_card_contacts
         assert (await session.execute(task_links)).all() == expected_links
         assert await protected_rows(session) == protected
     assert [path for path in attachment_root.rglob("*") if path.is_file()] == [recovered_blob]
@@ -2303,13 +2351,17 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         "bitrix_deals", "bitrix_leads", "bitrix_tasks", "bitrix_calls",
     ))
     gaps = {gap["area"]: gap for gap in report["gaps"]}
+    assert gaps["bitrix_card_contacts"] == {
+        "area": "bitrix_card_contacts", "status": "verified", "blocker": False,
+        "reviewed_cards": 3, "source_links": 4, "verified_links": 4, "inserted_links": 0,
+        "card_outcomes": {"matched": 3},
+    }
     scope_gap = gaps["bitrix_open_cutover_source"]
     assert scope_gap["blocker"] and scope_gap["status"] == "source_evidence_incomplete"
     scope_report = module.verify_bitrix_open_scope()
     assert scope_gap["cutover_blockers"] == scope_report["cutover_blockers"] == [
         {"reason": "crm_access_policy_unverified", "cardCount": 3},
         {"reason": "task_details_unverified", "taskReferenceCount": 1},
-        {"reason": "crm_card_contacts_unverified", "cardCount": 3},
     ]
     assert scope_gap["task_pagination"] == scope_report["task_pagination"] == {
         "scope": "visible_to_connection", "task_count": 2,
@@ -2318,6 +2370,22 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
                  "bitrix_timeline_comments", "bitrix_timeline_attachments"):
         assert gaps[area]["source_ref_semantic_match"] and not gaps[area]["blocker"]
+    extra_contact_query = select(BitrixCardContactLink).where(
+        BitrixCardContactLink.deal_id == first_deal.id,
+        BitrixCardContactLink.source_contact_id == "21",
+    )
+    async with pg_factory.begin() as session:
+        (await session.scalars(extra_contact_query)).one().position = 2
+    await asyncio.to_thread(module._run_cli)
+    contact_audit = json.loads(capsys.readouterr().out)["destination"]["bitrix_card_contacts"]
+    assert contact_audit["verified_links"] == 2
+    assert contact_audit["card_outcomes"] == {"conflict": 1, "matched": 2}
+    with pytest.raises(ValueError, match="^BITRIX_OPEN_CARD_CONTACT_CONFLICT$"):
+        await module.load(reviewed_open_scope=True)
+    async with pg_factory.begin() as session:
+        existing_contact = (await session.scalars(extra_contact_query)).one()
+        assert existing_contact.position == 2
+        existing_contact.position = 1
     async with pg_factory.begin() as session:
         expected_sku = await session.scalar(select(Sku).where(Sku.code == "SKU-1"))
         session.add(Sku(code="SKU-DUPLICATE", title="Conflicting ERP item", provenance=expected_sku.provenance))

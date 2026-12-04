@@ -78,7 +78,7 @@ import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -1778,6 +1778,105 @@ def _normalized_contact_email(value: object) -> str | None:
     return value or None
 
 
+async def _resolve_crm_directory_contact(
+    session,
+    source_contact: dict | None,
+    client_id: int | None,
+    counterparty_id: int | None,
+    company_counterparties: dict[str, object],
+    contacts_by_client: dict[int, list],
+    *,
+    create_missing: bool,
+) -> tuple[int | None, str, bool]:
+    from sqlalchemy.exc import IntegrityError
+
+    from modules.sales.models import CrmClient, CrmClientContact
+
+    if client_id is None:
+        return None, "client_unresolved", False
+    if source_contact is None:
+        return None, "contact_source_missing", False
+    source_company_id = str(source_contact.get("COMPANY_ID") or "")
+    source_company = company_counterparties.get(source_company_id)
+    if source_company_id not in {"", "0"} and (
+        source_company is None or source_company.id != counterparty_id
+    ):
+        return None, "contact_company_conflict", False
+    raw_full_name = f"{source_contact.get('NAME') or ''} {source_contact.get('LAST_NAME') or ''}"
+    full_name = " ".join(raw_full_name.split())[:255]
+    raw_phone = str(_first_value(source_contact.get("PHONE")) or "").strip()
+    phone = re.sub(r"[\s()\-]", "", raw_phone) or None
+    email = _normalized_contact_email(_first_value(source_contact.get("EMAIL")))
+    if not full_name or not (phone or email):
+        return None, "contact_identity_incomplete", False
+    if (phone and not re.fullmatch(r"\+?[0-9]{3,20}", phone)) or (
+        email and (len(email) > 255 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email))
+    ):
+        return None, "contact_identity_invalid", False
+
+    if create_missing:
+        await session.execute(
+            select(CrmClient.id).where(CrmClient.id == client_id).with_for_update()
+        )
+        contacts_by_client[client_id] = (
+            await session.scalars(
+                select(CrmClientContact).where(CrmClientContact.crm_client_id == client_id)
+            )
+        ).all()
+    candidates = []
+    partial_match = False
+    source_name = _normalized_contact_name(full_name)
+    source_phone = _normalized_contact_phone(phone)
+    for contact in contacts_by_client.get(client_id, []):
+        if _normalized_contact_name(contact.full_name) != source_name:
+            continue
+        phone_matches = bool(source_phone and _normalized_contact_phone(contact.phone) == source_phone)
+        email_matches = bool(email and _normalized_contact_email(contact.email) == email)
+        if not (phone_matches or email_matches):
+            continue
+        if (not source_phone or phone_matches) and (not email or email_matches):
+            candidates.append(contact)
+        else:
+            partial_match = True
+    if len(candidates) > 1:
+        return None, "contact_ambiguous", False
+    if partial_match:
+        return None, "contact_identity_conflict", False
+    if candidates:
+        return candidates[0].id, "matched", False
+    if not create_missing:
+        return None, "contact_unmatched", False
+
+    identity = {"full_name": full_name.casefold(), "phone": phone, "email": email}
+    contact_key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+    contact_data = {"full_name": full_name, "phone": phone, "email": email, "is_primary": False}
+    request_key = "bx-import-" + hashlib.sha256(f"{client_id}:{contact_key}".encode("utf-8")).hexdigest()[:32]
+    contact = CrmClientContact(
+        crm_client_id=client_id,
+        **contact_data,
+        contact_key=contact_key,
+        request_key=request_key,
+        request_hash=hashlib.sha256(json.dumps(contact_data, sort_keys=True).encode("utf-8")).hexdigest(),
+    )
+    try:
+        async with session.begin_nested():
+            session.add(contact)
+            await session.flush()
+    except IntegrityError:
+        existing_contact = await session.scalar(
+            select(CrmClientContact).where(
+                CrmClientContact.crm_client_id == client_id,
+                CrmClientContact.contact_key == contact_key,
+            )
+        )
+        if existing_contact is None:
+            return None, "contact_identity_conflict", False
+        contacts_by_client[client_id].append(existing_contact)
+        return existing_contact.id, "matched", False
+    contacts_by_client[client_id].append(contact)
+    return contact.id, "matched", True
+
+
 async def _resolve_crm_directory_links(
     session,
     deal_rows: list[dict],
@@ -1788,15 +1887,19 @@ async def _resolve_crm_directory_links(
     new_deal_owner_ids: dict[str, int] | None = None,
     create_missing_directory: bool = False,
     admitted_deal_ids: set[str] | None = None,
+    reviewed_contacts: dict[tuple[int, str], list[dict]] | None = None,
+    lead_rows: Sequence[dict] = (),
+    lead_owner_ids: Mapping[str, int] | None = None,
 ) -> dict[str, dict]:
     """Resolve source references to per-owner CRM directory rows.
 
-    Creation is opt-in and restricted to new deals with a validated local owner and
-    an evidenced 1C counterparty. Reconciliation remains read-only.
+    New cards require a validated local owner and an evidenced 1C counterparty.
+    Existing CRM assignments stay authoritative. Reconciliation stays read-only.
     """
     from sqlalchemy.exc import IntegrityError
 
     from core.domain.models import Counterparty
+    from modules.leads.models import Lead
     from modules.sales.models import CrmClient, CrmClientContact, Deal
 
     if create_missing_directory:
@@ -1822,6 +1925,15 @@ async def _resolve_crm_directory_links(
     }
     existing = (await session.execute(select(Deal).where(Deal.number.in_(numbers)))).scalars().all() if numbers else []
     deals_by_number = {row.number: row for row in existing}
+    reviewed_contacts = reviewed_contacts or {}
+    scoped_leads = [row for row in lead_rows if (1, str(row["ID"])) in reviewed_contacts]
+    leads_by_marker = {}
+    for markers in _chunks([f"{LEAD_IMPORT_MARKER}{row['ID']}" for row in scoped_leads], n=500):
+        persisted = await session.scalars(select(Lead).where(Lead.message.in_(markers)))
+        for lead in persisted:
+            if lead.message in leads_by_marker:
+                raise ValueError("BITRIX_LEAD_CONFLICT")
+            leads_by_marker[lead.message] = lead
     clients = (await session.execute(select(CrmClient))).scalars().all()
     contacts = (await session.execute(select(CrmClientContact))).scalars().all()
     clients_by_owner: dict[int, list] = {}
@@ -1833,22 +1945,36 @@ async def _resolve_crm_directory_links(
         contacts_by_client.setdefault(row.crm_client_id, []).append(row)
 
     resolved: dict[str, dict] = {}
-    for source_deal in deal_rows:
-        source_id = str(source_deal.get("ID") or "")
-        if not _is_admitted_bitrix_deal(source_id, str(source_deal.get("CATEGORY_ID") or "0"), admitted_deal_ids):
+    source_cards = [(2, row) for row in deal_rows] + [(1, row) for row in scoped_leads]
+    for entity_type, source in source_cards:
+        source_id = str(source.get("ID") or "")
+        is_deal = entity_type == 2
+        if is_deal and not _is_admitted_bitrix_deal(
+            source_id, str(source.get("CATEGORY_ID") or "0"), admitted_deal_ids,
+        ):
             continue
-        number = f"BX-{source_id}"
-        deal = deals_by_number.get(number)
-        company_id = str(source_deal.get("COMPANY_ID") or "")
+        identity = f"BX-{source_id}" if is_deal else f"{LEAD_IMPORT_MARKER}{source_id}"
+        card = deals_by_number.get(identity) if is_deal else leads_by_marker.get(identity)
+        source_links = reviewed_contacts.get((entity_type, source_id))
+        if not is_deal and not source_links:
+            resolved[identity] = {
+                "entity_type": entity_type, "deal": card,
+                "reviewed_contacts": [], "card_contact_status": "resolved",
+                "source_contact_count": 0,
+            }
+            continue
+        company_id = str(source.get("COMPANY_ID") or "")
         counterparty = company_counterparties.get(company_id)
+        mapped_owners = new_deal_owner_ids if is_deal else lead_owner_ids
         owner_id = (
-            deal.owner_id
-            if deal is not None
-            else (new_deal_owner_ids or {}).get(source_id)
+            card.owner_id if card is not None else (mapped_owners or {}).get(source_id)
         )
         owner_status = "matched" if owner_id is not None else "owner_unmapped"
         client_created = False
         contact_created = False
+        assignment_clear = card is None or (
+            bool(source_links) and card.crm_client_id is None and card.crm_contact_id is None
+        )
         if counterparty is None:
             client_status = company_match_status.get(company_id, "missing_company_reference")
             client_status = f"counterparty_{client_status}"
@@ -1900,7 +2026,7 @@ async def _resolve_crm_directory_links(
                 elif not canonical_name:
                     client_status = "client_identity_incomplete"
                     expected_client_id = None
-                elif create_missing_directory and deal is None:
+                elif create_missing_directory and assignment_clear:
                     client_identity = f"{owner_id}:{counterparty.id}"
                     request_key = "bx-import-" + hashlib.sha256(
                         client_identity.encode("utf-8")
@@ -1943,160 +2069,80 @@ async def _resolve_crm_directory_links(
         expected_contact_id = None
         contact_status = "no_contact_reference"
         existing_contact_pair_status = "none"
-        if deal is not None and deal.crm_contact_id is not None:
-            existing_contact = contacts_by_id.get(deal.crm_contact_id)
+        if card is not None and card.crm_contact_id is not None:
+            existing_contact = contacts_by_id.get(card.crm_contact_id)
             if existing_contact is None:
                 existing_contact_pair_status = "existing_contact_missing"
-            elif deal.crm_client_id is None:
+            elif card.crm_client_id is None:
                 if expected_client_id != existing_contact.crm_client_id:
                     existing_contact_pair_status = "existing_contact_client_mismatch"
-            elif deal.crm_client_id != existing_contact.crm_client_id:
+            elif card.crm_client_id != existing_contact.crm_client_id:
                 existing_contact_pair_status = "existing_contact_client_mismatch"
+
+        primary_link = next((link for link in source_links or () if link["primary"]), None)
+        source_contact_id = str(source.get("CONTACT_ID") or "") if source_links is None else (
+            str(primary_link["contactId"]) if primary_link is not None and primary_link["sourceAvailable"] else ""
+        )
+        can_create_contact = create_missing_directory and (
+            assignment_clear or (
+                source_links is not None and existing_contact_pair_status == "none"
+                and card.crm_client_id == expected_client_id and card.crm_contact_id is None
+            )
+        )
+        if source_contact_id:
+            expected_contact_id, contact_status, contact_created = await _resolve_crm_directory_contact(
+                session,
+                contacts_by_source_id.get(source_contact_id),
+                expected_client_id,
+                counterparty.id if counterparty is not None else None,
+                company_counterparties,
+                contacts_by_client,
+                create_missing=can_create_contact,
+            )
+
         if existing_contact_pair_status != "none":
             contact_status = existing_contact_pair_status
-
-        source_contact_id = str(source_deal.get("CONTACT_ID") or "")
-        source_contact = contacts_by_source_id.get(source_contact_id)
-        if source_contact_id and expected_client_id is not None:
-            if source_contact is None:
-                contact_status = "contact_source_missing"
+        resolved_contacts = None
+        card_contact_status = "unreviewed"
+        if source_links == []:
+            resolved_contacts, card_contact_status = [], "resolved"
+        elif source_links:
+            if not all(link["sourceAvailable"] for link in source_links):
+                card_contact_status = "contact_source_missing"
+            elif card is not None and (
+                existing_contact_pair_status != "none"
+                or card.crm_client_id not in (None, expected_client_id)
+                or (primary_link is not None and card.crm_contact_id not in (None, expected_contact_id))
+            ):
+                card_contact_status = "existing_assignment_conflict"
             else:
-                source_contact_company_id = str(source_contact.get("COMPANY_ID") or "")
-                source_contact_company = company_counterparties.get(source_contact_company_id)
-                if source_contact_company_id and (
-                    source_contact_company is None
-                    or source_contact_company.id != counterparty.id
-                ):
-                    contact_status = "contact_company_conflict"
-                else:
-                    raw_full_name = (
-                        f"{source_contact.get('NAME') or ''} "
-                        f"{source_contact.get('LAST_NAME') or ''}"
-                    )
-                    full_name = " ".join(raw_full_name.split())[:255]
-                    raw_phone = str(_first_value(source_contact.get("PHONE")) or "").strip()
-                    phone = re.sub(r"[\s()\-]", "", raw_phone) or None
-                    raw_email = str(_first_value(source_contact.get("EMAIL")) or "").strip()
-                    email = raw_email.casefold() or None
-                    if not full_name or not (phone or email):
-                        contact_status = "contact_identity_incomplete"
-                    elif (
-                        phone and not re.fullmatch(r"\+?[0-9]{3,20}", phone)
-                    ) or (
-                        email and (
-                            len(email) > 255
-                            or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)
-                        )
-                    ):
-                        contact_status = "contact_identity_invalid"
+                resolved_contacts = []
+                card_contact_status = "resolved"
+                for link in source_links:
+                    contact_source_id = str(link["contactId"])
+                    if link["primary"]:
+                        contact_id, status = expected_contact_id, contact_status
                     else:
-                        if create_missing_directory and deal is None:
-                            await session.execute(
-                                select(CrmClient.id)
-                                .where(CrmClient.id == expected_client_id)
-                                .with_for_update()
-                            )
-                            contacts_by_client[expected_client_id] = (
-                                await session.execute(
-                                    select(CrmClientContact).where(
-                                        CrmClientContact.crm_client_id == expected_client_id
-                                    )
-                                )
-                            ).scalars().all()
-                        candidates = []
-                        partial_candidates = []
-                        normalized_source_name = _normalized_contact_name(full_name)
-                        for directory_contact in contacts_by_client.get(expected_client_id, []):
-                            if _normalized_contact_name(directory_contact.full_name) != normalized_source_name:
-                                continue
-                            directory_phone = _normalized_contact_phone(directory_contact.phone)
-                            directory_email = _normalized_contact_email(directory_contact.email)
-                            source_phone = _normalized_contact_phone(phone)
-                            phone_match = bool(source_phone and directory_phone == source_phone)
-                            email_match = bool(email and directory_email == email)
-                            if not (phone_match or email_match):
-                                continue
-                            all_supplied_channels_match = (
-                                (not source_phone or directory_phone == source_phone)
-                                and (not email or directory_email == email)
-                            )
-                            if all_supplied_channels_match:
-                                candidates.append(directory_contact)
-                            else:
-                                partial_candidates.append(directory_contact)
-                        if len(candidates) > 1:
-                            contact_status = "contact_ambiguous"
-                        elif partial_candidates:
-                            contact_status = "contact_identity_conflict"
-                        elif not candidates:
-                            if create_missing_directory and deal is None:
-                                identity = {
-                                    "full_name": full_name.casefold(),
-                                    "phone": phone.casefold() if phone else None,
-                                    "email": email,
-                                }
-                                contact_key = hashlib.sha256(
-                                    json.dumps(identity, sort_keys=True).encode("utf-8")
-                                ).hexdigest()
-                                contact_data = {
-                                    "full_name": full_name,
-                                    "phone": phone,
-                                    "email": email,
-                                    "is_primary": False,
-                                }
-                                request_key = "bx-import-" + hashlib.sha256(
-                                    f"{expected_client_id}:{contact_key}".encode("utf-8")
-                                ).hexdigest()[:32]
-                                directory_contact = CrmClientContact(
-                                    crm_client_id=expected_client_id,
-                                    **contact_data,
-                                    contact_key=contact_key,
-                                    request_key=request_key,
-                                    request_hash=hashlib.sha256(
-                                        json.dumps(
-                                            contact_data, sort_keys=True
-                                        ).encode("utf-8")
-                                    ).hexdigest(),
-                                )
-                                try:
-                                    async with session.begin_nested():
-                                        session.add(directory_contact)
-                                        await session.flush()
-                                except IntegrityError:
-                                    existing_contact = await session.scalar(
-                                        select(CrmClientContact).where(
-                                            CrmClientContact.crm_client_id == expected_client_id,
-                                            CrmClientContact.contact_key == contact_key,
-                                        )
-                                    )
-                                    if existing_contact is None:
-                                        contact_status = "contact_identity_conflict"
-                                    else:
-                                        expected_contact_id = existing_contact.id
-                                        contact_status = "matched"
-                                        contacts_by_client.setdefault(
-                                            expected_client_id, []
-                                        ).append(existing_contact)
-                                else:
-                                    expected_contact_id = directory_contact.id
-                                    contact_status = "matched"
-                                    contact_created = True
-                                    contacts_by_client.setdefault(
-                                        expected_client_id, []
-                                    ).append(directory_contact)
-                            else:
-                                contact_status = "contact_unmatched"
-                        else:
-                            contact_status = "matched"
-                            expected_contact_id = candidates[0].id
-        elif source_contact_id:
-            contact_status = "client_unresolved"
-
-        if existing_contact_pair_status != "none":
-            contact_status = existing_contact_pair_status
-        resolved[number] = {
+                        contact_id, status, created = await _resolve_crm_directory_contact(
+                            session, contacts_by_source_id.get(contact_source_id), expected_client_id,
+                            counterparty.id if counterparty is not None else None,
+                            company_counterparties, contacts_by_client,
+                            create_missing=can_create_contact or (
+                                create_missing_directory and card is not None
+                                and card.crm_client_id == expected_client_id
+                            ),
+                        )
+                        contact_created += created
+                    if contact_id is None:
+                        resolved_contacts, card_contact_status = None, status
+                        break
+                    resolved_contacts.append((contact_source_id, contact_id, link["position"], link["primary"]))
+                if resolved_contacts is not None and len({row[1] for row in resolved_contacts}) != len(resolved_contacts):
+                    resolved_contacts, card_contact_status = None, "duplicate_destination_contact"
+        resolved[identity] = {
             "source_id": source_id,
-            "deal": deal,
+            "entity_type": entity_type,
+            "deal": card,
             "expected_owner_id": owner_id,
             "owner_status": owner_status,
             "expected_client_id": expected_client_id,
@@ -2104,8 +2150,11 @@ async def _resolve_crm_directory_links(
             "client_status": client_status,
             "contact_status": contact_status,
             "client_created": client_created,
-            "contact_created": contact_created,
+            "contacts_created": contact_created,
             "existing_contact_pair_status": existing_contact_pair_status,
+            "reviewed_contacts": resolved_contacts,
+            "card_contact_status": card_contact_status,
+            "source_contact_count": len(source_links or ()),
         }
     return resolved
 
@@ -2117,7 +2166,8 @@ def _crm_directory_link_summary(resolved: dict[str, dict]) -> dict:
     contact_statuses: Counter = Counter()
     client_linked = contact_linked = client_conflicts = contact_conflicts = pair_conflicts = 0
     pair_statuses: Counter = Counter()
-    for row in resolved.values():
+    deals = [row for row in resolved.values() if row["entity_type"] == 2]
+    for row in deals:
         owner_statuses[row["owner_status"]] += 1
         client_statuses[row["client_status"]] += 1
         contact_statuses[row["contact_status"]] += 1
@@ -2152,7 +2202,7 @@ def _crm_directory_link_summary(resolved: dict[str, dict]) -> dict:
             else:
                 contact_conflicts += 1
     return {
-        "source_deals": len(resolved),
+        "source_deals": len(deals),
         "owner_outcomes": dict(sorted(owner_statuses.items())),
         "client_links_verified": client_linked,
         "contact_links_verified": contact_linked,
@@ -2162,6 +2212,45 @@ def _crm_directory_link_summary(resolved: dict[str, dict]) -> dict:
         "existing_contact_pair_outcomes": dict(sorted(pair_statuses.items())),
         "client_outcomes": dict(sorted(client_statuses.items())),
         "contact_outcomes": dict(sorted(contact_statuses.items())),
+    }
+
+
+async def _check_bitrix_card_contacts(session, directory_links: dict[str, dict], *, write: bool) -> dict:
+    from scripts.bitrix_card_contact_store import reconcile_card_contact_links
+
+    counts: Counter = Counter()
+    expected: dict[tuple[int, int], list[tuple[str, int, int, bool]]] = {}
+    source_count = 0
+    for link in directory_links.values():
+        status = link["card_contact_status"]
+        if status == "unreviewed":
+            continue
+        source_count += link["source_contact_count"]
+        if status != "resolved":
+            counts[status] += 1
+            continue
+        card = link["deal"]
+        if card is None:
+            counts["card_missing"] += 1
+            continue
+        contacts = link["reviewed_contacts"]
+        if contacts and (
+            card.crm_client_id != link["expected_client_id"]
+            or card.crm_contact_id != link["expected_contact_id"]
+        ):
+            counts["existing_assignment_conflict"] += 1
+            continue
+        expected[(link["entity_type"], card.id)] = contacts
+    outcomes = await reconcile_card_contact_links(session, expected, write=write)
+    if write and "conflict" in outcomes.values():
+        raise ValueError("BITRIX_OPEN_CARD_CONTACT_CONFLICT")
+    counts.update(outcomes.values())
+    return {
+        "reviewed_cards": sum(counts.values()),
+        "source_links": source_count,
+        "verified_links": sum(len(expected[key]) for key, status in outcomes.items() if status == "matched"),
+        "inserted_links": sum(len(expected[key]) for key, status in outcomes.items() if status == "inserted"),
+        "card_outcomes": dict(sorted(counts.items())),
     }
 
 
@@ -3687,7 +3776,7 @@ def _verify_bitrix_open_scope(
     *,
     for_load: bool = False,
     scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
-) -> tuple[dict, set[tuple[str, str]] | None, set[str]]:
+) -> tuple[dict, set[tuple[str, str]] | None, set[str], dict[tuple[int, str], list[dict]]]:
     from scripts.bitrix_open_cutover import (
         bitrix_open_cutover_blockers,
         reviewed_card_contact_links,
@@ -3728,7 +3817,7 @@ def _verify_bitrix_open_scope(
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
 
     expected = {}
-    primary_contacts_by_deal: dict[str, str | None] = {}
+    reviewed_contacts: dict[tuple[int, str], list[dict]] = {}
     known_task_links = None
     explicit_task_bindings: set[str] = set()
     for card in capture["cards"]:
@@ -3747,10 +3836,8 @@ def _verify_bitrix_open_scope(
             contacts = reviewed_card_contact_links(card)
         except (KeyError, TypeError, ValueError):
             raise ValueError("BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH") from None
-        if key[0] == 2 and contacts is not None:
-            primary_contacts_by_deal[key[1]] = next(
-                (str(link["contactId"]) for link in contacts if link["primary"]), None,
-            )
+        if contacts is not None:
+            reviewed_contacts[key] = contacts
         if "taskIds" in card:
             task_ids = card["taskIds"]
             if not isinstance(task_ids, list) or any(type(task_id) is not int or task_id <= 0 for task_id in task_ids):
@@ -3768,12 +3855,14 @@ def _verify_bitrix_open_scope(
     counts = {name: len(card_rows[name]) for name in _BITRIX_OPEN_CARD_GROUPS}
     if expected:
         raise ValueError("BITRIX_OPEN_SCOPE_CARDS_MISMATCH")
-    for row in card_rows["bx_deals"]:
-        deal_id = str(row["ID"])
-        cached_primary = str(row.get("CONTACT_ID") or "")
-        if (deal_id in primary_contacts_by_deal and cached_primary not in {"", "0"}
-                and cached_primary != primary_contacts_by_deal[deal_id]):
-            raise ValueError("BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH")
+    for entity_type, group in ((1, "bx_leads"), (2, "bx_deals")):
+        for row in card_rows[group]:
+            links = reviewed_contacts.get((entity_type, str(row["ID"])))
+            cached_primary = str(row.get("CONTACT_ID") or "")
+            if links is not None and cached_primary not in {"", "0"}:
+                primary = next((str(link["contactId"]) for link in links if link["primary"]), None)
+                if cached_primary != primary:
+                    raise ValueError("BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH")
     if for_load and any(
         LEAD_STATUS_MAP.get(row["STATUS_ID"]) not in {"new", "qualified", "routed"}
         for row in card_rows["bx_leads"]
@@ -3807,7 +3896,7 @@ def _verify_bitrix_open_scope(
                     "reason": "captured_tasks_missing_from_export", "taskCount": missing_task_count,
                 })
         report["task_pagination"] = pagination
-    return report, known_task_links, explicit_task_bindings
+    return report, known_task_links, explicit_task_bindings, reviewed_contacts
 
 
 def _read_bitrix_open_scope(
@@ -3817,7 +3906,7 @@ def _read_bitrix_open_scope(
     if snapshot is None:
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
     rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-    report, _, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
+    report, _, _, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
     return report, rows
 
 
@@ -5253,8 +5342,9 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
     raw_deal_source_rows = read_cache("bx_deals")
     known_task_links = None
     explicit_task_bindings: set[str] = set()
+    reviewed_contacts = None
     if reviewed_open_scope:
-        _, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
+        _, known_task_links, explicit_task_bindings, reviewed_contacts = _verify_bitrix_open_scope(
             cache_snapshot, {"bx_leads": lead_source_rows, "bx_deals": raw_deal_source_rows},
             for_load=True,
         )
@@ -5265,6 +5355,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         and cache_snapshot.cache_format == _PRIVATE_CACHE_V2_FORMAT
     )
     # Register procurement metadata for isolated SQLite loads.
+    import core.domain.bitrix_card_contact  # noqa: F401
     import modules.procurement.receipt_documents  # noqa: F401
     from core.domain.models import Contact, Counterparty, CounterpartyAlias
     from modules.finance.models import Payment
@@ -5275,7 +5366,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
     users = {u["ID"]: f"{u.get('NAME', '')} {u.get('LAST_NAME', '')}".strip()
              for u in user_source_rows}
     companies = {c["ID"]: c for c in read_cache("bx_companies")}
-    contacts_bx = {c["ID"]: c for c in read_cache("bx_contacts")}
+    contacts_bx = {str(c["ID"]): c for c in read_cache("bx_contacts")}
     deal_source_rows, duplicate_source_deals, conflicting_source_deals, missing_deal_ids = (
         _deduplicate_source_deals(raw_deal_source_rows)
     )
@@ -5812,6 +5903,13 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
             new_deal_owner_ids=new_deal_owner_ids,
             create_missing_directory=True,
             admitted_deal_ids=admitted_deal_ids,
+            reviewed_contacts=reviewed_contacts,
+            lead_rows=lead_source_rows,
+            lead_owner_ids={
+                str(row["ID"]): reviewed_employees[str(row["ASSIGNED_BY_ID"])]
+                for row in lead_source_rows
+                if reviewed_employees is not None and str(row.get("ASSIGNED_BY_ID")) in reviewed_employees
+            },
         )
         skipped_categories: dict[str, int] = {}
         for d in deal_source_rows:
@@ -5870,7 +5968,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                 stage_entered_at = prepared_bitrix_stage_history["current_stage_entered_at"].get(
                     str(d["ID"]), created,
                 )
-            s.add(Deal(
+            new_deal = Deal(
                 number=number, title=(d.get("TITLE") or number)[:255],
                 counterparty=cp_name[:255] or "Не указан",
                 amount=_dec(d.get("OPPORTUNITY")), stage=stage, funnel=funnel,
@@ -5883,17 +5981,12 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                 created_at=created,
                 stage_changed_at=(closed if terminal and closed else stage_entered_at),
                 lost_comment=lost_comment,
-            ))
+            )
+            s.add(new_deal)
+            link["deal"] = new_deal
             stats["deal"] += 1
             stats["crm_client_links"] += int(expected_client_id is not None)
             stats["crm_contact_links"] += int(expected_contact_id is not None)
-            stats["crm_clients_created"] = stats.get("crm_clients_created", 0) + int(
-                link["client_created"]
-            )
-            stats["crm_client_contacts_created"] = (
-                stats.get("crm_client_contacts_created", 0)
-                + int(link["contact_created"])
-            )
             if link["client_status"] in {"client_ambiguous", "client_identity_conflict"}:
                 stats["crm_directory_ambiguous"] += 1
             elif link["client_status"] != "matched":
@@ -5905,13 +5998,39 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         )
         for ld in lead_source_rows:
             ext = f"{LEAD_IMPORT_MARKER}{ld['ID']}"
+            link = directory_links.get(ext)
+            assign_links = link is not None and link["card_contact_status"] == "resolved" and link["reviewed_contacts"]
             if ext in existing_leads:
+                if assign_links:
+                    lead = link["deal"]
+                    if lead.crm_client_id is None:
+                        lead.crm_client_id = link["expected_client_id"]
+                        stats["crm_client_links"] += 1
+                    if lead.crm_contact_id is None and link["expected_contact_id"] is not None:
+                        lead.crm_contact_id = link["expected_contact_id"]
+                        stats["crm_contact_links"] += 1
                 continue
-            s.add(Lead(**_bitrix_lead_values(
+            lead = Lead(**_bitrix_lead_values(
                 ld, users, _dt_or_nov1(ld.get("DATE_CREATE")), employee_by_portal=reviewed_employees,
-            )))
+            ))
+            s.add(lead)
+            if link is not None:
+                link["deal"] = lead
+            if assign_links:
+                lead.crm_client_id = link["expected_client_id"]
+                lead.crm_contact_id = link["expected_contact_id"]
+                stats["crm_client_links"] += 1
+                stats["crm_contact_links"] += int(lead.crm_contact_id is not None)
             existing_leads.add(ext)
             stats["lead"] += 1
+
+        if reviewed_contacts is not None:
+            await s.flush()
+            stats["bitrix_card_contacts"] = await _check_bitrix_card_contacts(s, directory_links, write=True)
+        stats["crm_clients_created"] = sum(link.get("client_created", False) for link in directory_links.values())
+        stats["crm_client_contacts_created"] = sum(
+            link.get("contacts_created", 0) for link in directory_links.values()
+        )
 
         # --- задачи Bitrix: source ID и упорядоченные CRM bindings ---
         if prepared_bitrix_tasks is not None:
@@ -6148,6 +6267,7 @@ async def _destination_reconciliation(
     reviewed_open_scope: bool = False,
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
     known_task_links: set[tuple[str, str]] | None = None,
+    reviewed_contacts: dict[tuple[int, str], list[dict]] | None = None,
     postgres_target: URL | None = None,
     attachment_root: Path | None = None,
 ) -> dict:
@@ -6951,10 +7071,18 @@ async def _destination_reconciliation(
             company_counterparties,
             company_match_status,
             admitted_deal_ids=admitted_deal_ids,
+            reviewed_contacts=reviewed_contacts,
+            lead_rows=_load_jsonl("bx_leads", cache_snapshot) if reviewed_contacts else (),
         )
         crm_directory_summary = _crm_directory_link_summary(crm_directory_links)
+        card_contact_audit = (
+            await _check_bitrix_card_contacts(session, crm_directory_links, write=False)
+            if reviewed_contacts is not None else None
+        )
         if detail_rows is not None:
             for number, outcome in sorted(crm_directory_links.items()):
+                if outcome["entity_type"] != 2:
+                    continue
                 deal = outcome["deal"]
                 expected_client_id = outcome["expected_client_id"]
                 expected_contact_id = outcome["expected_contact_id"]
@@ -7269,6 +7397,7 @@ async def _destination_reconciliation(
         "fidelity": fidelity,
         "alias_audit": alias_audit,
         "crm_directory_links": crm_directory_summary,
+        "bitrix_card_contacts": card_contact_audit,
         "fidelity_note": (
             "Fidelity compares transformed semantic rows; source broken links remain under "
             "source.links and are not treated as destination fidelity."
@@ -7331,9 +7460,10 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     known_task_links = None
     explicit_task_bindings: set[str] = set()
     open_scope_report = None
+    reviewed_contacts = None
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-        open_scope_report, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
+        open_scope_report, known_task_links, explicit_task_bindings, reviewed_contacts = _verify_bitrix_open_scope(
             cache_snapshot, source_cards, for_load=True,
         )
         reviewed_routes = _require_reviewed_deal_routes(
@@ -7408,6 +7538,8 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     bitrix_task_expected_semantics = source_report.pop(
         "_bitrix_task_expected_semantics", None
     )
+    import core.domain.bitrix_card_contact  # noqa: F401
+
     db = _isolated_database() if postgres_target is None else _isolated_database(postgres_target)
     if db.is_sqlite:
         await db.connect()
@@ -7433,6 +7565,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             reviewed_open_scope=reviewed_open_scope,
             reviewed_routes=reviewed_routes,
             known_task_links=known_task_links,
+            reviewed_contacts=reviewed_contacts,
             postgres_target=postgres_target,
             attachment_root=attachment_root,
         )
@@ -7938,6 +8071,15 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             "reason": "Source CRM access, tasks and linked directory for the reviewed open-card capture",
             **open_scope_report,
         })
+        contact_audit = destination_report["bitrix_card_contacts"]
+        scope_card_count = sum(open_scope_report["open_card_counts"].values())
+        contact_blocked = scope_card_count != contact_audit["card_outcomes"].get("matched", 0)
+        report["gaps"].append({
+            "area": "bitrix_card_contacts",
+            "status": "needs_review" if contact_blocked else "verified",
+            "blocker": contact_blocked,
+            **contact_audit,
+        })
     if destination_report["counts"]["deal_counterparty_ambiguous_names"]:
         report["gaps"].append({
             "area": "deal_counterparty_identity",
@@ -8042,6 +8184,7 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         "BITRIX_OPEN_SCOPE_STALE", "BITRIX_OPEN_SCOPE_CACHE_MISMATCH", "BITRIX_OPEN_SCOPE_CARDS_MISMATCH",
         "BITRIX_OPEN_SCOPE_DESTINATION_STAGE", "BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH",
         "BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE", "BITRIX_OPEN_SCOPE_CONTACT_LINKS_MISMATCH",
+        "BITRIX_OPEN_CARD_CONTACT_CONFLICT",
         "BITRIX_OPEN_SCOPE_PREVIOUS_CACHE_REQUIRED", "BITRIX_OPEN_SCOPE_CAPTURE_ORDER",
         "BITRIX_OPEN_OWNER_UNRESOLVED", "BITRIX_OPEN_OWNER_CONFLICT", "BITRIX_OPEN_SKU_UNRESOLVED",
         "BITRIX_OPEN_COUNTERPARTY_UNRESOLVED", "BITRIX_TASK_CONFLICT",
