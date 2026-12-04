@@ -61,7 +61,8 @@ from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa
 
 
 def _quarter_source(unp, *, historical_vat=False, historical_cash=False, historical_cash_refund=False,
-                    historical_vat_return=False, historical_input_vat_purchase=False):
+                    historical_vat_return=False, historical_input_vat_purchase=False,
+                    historical_supplier_payment=False):
     deb = {"account": "41", "accountRef": "source-inventory", "dimensions": []}
     cr = {"account": "90.04.1", "accountRef": "source-cost", "dimensions": []}
     for row in (deb, cr):
@@ -115,16 +116,23 @@ def _quarter_source(unp, *, historical_vat=False, historical_cash=False, histori
         for item in turnover:
             if item[0] == "2026-08":
                 item[3] -= 100
-    if historical_cash or historical_cash_refund:
+    if historical_cash or historical_cash_refund or historical_supplier_payment:
         dims = [[str(uuid4()), label, str(uuid4())] for label in (BANK_DIMENSION, ARTICLE_DIMENSION)]
         bank = {**deb, "account": "51", "accountRef": "source-bank", "dimensions": dims}
         customer = {**cr, "account": "62.01", "accountRef": "source-customer"}
         for side in (bank, customer):
             accounts[side["accountRef"]] = {"Ref_Key": side["accountRef"], "Code": side["account"], "OffBalance": False}
-        if historical_cash_refund:
+        if historical_cash_refund or historical_supplier_payment:
+            if historical_supplier_payment:
+                other = {**cr, "account": "76.09", "accountRef": "source-supplier-settlement"}
+                accounts[other["accountRef"]] = {
+                    "Ref_Key": other["accountRef"], "Code": other["account"], "OffBalance": False,
+                }
+            else:
+                other = customer
             ledger.append({"recorderType": "Document_СписаниеБезналичныхДенежныхСредств", "recorder": str(uuid4()),
                            "line": 1, "period": "2026-08-26T00:00:00", "bynCents": 100,
-                           "sides": {"Dr": customer, "Cr": bank}})
+                           "sides": {"Dr": other, "Cr": bank}})
             positions.append({**positions[0], "accountCode": "51", "accountRef": "source-bank",
                               "amountBynCents": 100, "dimensions": dims})
             positions[1]["amountBynCents"] -= 100
@@ -210,7 +218,7 @@ def _purchase_vat_register(purchase_posting, deduction_posting, input_vat_accoun
     }
 
 
-def _cash_register(posting, *, customer_refund=False):
+def _cash_register(posting, *, customer_refund=False, supplier_payment=False):
     org_ref = str(uuid4())
     bank_side, bank_leg = next((name, side) for name, side in posting["sides"].items()
                                if side is not None and side["account"] == "51")
@@ -221,13 +229,14 @@ def _cash_register(posting, *, customer_refund=False):
     row.update(account="51", otherAccount=other_leg["account"], bankAccountRef=bank_ref, cashArticleRef=article_ref,
                currencyRef=None, foreignAmount="0", side=bank_side, **{"class": "bank_external_candidate"})
     zero = dict.fromkeys(ACCOUNTS, 0)
-    if customer_refund:
+    if customer_refund or supplier_payment:
         opening_by_month = {"2026-07": 100, "2026-08": 100, "2026-09": 0}
         closing_by_month = {"2026-07": 100, "2026-08": 0, "2026-09": 0}
         opening_groups = [{"account": "51", "bankAccountRef": bank_ref, "currencyRef": None,
                            "bynCents": 100, "foreignAmount": "0"}]
+        operation = "ОплатаПоставщику" if supplier_payment else "ВозвратОплатыКлиенту"
         documents = [{"type": posting["recorderType"], "ref": posting["recorder"], "org": org_ref,
-                      "posted": True, "bankPosted": True, "operation": "ВозвратОплатыКлиенту",
+                      "posted": True, "bankPosted": True, "operation": operation,
                       "bank": bank_ref, "date": posting["period"][:10]}]
         linked_line_keys = [[posting["recorderType"], posting["recorder"], posting["line"], bank_side]]
         movement_kind = ""
@@ -242,8 +251,10 @@ def _cash_register(posting, *, customer_refund=False):
             "openingCents": {**zero, "51": opening_by_month[month]},
             "closingCents": {**zero, "51": closing_by_month[month]},
             "accounts": {code: {
-                "creditCents": 100 if customer_refund and (month, code) == ("2026-08", "51") else 0,
-                "debitCents": 100 if not customer_refund and (month, code) == ("2026-07", "51") else 0,
+                "creditCents": 100 if (customer_refund or supplier_payment)
+                and (month, code) == ("2026-08", "51") else 0,
+                "debitCents": 100 if not (customer_refund or supplier_payment)
+                and (month, code) == ("2026-07", "51") else 0,
             } for code in ACCOUNTS},
         } for month in ("2026-07", "2026-08", "2026-09")
     }
@@ -254,7 +265,8 @@ def _cash_register(posting, *, customer_refund=False):
             "format": 1,
             "bankCrosswalk": [{"ref": bank_ref, "owner": org_ref, "currency": str(uuid4()), "ledgerCurrencyRefs": [],
                               "cardLedgerCode": "51", "sourceBookCode": "51", "comparison": "exact_source_ledger_account"}],
-            "articles": [{"ref": article_ref, "name": "Заказ клиента", "folder": False, "deleted": False,
+            "articles": [{"ref": article_ref, "name": "Расчёты с поставщиками" if supplier_payment else "Заказ клиента",
+                          "folder": False, "deleted": False,
                           "movementKind": movement_kind}],
         },
         "primary": {"format": 1, "documents": documents, "linkedLineKeys": linked_line_keys},
@@ -672,7 +684,8 @@ async def test_cutover_stock_scope_preserves_native_lot_cost_and_issue_replay(pg
 
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
                                    "historical-input-vat-purchase",
-                                   "bank-cashflow", "historical-customer-refund", "historical-fx", "department-map"))
+                                   "bank-cashflow", "historical-customer-refund", "historical-supplier-payment",
+                                   "historical-fx", "department-map"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
@@ -704,6 +717,12 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 category="liability", cash=False, currency_tracking=False, quantity_tracking=False,
                 required_dimensions=[], normative_ref="Fixture",
             ))
+        if case == "historical-supplier-payment":
+            session.add(Account(
+                organization_id=org_id, code="76.09", valid_from=start, title="Supplier settlements",
+                category="asset", cash=False, currency_tracking=False, quantity_tracking=False,
+                required_dimensions=[], normative_ref="Fixture",
+            ))
         if case == "historical-fx":
             session.add(Currency(code="USD", title="Fixture USD"))
             session.add(Account(
@@ -716,7 +735,8 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                               historical_vat_return=case == "historical-vat-return",
                               historical_input_vat_purchase=case == "historical-input-vat-purchase",
                               historical_cash=case == "bank-cashflow",
-                              historical_cash_refund=case == "historical-customer-refund")
+                              historical_cash_refund=case == "historical-customer-refund",
+                              historical_supplier_payment=case == "historical-supplier-payment")
     if case == "historical-input-vat-purchase":
         book = package["book"]["source"]
         normalized_side = book["ledger"][0]["sides"]["Dr"]
@@ -878,6 +898,10 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 Entry.organization_id == org_id,
             )) == entries_before
             assert await session.scalar(text("SELECT count(*) FROM finance.bank_transaction")) == bank_transactions_before
+    if case == "historical-supplier-payment":
+        cash = _cash_register(package["book"]["source"]["ledger"][-1], supplier_payment=True)
+        async with factory() as session:
+            bank_transactions_before = await session.scalar(text("SELECT count(*) FROM finance.bank_transaction"))
 
     async with factory.begin() as session:
         closed = await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest, historical_cash=cash)
@@ -988,6 +1012,18 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 detail["cents"], detail["evidence"], detail["source_operation"]) == (
             "2026-08-26", "51", "62.01", "Cr", 100, "source_bank_document", "ВозвратОплатыКлиенту",
         )
+    if case == "historical-supplier-payment":
+        cashflow = first.json()["report"]["historical_cashflow"]
+        assert cashflow["opening_cents"] == 100 and cashflow["closing_cents"] == 0
+        assert cashflow["activities"]["operating"] == {
+            "lines": 1, "net_cents": -100, "inflow_cents": 0, "outflow_cents": 100,
+        }
+        detail, = cashflow["details"]
+        assert (detail["date"], detail["account"], detail["other_account"], detail["direction"],
+                detail["cents"], detail["evidence"], detail["source_operation"]) == (
+            "2026-08-26", "51", "76.09", "Cr", 100, "source_bank_document", "ОплатаПоставщику",
+        )
+        assert detail["entry_id"] > 0 and detail["line_id"] > 0
     if case in {"historical-evidence", "bank-cashflow"}:
         kind, group = ("vat", "output_accrual") if case == "historical-evidence" else ("cashflow", "operating")
         path = closed["report_path"] + "/sources"
@@ -1126,6 +1162,28 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
                 for line in posting.json()["lines"]} == {
             ("51", "credit", "1.00"), ("62.01", "debit", "1.00"),
         }
+    if case == "historical-supplier-payment":
+        path = closed["report_path"] + "/sources"
+        params = {"kind": "cashflow", "group": "operating", "digest": closed["digest"], "limit": 10}
+        sources = await api.get(path, params=params)
+        assert sources.status_code == 200 and sources.headers["Cache-Control"] == "private, no-store"
+        assert sources.json()["total"] == 1
+        row, = sources.json()["rows"]
+        assert (row["group"], row["cents"], row["date"], row["direction"], row["recorder_type"],
+                row["recorder"], row["has_archived_document"]) == (
+            "operating", 100, "2026-08-26", "Cr", "Document_СписаниеБезналичныхДенежныхСредств",
+            package["book"]["source"]["ledger"][-1]["recorder"], False,
+        )
+        expected_source = onec_ledger_replay.entry_source(row["recorder_type"], UUID(row["recorder"]), row["date"])
+        assert row["posting_source"] == expected_source
+        posting = await api.get(f"/accounting/organizations/{org_id}/entries/{row['entry_id']}")
+        assert posting.status_code == 200 and posting.json()["source"] == expected_source
+        bank_line, = [line for line in posting.json()["lines"] if line["id"] == row["line_id"]]
+        assert (bank_line["account_code"], bank_line["side"], bank_line["amount"]) == ("51", "credit", "1.00")
+        assert {(line["account_code"], line["side"], line["amount"])
+                for line in posting.json()["lines"]} == {
+            ("51", "credit", "1.00"), ("76.09", "debit", "1.00"),
+        }
     missing = await api.get(closed["report_path"].replace("2026-Q3", "2026-Q4"))
     assert missing.status_code == 404
     if case == "bank-cashflow":
@@ -1154,7 +1212,7 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
             assert await session.scalar(select(func.count(Audit.id)).where(
                 Audit.organization_id == org_id, Audit.action == onec_ledger_close.ACTION,
             )) == 1
-        if case == "historical-customer-refund":
+        if case in {"historical-customer-refund", "historical-supplier-payment"}:
             assert await session.scalar(select(func.count(Audit.id)).where(
                 Audit.organization_id == org_id, Audit.action == onec_ledger_close.ACTION,
             )) == 1
