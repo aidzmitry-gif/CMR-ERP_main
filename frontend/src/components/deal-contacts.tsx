@@ -282,7 +282,7 @@ export function DealContacts({ dealId: dealProp, clientId, focusContactId }: ({ 
           {showEmpty && <p className="text-sm text-muted">Контактов пока нет</p>}
           {contactGroups.map((group) => (
             <section key={group.label ?? "all-contacts"} aria-label={group.label ?? "Контакты клиента"}>
-              {group.label && <h3 className="mb-2 text-xs font-semibold text-muted">{group.label}</h3>}
+              {group.label && <h3 className="mb-2 text-sm font-semibold text-muted">{group.label}</h3>}
               <ul className="space-y-2">
                 {group.contacts.map((c) => (
                   <li id={`crm-contact-${c.id}`} key={c.id} className="flex items-center gap-3 rounded-lg bg-sunken px-3 py-2">
@@ -319,7 +319,8 @@ export function DealContacts({ dealId: dealProp, clientId, focusContactId }: ({ 
                         onClick={() => onPrimary(c.id)}
                         disabled={busy || refreshing || Boolean(refreshError)}
                         title={hasDealContacts ? "Сделать основным у клиента" : "Сделать основным"}
-                        className="shrink-0 text-faint hover:text-amber-500 disabled:opacity-60"
+                        aria-label={`Сделать основным у клиента: ${c.full_name}`}
+                        className="inline-flex size-8 shrink-0 items-center justify-center rounded text-muted hover:bg-surface hover:text-amber-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent-ink disabled:opacity-60"
                       >
                         <Star size={16} />
                       </button>
