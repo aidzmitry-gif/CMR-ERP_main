@@ -5186,12 +5186,37 @@ async def _eligible_bitrix_employee_ids(session, portal_ids: Iterable[str], *, l
 
 
 async def _reviewed_bitrix_employee_ids(session, leads, deals, tasks, *, lock: bool) -> dict[str, int]:
+    from fastapi import HTTPException
+
+    from core.domain.models import SyncLink
+    from core.services.crm_owners import resolve_crm_owner
+
     portal_ids = {str(row.get("ASSIGNED_BY_ID") or "") for row in [*leads, *deals]}
     portal_ids.update(str(row.get("responsibleId") or "") for row in tasks)
     portal_ids.difference_update(("", "0"))
+    if not portal_ids:
+        return {}
     matched = await _eligible_bitrix_employee_ids(session, portal_ids, lock=lock)
+    crosswalk = select(SyncLink.external_ref, SyncLink.entity_id).where(
+        SyncLink.entity_type == "employee", SyncLink.system == "bitrix", SyncLink.origin == "bitrix",
+        SyncLink.direction == "in", SyncLink.state == "synced", SyncLink.external_ref.in_(portal_ids),
+    ).order_by(SyncLink.external_ref, SyncLink.id)
+    if lock:
+        crosswalk = crosswalk.with_for_update(read=True)
+    seen = set()
+    for portal_id, employee_id in (await session.execute(crosswalk)).all():
+        if portal_id in seen or matched.get(portal_id, employee_id) != employee_id:
+            raise ValueError("BITRIX_OPEN_OWNER_CONFLICT")
+        seen.add(portal_id)
+        try:
+            await resolve_crm_owner(session, employee_id=employee_id, lock=lock)
+        except HTTPException:
+            raise ValueError("BITRIX_OPEN_OWNER_UNRESOLVED") from None
+        matched[portal_id] = employee_id
     if matched.keys() != portal_ids:
         raise ValueError("BITRIX_OPEN_OWNER_UNRESOLVED")
+    if len(set(matched.values())) != len(matched):
+        raise ValueError("BITRIX_OPEN_OWNER_CONFLICT")
     return matched
 
 
@@ -6117,6 +6142,7 @@ async def _destination_reconciliation(
     destination_task_semantic_rows = []
     admitted_deal_ids = reviewed_routes.admitted_ids if reviewed_routes is not None else None
     reviewed_task_audit_scope = None
+    reviewed_employees: dict[str, int] = {}
     async with db.session_factory() as session:
         if postgres_target is not None:
             await _verify_reviewed_postgres_session(session, postgres_target)
@@ -6129,19 +6155,19 @@ async def _destination_reconciliation(
             tasks = _select_reviewed_bitrix_tasks(
                 cache_snapshot, _load_jsonl("bx_tasks", cache_snapshot), leads, deals, known_task_links,
             )
-            employees = await _reviewed_bitrix_employee_ids(session, leads, deals, tasks, lock=False)
+            reviewed_employees = await _reviewed_bitrix_employee_ids(session, leads, deals, tasks, lock=False)
             for group, rows, prefix in (
                 ("bitrix_leads", leads, LEAD_IMPORT_MARKER), ("bitrix_deals", deals, "BX-"),
             ):
                 owners_by_identity = {
-                    f"{prefix}{row['ID']}": employees.get(str(row["ASSIGNED_BY_ID"])) for row in rows
+                    f"{prefix}{row['ID']}": reviewed_employees.get(str(row["ASSIGNED_BY_ID"])) for row in rows
                 }
                 for row in source_semantic_rows[group]:
                     row["owner_id"] = owners_by_identity[row["identity"]]
                 source_semantic[group] = _semantic_summary(source_semantic_rows[group])
             if bitrix_task_expected_semantics is not None:
                 reviewed_tasks = _prepare_bitrix_tasks(
-                    tasks, deals, employee_by_portal=employees,
+                    tasks, deals, employee_by_portal=reviewed_employees,
                     admitted_lead_ids={str(row["ID"]) for row in leads},
                     admitted_deal_numbers={
                         deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
@@ -6164,6 +6190,7 @@ async def _destination_reconciliation(
             expected_owners = await _eligible_bitrix_employee_ids(
                 session, call_portal_ids.values(), lock=False
             )
+            expected_owners.update(reviewed_employees)
             for source_call in source_semantic_rows.get("bitrix_calls", []):
                 source_call["owner_id"] = expected_owners.get(
                     call_portal_ids.get(source_call["identity"], "")

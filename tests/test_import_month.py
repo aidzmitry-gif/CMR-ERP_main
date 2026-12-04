@@ -1989,7 +1989,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
 
     from sqlalchemy import func, select, text
 
-    from core.domain.models import User
+    from core.domain.models import SyncLink, User
     from modules.leads.models import Lead
     from modules.sales import timeline_storage
     from modules.sales.models import (
@@ -2078,8 +2078,12 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     monkeypatch.setattr(module, "_connector_config", lambda: pytest.fail("opened external connector"))
     async with pg_factory.begin() as session:
         for portal_id, employee_id in ((1, 901), (7001, 902)):
-            session.add(User(username=f"bitrix:{portal_id}", full_name="Synthetic seller",
+            session.add(User(username=f"erp-seller-{employee_id}", full_name="Synthetic seller",
                              employee_id=employee_id, department="Продажи", role="sales", status="active"))
+            session.add(SyncLink(
+                entity_type="employee", entity_id=employee_id, system="bitrix", external_ref=str(portal_id),
+                origin="bitrix", direction="in", state="synced",
+            ))
         session.add_all([Stage(code=code, title=code, funnel=funnel) for code in ("xi_start", "xi_queue")])
 
     async def set_marker(marker):
@@ -2103,6 +2107,21 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         assert not attachment_root.exists()
     finally:
         await set_marker(f"crm-acc-fixture:{target.database}")
+
+    async with pg_factory.begin() as session:
+        session.add(User(username="erp-seller-903", full_name="Synthetic conflicting seller",
+                         employee_id=903, department="Продажи", role="sales", status="active"))
+        conflict = SyncLink(entity_type="employee", entity_id=903, system="bitrix", external_ref="1",
+                            origin="bitrix", direction="in", state="synced")
+        session.add(conflict)
+        await session.flush()
+        conflict_id = conflict.id
+    with pytest.raises(ValueError, match="^BITRIX_OPEN_OWNER_CONFLICT$"):
+        await module.load(reviewed_open_scope=True)
+    async with pg_factory.begin() as session:
+        assert await rows_snapshot(session) == initial
+        await session.delete(await session.get(SyncLink, conflict_id))
+    assert not attachment_root.exists()
 
     async def fail_late(session, *_):
         await session.flush()
@@ -2133,6 +2152,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         saved_task = (await session.scalars(select(DealTask))).one()
         assert saved_task.deal_id is None and saved_task.assignee_id == 902
         assert saved_lead.owner_id == first_deal.owner_id == second_deal.owner_id == 901
+        assert (await session.scalars(select(CallLog))).one().owner_id == 901
         assert first_deal.crm_client_id is not None and first_deal.crm_contact_id is not None
         assert second_deal.crm_client_id == first_deal.crm_client_id
         assert second_deal.crm_contact_id == first_deal.crm_contact_id
@@ -2160,7 +2180,7 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     await asyncio.to_thread(module._run_cli)
     report = json.loads(capsys.readouterr().out)
     assert all(report["destination"]["fidelity"][area]["match"] for area in (
-        "bitrix_deals", "bitrix_leads", "bitrix_tasks",
+        "bitrix_deals", "bitrix_leads", "bitrix_tasks", "bitrix_calls",
     ))
     gaps = {gap["area"]: gap for gap in report["gaps"]}
     for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
