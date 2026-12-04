@@ -3780,8 +3780,13 @@ def _read_bitrix_open_scope(
             referenced_task_ids = {
                 source_ref.removeprefix(_BITRIX_TASK_PREFIX) for source_ref, _ in known_task_links
             }
+            missing_task_count = len(referenced_task_ids - visible_task_ids)
             pagination["captured_task_count"] = len(referenced_task_ids)
-            pagination["captured_tasks_missing"] = len(referenced_task_ids - visible_task_ids)
+            pagination["captured_tasks_missing"] = missing_task_count
+            if missing_task_count:
+                report["cutover_blockers"].append({
+                    "reason": "captured_tasks_missing_from_export", "taskCount": missing_task_count,
+                })
         report["task_pagination"] = pagination
     return report, rows
 

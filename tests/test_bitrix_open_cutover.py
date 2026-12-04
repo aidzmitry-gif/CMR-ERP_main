@@ -275,6 +275,8 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
     cache = (tmp_path / "cache").resolve()
     cache.mkdir()
     _make_cache(cache)
+    if change == "empty-task-pages":
+        capture["tasks"]["summary"]["fullTaskApiVerified"] = True
     source = prepare_bitrix_open_cutover(**capture)
     lead = {"ID": "8", "STATUS_ID": "NEW", "STATUS_SEMANTIC_ID": "P", "ASSIGNED_BY_ID": "22",
             "OPENED": "N", "TITLE": "Synthetic private title"}
@@ -363,6 +365,10 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
             expected["task_pagination"] = {
                 "scope": "visible_to_connection", "task_count": len(task_ids),
                 "captured_task_count": 1, "captured_tasks_missing": 1 - len(task_ids),
+            }
+        if change == "empty-task-pages":
+            expected["cutover_blockers"][-1] = {
+                "reason": "captured_tasks_missing_from_export", "taskCount": 1,
             }
         assert "Private task title" not in output.out
         assert json.loads(output.out) == expected
