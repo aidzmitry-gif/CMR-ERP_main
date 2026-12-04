@@ -36,7 +36,7 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
     payload. Acquisition ordinals are converted once to actual database Line IDs.
     A future receipt verifier may bind the original registration cutoff explicitly.
     """
-    from sqlalchemy import select
+    from sqlalchemy import select, text
 
     from modules.accounting import service
     from modules.accounting.closing_commands import actual_posting, checksum
@@ -124,6 +124,31 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
         values = await verified_value_lines(session, organization_id, account_rows, procurement)
         shipment_splits = await load_split_shipments(session, organization_id, account_rows,
                                                      entry_lines, values.split_credits, quantity_credits=quantity_credits)
+        weighted_physical_expense_groups = {}
+        if (policy.inventory_method == "weighted_average"
+                and source["document"].get("expense_scope") == "itemized_inventory"
+                and session.get_bind().dialect.name == "postgresql"
+                and await session.scalar(text("""
+                    SELECT to_regprocedure(
+                        'accounting.weighted_physical_expense_groups(integer,text,text,text,date,integer)'
+                    ) IS NOT NULL
+                """))):
+            for warehouse, sku in sorted(scopes):
+                group_rows = (await session.execute(text("""
+                    SELECT anchor_entry_id,posting_date,evidence
+                    FROM accounting.weighted_physical_expense_groups(
+                        :organization_id,:account,:warehouse,:sku,:cutoff,CAST(:before_entry AS integer))
+                    ORDER BY anchor_entry_id
+                """), {
+                    "organization_id": organization_id, "account": account, "warehouse": warehouse,
+                    "sku": sku, "cutoff": on, "before_entry": before_entry_id,
+                })).mappings().all()
+                if group_rows:
+                    weighted_physical_expense_groups[warehouse, sku] = [
+                        {"anchor_entry_id": row["anchor_entry_id"], "posting_date": row["posting_date"],
+                         "evidence": row["evidence"]}
+                        for row in group_rows
+                    ]
         dispositions = await load_authenticated_inventory_dispositions(session, organization_id,
             before_entry_id=before_entry_id, procurement=procurement, inventory_account=account)
         destinations = {}
@@ -159,9 +184,10 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
         for warehouse, sku in sorted(scopes):
             pool_rows = await valuation_rows(session, organization_id, sku, account_rows, before_entry_id=before_entry_id)
             pools.append({"account": account, "warehouse": warehouse, "sku": sku,
-                "rows": pool_rows, "dispositions": dispositions, "zeros": zeros,
+                "rows": pool_rows, "entry_lines": entry_lines, "dispositions": dispositions, "zeros": zeros,
                 "verified_values": values, "destinations": destinations, "shipment_splits": shipment_splits,
-                "shipment_quantity_credits": quantity_credits})
+                "shipment_quantity_credits": quantity_credits,
+                "weighted_physical_expense_groups": weighted_physical_expense_groups.get((warehouse, sku), [])})
     fingerprint = {"source": source, "origins": [{"primary": key, "ledger": value} for key, value in sorted(origins.items())],
         "entries": sorted(evidence.items()), "zero_receipts": [{"id": row.receipt_id,
             "token": row.registration_token, "digest": row.digest} for row in zeros],
@@ -172,6 +198,15 @@ async def load_expense_pools(session, organization_id, expense_id, version, on, 
     if shipment_quantity_history:
         fingerprint["shipment_quantity_history"] = sorted(shipment_quantity_history,
             key=lambda credit: (credit["entry_id"], credit["source_entry_id"], credit["source_line_id"]))
+    if weighted_group_history := [
+        {"account": pool["account"], "warehouse": pool["warehouse"], "sku": pool["sku"],
+         **group, "posting_date": group["posting_date"].isoformat()}
+        for pool in pools for group in pool.get("weighted_physical_expense_groups", ())
+    ]:
+        fingerprint["weighted_physical_expense_groups"] = sorted(
+            weighted_group_history,
+            key=lambda group: (group["anchor_entry_id"], group["account"], group["warehouse"], group["sku"]),
+        )
     return {"source": source, "origins": origins, "pools": pools, "method": policy.inventory_method,
             "policy_id": policy.id, "on": on.isoformat(), "rule": policy.late_cost_allocation,
             "normative_verified": policy.normative_verified,
@@ -295,8 +330,14 @@ def calculate_expense(loaded, data):
             on=data.posting_date, additions=selected, dispositions=pool["dispositions"], zeros=pool["zeros"],
             verified_values=pool["verified_values"], before_token=loaded["before_registration_token"],
             shipment_splits=pool.get("shipment_splits"),
-            shipment_quantity_credits=pool.get("shipment_quantity_credits", ()))
+            shipment_quantity_credits=pool.get("shipment_quantity_credits", ()),
+            weighted_physical_expense_groups=pool.get("weighted_physical_expense_groups", ()),
+            entry_lines=pool.get("entry_lines", {}))
         for movement in projected["movements"]:
+            if movement["kind"] == "weighted_shipment":
+                destinations.extend({"kind": "weighted_shipment", "identity": movement["receipt_id"], **row}
+                                    for row in movement["destinations"])
+                continue
             if movement["kind"] == "shipment_split":
                 destinations.extend({"kind": "shipment_split", "identity": movement["receipt_id"], **row}
                                     for row in movement["destinations"])
@@ -334,7 +375,8 @@ def calculate_expense(loaded, data):
 
 def project_pool(rows, *, organization_id, account, warehouse, sku, method, on,
                  additions, dispositions=(), zeros=(), verified_values=frozenset(), before_token=None,
-                 shipment_splits=None, shipment_quantity_credits=()):
+                 shipment_splits=None, shipment_quantity_credits=(), weighted_physical_expense_groups=(),
+                 entry_lines=None):
     """Replay one complete pool twice; additions identify real acquisition lines.
 
     Monetary and entryless dispositions retain distinct identities. Legacy
@@ -344,12 +386,14 @@ def project_pool(rows, *, organization_id, account, warehouse, sku, method, on,
     return _compare_pool(rows, organization_id=organization_id, account=account, warehouse=warehouse,
         sku=sku, method=method, on=on, additions=additions, omitted={}, dispositions=dispositions,
         zeros=zeros, verified_values=verified_values, before_token=before_token, shipment_splits=shipment_splits,
-        shipment_quantity_credits=shipment_quantity_credits)
+        shipment_quantity_credits=shipment_quantity_credits,
+        weighted_physical_expense_groups=weighted_physical_expense_groups, entry_lines=entry_lines)
 
 
 def _compare_pool(rows, *, organization_id, account, warehouse, sku, method, on, additions, omitted,
                   dispositions, zeros, verified_values, before_token, return_origins=frozenset(),
-                  shipment_splits=None, returned_expense=None, shipment_quantity_credits=()):
+                  shipment_splits=None, returned_expense=None, shipment_quantity_credits=(),
+                  weighted_physical_expense_groups=(), entry_lines=None):
     if method not in {"fifo", "weighted_average"} or account.split(".")[0] not in {"10", "41"}:
         raise AccountingError("Late-cost pool requires FIFO or weighted owned inventory")
     returned_expense = returned_expense or {}
@@ -385,6 +429,28 @@ def _compare_pool(rows, *, organization_id, account, warehouse, sku, method, on,
                                       shipment_quantity_credits)
         split_events = {(entry.id, line.id) for _, _, _, entry, line, event in events
                         if event is None and (entry.id, line.id) in (shipment_splits or {})}
+        event_positions = {
+            (entry.id, line.id): index
+            for index, (_, _, _, entry, line, event) in enumerate(events)
+            if event is None and entry is not None and line is not None
+        } if weighted_physical_expense_groups else {}
+        weighted_groups_by_credit = {}
+        if weighted_physical_expense_groups and method != "weighted_average":
+            raise AccountingError("Weighted physical shipment evidence differs from the selected inventory method")
+        rows_by_key = {(entry.id, line.id): (entry, line) for entry, line in rows} if weighted_physical_expense_groups else {}
+        for raw_group in weighted_physical_expense_groups:
+            group = _validate_weighted_expense_group(raw_group, rows_by_key, entry_lines or {},
+                account=account, warehouse=warehouse, sku=sku, on=on)
+            if any(key not in event_positions for key in group["credit_keys"]):
+                raise AccountingError("Weighted shipment evidence has a credit outside the replay cutoff")
+            ordered_credits = tuple(sorted(group["credit_keys"], key=event_positions.__getitem__))
+            if ordered_credits != group["credit_keys"]:
+                raise AccountingError("Weighted shipment credits are not in chronological ledger order")
+            for key in group["credit_keys"]:
+                if key in weighted_groups_by_credit:
+                    raise AccountingError("A weighted inventory credit belongs to more than one physical issue")
+                weighted_groups_by_credit[key] = group
+        weighted_receipts_seen = set()
         combined_credits = set()
         for _, _, _, entry, line, event in events:
             if isinstance(event, AuthenticatedInventoryDisposition):
@@ -397,6 +463,17 @@ def _compare_pool(rows, *, organization_id, account, warehouse, sku, method, on,
                 allocation, scope = event.command.allocation, event.command.document["lot"]
                 identity = {"kind": "zero_receipt", "receipt_id": event.receipt_id,
                             "registration_token": event.registration_token}
+            elif event is None and (entry.id, line.id) in weighted_groups_by_credit:
+                group = weighted_groups_by_credit[entry.id, line.id]
+                if group["receipt_id"] not in weighted_receipts_seen:
+                    if event_positions[entry.id, line.id] != min(
+                        event_positions[key] for key in group["credit_keys"]
+                    ):
+                        raise AccountingError("Weighted shipment replay did not begin at its first posted credit")
+                    movements.append(_apply_weighted_physical_expense_group(group, baseline, prospective))
+                    weighted_receipts_seen.add(group["receipt_id"])
+                    combined_credits.update(group["credit_keys"])
+                continue
             elif event is None and (entry.id, line.id) in shipment_origins:
                 if (entry.id, line.id) in combined_credits:
                     continue
@@ -544,6 +621,8 @@ def _compare_pool(rows, *, organization_id, account, warehouse, sku, method, on,
             movements.append({**identity, "baseline": allocation.model_dump(mode="json"),
                 "prospective": projected["allocation"].model_dump(mode="json"),
                 "delta_byn": format(projected["delta_byn"], ".2f")})
+        if not weighted_groups_by_credit.keys() <= combined_credits:
+            raise AccountingError("A weighted physical shipment was not consumed as one complete issue")
         if applied != set(additions or omitted) or applied_returns != returned_expense.keys():
             raise AccountingError("Late-cost acquisition sources are missing from the selected history")
         if method == "weighted_average":
@@ -562,3 +641,255 @@ def _compare_pool(rows, *, organization_id, account, warehouse, sku, method, on,
             raise AccountingError("Late-cost pool does not conserve the complete additional value")
         return {"movements": movements, "remaining": remaining, "posted": False,
                 "before_registration_token": before_token}
+
+
+
+def _weighted_group_integer(value, *, minimum=0):
+    if type(value) is not int or value < minimum:
+        raise AccountingError("Weighted shipment evidence contains an invalid whole-unit value")
+    return value
+
+
+def _weighted_group_booked_cents(value):
+    if not isinstance(value, str):
+        raise AccountingError("Weighted shipment cent evidence must preserve its exact JSON text")
+    try:
+        cents = Decimal(value)
+    except Exception as error:
+        raise AccountingError("Weighted shipment cent evidence is invalid") from error
+    if not cents.is_finite() or cents < 0 or cents != cents.to_integral_value():
+        raise AccountingError("Weighted shipment cent evidence must be a nonnegative integer")
+    return int(cents)
+
+
+def _weighted_group_money_cents(value):
+    if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
+        raise AccountingError("Weighted shipment pool contains an invalid monetary balance")
+    cents = Fraction(value) * 100
+    if cents.denominator != 1:
+        raise AccountingError("Weighted shipment pool contains fractional cents")
+    return cents.numerator
+
+
+def _weighted_issue_cents(pool_value, issue_quantity, pool_quantity):
+    if (not pool_value.is_finite() or pool_value < 0 or not issue_quantity.is_finite()
+            or not pool_quantity.is_finite() or issue_quantity <= 0 or pool_quantity <= 0
+            or issue_quantity > pool_quantity):
+        raise AccountingError("Weighted shipment physical quantity exceeds its available pool")
+    pool_cents = Fraction(pool_value) * 100
+    if pool_cents.denominator != 1:
+        raise AccountingError("Weighted shipment book value has fractional cents")
+    exact = pool_cents * Fraction(issue_quantity) / Fraction(pool_quantity)
+    floor = exact.numerator // exact.denominator
+    remainder = exact.numerator % exact.denominator
+    return floor + int(remainder * 2 >= exact.denominator)
+
+
+def _validate_weighted_expense_group(group, rows_by_key, entry_lines, *, account, warehouse, sku, on):
+    import json
+
+    from modules.accounting.shipment_preview import shipment_cost_shares
+
+    evidence = group.get("evidence")
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except (TypeError, ValueError) as error:
+            raise AccountingError("Weighted shipment evidence is not valid JSON") from error
+    if not isinstance(evidence, dict):
+        raise AccountingError("Weighted shipment evidence is incomplete")
+    receipt_id = _weighted_group_integer(evidence.get("receipt_id"), minimum=1)
+    anchor_entry_id = _weighted_group_integer(group.get("anchor_entry_id"), minimum=1)
+    posting_date = group.get("posting_date")
+    if posting_date is None or posting_date > on:
+        raise AccountingError("Weighted shipment evidence is outside the reviewed cost date")
+    credit_values = evidence.get("credits")
+    origin_values = evidence.get("origins")
+    if not isinstance(credit_values, list) or not credit_values or not isinstance(origin_values, list) or not origin_values:
+        raise AccountingError("Weighted shipment evidence must cover its complete physical issue")
+    event_credits = []
+    credit_totals_by_dimensions = {}
+    actual_destinations = {}
+    root_source = None
+    page_entries = {}
+    for value in credit_values:
+        if not isinstance(value, dict):
+            raise AccountingError("Weighted shipment credit evidence is malformed")
+        key = (_weighted_group_integer(value.get("entry_id"), minimum=1),
+               _weighted_group_integer(value.get("line_id"), minimum=1))
+        if key in event_credits or key not in rows_by_key:
+            raise AccountingError("Weighted shipment credits are missing or repeated in the inventory ledger")
+        entry, credit = rows_by_key[key]
+        if (entry.operation != "inventory_sale" or entry.posting_date != posting_date or credit.side != "credit"
+                or credit.category != "asset" or credit.cash or credit.currency != "BYN"
+                or credit.account_code != account or credit.quantity is None or credit.quantity <= 0
+                or credit.amount <= 0 or credit.dimensions.get("warehouse") != warehouse
+                or credit.dimensions.get("sku") != sku):
+            raise AccountingError("Weighted shipment credit differs from its posted inventory ledger line")
+        if root_source is None:
+            root_source = entry.source.split(":part:", 1)[0]
+            if not root_source.startswith(f"wms:physical-shipment:{entry.organization_id}:"):
+                raise AccountingError("Weighted shipment credit is not bound to a physical warehouse act")
+        if entry.source != root_source and not entry.source.startswith(root_source + ":part:"):
+            raise AccountingError("Weighted shipment pages do not belong to one physical act")
+        if key[0] in page_entries and page_entries[key[0]] != entry.source:
+            raise AccountingError("Weighted shipment entry has an inconsistent source identity")
+        page_entries[key[0]] = entry.source
+        lines = entry_lines.get(entry.id, ())
+        position = next((index for index, row in enumerate(lines) if row.id == credit.id), None)
+        if position is None or position == 0:
+            raise AccountingError("Weighted shipment credit has no adjacent booked expense line")
+        debit = lines[position - 1]
+        if (debit.side != "debit" or debit.category != "expense" or debit.quantity is not None
+                or debit.currency != "BYN" or debit.cash or debit.amount != credit.amount
+                or not (debit.account_code == "90.4" or debit.account_code.startswith("90.4."))):
+            raise AccountingError("Weighted shipment credit does not match its adjacent cost debit")
+        amount_cents = _weighted_group_money_cents(credit.amount)
+        dimensions_key = tuple(sorted(credit.dimensions.items()))
+        qty, cents = credit_totals_by_dimensions.get(dimensions_key, (Decimal(0), 0))
+        credit_totals_by_dimensions[dimensions_key] = qty + credit.quantity, cents + amount_cents
+        destination_key = debit.account_code, tuple(sorted(debit.dimensions.items()))
+        actual_destinations[destination_key] = actual_destinations.get(destination_key, 0) + amount_cents
+        event_credits.append(key)
+    if min(entry_id for entry_id, _ in event_credits) < anchor_entry_id:
+        raise AccountingError("Weighted shipment page precedes its immutable anchor")
+    physical_candidates = {
+        (entry.id, line.id)
+        for entry, line in rows_by_key.values()
+        if entry.operation == "inventory_sale"
+        and (entry.source == root_source or entry.source.startswith(root_source + ":part:"))
+        and line.side == "credit" and line.category == "asset" and not line.cash and line.currency == "BYN"
+        and line.account_code == account and line.quantity is not None and line.quantity > 0
+        and line.dimensions.get("warehouse") == warehouse and line.dimensions.get("sku") == sku
+    }
+    if physical_candidates != set(event_credits):
+        raise AccountingError("Weighted shipment does not cover every posted credit in its inventory pool")
+
+    origins = []
+    origin_totals_by_dimensions = {}
+    expected_destinations = {}
+    origin_keys = set()
+    for value in origin_values:
+        if not isinstance(value, dict) or not isinstance(value.get("dimensions"), dict):
+            raise AccountingError("Weighted shipment origin evidence is malformed")
+        key = (_weighted_group_integer(value.get("entry"), minimum=1),
+               _weighted_group_integer(value.get("line"), minimum=1))
+        if key in origin_keys or key not in rows_by_key:
+            raise AccountingError("Weighted shipment origins are missing or repeated in the purchase ledger")
+        origin_keys.add(key)
+        entry, line = rows_by_key[key]
+        dimensions = dict(value["dimensions"])
+        quantity = Decimal(str(value.get("qty", "0")))
+        booked_cents = _weighted_group_booked_cents(value.get("booked"))
+        if (entry.operation != "inventory_purchase" or line.side != "debit" or line.category != "asset"
+                or line.cash or line.currency != "BYN" or line.account_code != account
+                or line.quantity is None or quantity <= 0 or quantity > line.quantity
+                or line.dimensions != dimensions or dimensions.get("warehouse") != warehouse
+                or dimensions.get("sku") != sku):
+            raise AccountingError("Weighted shipment origin differs from its authenticated purchase layer")
+        mappings = value.get("mappings")
+        if not isinstance(mappings, list) or not mappings:
+            raise AccountingError("Weighted shipment origin has no analytical cost mapping")
+        normalized_mappings = []
+        mapping_quantities, mapping_baseline_cents = [], []
+        for mapping in mappings:
+            if not isinstance(mapping, dict) or not isinstance(mapping.get("dimensions"), dict):
+                raise AccountingError("Weighted shipment analytical cost mapping is malformed")
+            mapping_quantity = Decimal(str(mapping.get("qty", "0")))
+            mapping_cents = _weighted_group_booked_cents(mapping.get("booked"))
+            destination_account = mapping.get("account")
+            destination_dimensions = dict(mapping["dimensions"])
+            if (not isinstance(destination_account, str)
+                    or not (destination_account == "90.4" or destination_account.startswith("90.4."))
+                    or mapping_quantity <= 0 or any(not isinstance(key, str) or not isinstance(item, str)
+                                                    for key, item in destination_dimensions.items())):
+                raise AccountingError("Weighted shipment analytical mapping has invalid cost dimensions")
+            normalized_mappings.append({"qty": mapping_quantity, "booked": mapping_cents,
+                "account": destination_account, "dimensions": destination_dimensions})
+            mapping_quantities.append(mapping_quantity)
+            mapping_baseline_cents.append(mapping_cents)
+            destination_key = destination_account, tuple(sorted(destination_dimensions.items()))
+            expected_destinations[destination_key] = expected_destinations.get(destination_key, 0) + mapping_cents
+        if sum(mapping_quantities, Decimal(0)) != quantity or sum(mapping_baseline_cents) != booked_cents:
+            raise AccountingError("Weighted shipment analytical mapping does not conserve its origin")
+        if shipment_cost_shares(booked_cents, mapping_quantities) != mapping_baseline_cents:
+            raise AccountingError("Weighted shipment mapping does not preserve its canonical booked-cent order")
+        dimensions_key = tuple(sorted(dimensions.items()))
+        origin_qty, origin_cents = origin_totals_by_dimensions.get(dimensions_key, (Decimal(0), 0))
+        origin_totals_by_dimensions[dimensions_key] = origin_qty + quantity, origin_cents + booked_cents
+        origins.append({"entry_id": entry.id, "line_id": line.id, "dimensions": dimensions,
+                        "quantity": quantity, "booked_cents": booked_cents, "mappings": normalized_mappings,
+                        "posting_date": entry.posting_date})
+    ordered_origins = sorted(origins, key=lambda origin: (origin["posting_date"], origin["entry_id"], origin["line_id"]))
+    if origins != ordered_origins:
+        raise AccountingError("Weighted shipment origins are not in their chronological acquisition order")
+    if origin_totals_by_dimensions != credit_totals_by_dimensions:
+        raise AccountingError("Weighted shipment lot credits differ from their exact selected purchase origins")
+    actual_destinations = {key: value for key, value in actual_destinations.items() if value}
+    expected_destinations = {key: value for key, value in expected_destinations.items() if value}
+    if actual_destinations != expected_destinations:
+        raise AccountingError("Weighted shipment mapping differs from its posted expense lines")
+    return {"anchor_entry_id": anchor_entry_id, "posting_date": posting_date, "receipt_id": receipt_id,
+            "credit_keys": tuple(event_credits), "credit_lines": tuple(event_credits), "origins": origins}
+
+
+def _apply_weighted_physical_expense_group(group, baseline, prospective):
+    from modules.accounting.shipment_preview import shipment_cost_shares
+
+    origins = group["origins"]
+    issue_quantity = sum((origin["quantity"] for origin in origins), Decimal(0))
+    pool_quantity = sum((layer["quantity"] for layer in baseline), Decimal(0))
+    before_total = sum((layer["amount"] for layer in baseline), Decimal(0))
+    after_total = sum((layer["amount"] for layer in prospective), Decimal(0))
+    baseline_issue_cents = _weighted_issue_cents(before_total, issue_quantity, pool_quantity)
+    prospective_issue_cents = _weighted_issue_cents(after_total, issue_quantity, pool_quantity)
+    origin_quantities = [origin["quantity"] for origin in origins]
+    baseline_origin_cents = shipment_cost_shares(baseline_issue_cents, origin_quantities)
+    booked_origin_cents = [origin["booked_cents"] for origin in origins]
+    if baseline_origin_cents != booked_origin_cents or sum(booked_origin_cents) != baseline_issue_cents:
+        raise AccountingError("Weighted shipment booked cost differs from its independently replayed pool")
+    if not origins or issue_quantity > pool_quantity:
+        raise AccountingError("Weighted shipment exceeds its independently replayed physical pool")
+    prospective_origin_cents = shipment_cost_shares(prospective_issue_cents, origin_quantities)
+    destinations = {}
+    for origin, old_origin_cents, new_origin_cents in zip(
+        origins, baseline_origin_cents, prospective_origin_cents, strict=True,
+    ):
+        mapping_quantities = [mapping["qty"] for mapping in origin["mappings"]]
+        old_mapping_cents = [mapping["booked"] for mapping in origin["mappings"]]
+        new_mapping_cents = shipment_cost_shares(new_origin_cents, mapping_quantities)
+        if sum(old_mapping_cents) != old_origin_cents or sum(new_mapping_cents) != new_origin_cents:
+            raise AccountingError("Weighted shipment analytical cost shares do not conserve origin cost")
+        for mapping, old_cents, new_cents in zip(
+            origin["mappings"], old_mapping_cents, new_mapping_cents, strict=True,
+        ):
+            key = mapping["account"], tuple(sorted(mapping["dimensions"].items()))
+            row = destinations.setdefault(key, {
+                "account": mapping["account"], "dimensions": mapping["dimensions"], "old_cents": 0,
+                "new_cents": 0,
+            })
+            row["old_cents"] += old_cents
+            row["new_cents"] += new_cents
+    if sum(origin["booked_cents"] for origin in origins) != baseline_issue_cents:
+        raise AccountingError("Weighted shipment cost evidence does not conserve its recorded pool amount")
+    for pool in (baseline, prospective):
+        indexed = {(layer["entry_id"], layer["line_id"]): layer for layer in pool}
+        for origin in origins:
+            layer = indexed.get((origin["entry_id"], origin["line_id"]))
+            if (layer is None or layer["dimensions"] != origin["dimensions"]
+                    or layer["quantity"] < origin["quantity"]):
+                raise AccountingError("Weighted shipment physical origin is no longer available at its posting date")
+            layer["quantity"] -= origin["quantity"]
+    _distribute_pool_value(baseline, before_total - Decimal(baseline_issue_cents) / 100)
+    _distribute_pool_value(prospective, after_total - Decimal(prospective_issue_cents) / 100)
+    destination_rows = [
+        {"account": row["account"], "dimensions": row["dimensions"],
+         "delta_byn": format(Decimal(row["new_cents"] - row["old_cents"]) / 100, ".2f")}
+        for _, row in sorted(destinations.items())
+    ]
+    delta_cents = sum(row["new_cents"] - row["old_cents"] for row in destinations.values())
+    if delta_cents != prospective_issue_cents - baseline_issue_cents:
+        raise AccountingError("Weighted shipment analytical destinations do not conserve its repriced cost")
+    return {"kind": "weighted_shipment", "receipt_id": group["receipt_id"],
+            "entry_id": group["anchor_entry_id"], "credit_lines": list(group["credit_lines"]),
+            "destinations": destination_rows, "delta_byn": format(Decimal(delta_cents) / 100, ".2f")}

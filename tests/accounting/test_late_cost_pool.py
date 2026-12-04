@@ -57,6 +57,38 @@ def test_complete_history_moves_cost_to_actual_surviving_origin(method, disposed
     assert result["posted"] is False
 
 
+def test_split_physical_preview_can_add_cost_to_an_original_zero_cent_destination():
+    from modules.accounting.late_cost_receipts import VerifiedValueLines
+    from modules.accounting.shipment_preview import Allocation, shipment_cost_groups
+
+    day = date(2026, 10, 1)
+    rows = [
+        row(10, 11, day, quantity=5, amount="0.02", operation="inventory_purchase"),
+        row(30, 32, day, quantity=3, amount="0.01", side="credit", operation="inventory_sale"),
+        row(31, 34, day, quantity=2, amount="0.01", side="credit", operation="inventory_sale"),
+    ]
+    for _, line in rows:
+        line.account_code = "41.2"
+    origins = {(30, 32): (10, 11), (31, 34): (10, 11)}
+    values = VerifiedValueLines(shipment_origins=origins, split_credits=origins)
+    allocations = [Allocation(line_source=str(index), account="41.2", lot=rows[0][1].dimensions["lot"],
+        quantity=quantity, expense_account="90.4", expense_dimensions={"order": name})
+        for index, (name, quantity) in enumerate((("A", "2"), ("B", "1"), ("C", "2")))]
+    destinations = shipment_cost_groups(allocations, [0, 1, 1])
+    for group, booked in zip(destinations.values(), (None, (30, 31, 32), (31, 33, 34)), strict=True):
+        group["booked"] = booked
+    split = {"receipt_id": 9, "allocations": allocations, "destinations": destinations}
+
+    result = project(rows, account="41.2", method="fifo", verified_values=values,
+                     additions={(10, 11): Decimal("0.01")}, shipment_splits=dict.fromkeys(origins, split))
+    movement, = result["movements"]
+    assert movement["kind"] == "shipment_split"
+    assert movement["delta_byn"] == "0.01"
+    assert [(part["dimensions"]["order"], part["delta_byn"], part["booked"]) for part in movement["destinations"]] == [
+        ("A", "0.01", None), ("B", "-0.01", (30, 31, 32)), ("C", "0.01", (31, 33, 34))]
+    assert result["remaining"] == []
+
+
 @pytest.mark.parametrize("method", ["fifo", "weighted_average"])
 def test_entryless_projection_retains_receipt_identity(method):
     rows = [row(10, 11, date(2026, 10, 1), quantity=100, amount="0.01", operation="inventory_purchase")]

@@ -37,6 +37,7 @@ async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=Fa
             if exact_fifo_lots and calc["inventory_method"] == "fifo" and destinations:
                 destinations = await _fifo_origins(session, org_id, calc, destinations)
             destinations.extend(await _split_destinations(session, org_id, calc, targets, exact_fifo_lots))
+            destinations.extend(await _weighted_destinations(session, org_id, calc, targets, exact_fifo_lots))
         else:
             procurement = getattr(core.services, "procurement_source", None)
             if procurement is None:
@@ -62,6 +63,32 @@ async def for_entries(session, org_id, end, core, targets, *, exact_fifo_lots=Fa
                     **({"reversed_by": reversal} if reversal is not None else {}),
                 })
     return adjustments
+
+
+async def _weighted_destinations(session, org_id, calculation, targets, exact_lots):
+    weighted = [row for row in calculation["destinations"]
+                if row["kind"] == "weighted_shipment" and Decimal(row["delta_byn"]) != 0]
+    if not weighted:
+        return []
+    receipt_ids = {row["identity"] for row in weighted}
+    receipts = {receipt.id: receipt for receipt in (await session.scalars(select(ShipmentAccountingReceipt).where(
+        ShipmentAccountingReceipt.organization_id == org_id, ShipmentAccountingReceipt.id.in_(receipt_ids),
+    ))).all()}
+    if receipts.keys() != receipt_ids:
+        raise service.AccountingError("Не подтверждена отгрузка по позднему расходу.")
+    destinations = []
+    target_ids = set(targets)
+    for row in weighted:
+        receipt = receipts[row["identity"]]
+        matched = target_ids & {page["entry_id"] for page in receipt.snapshot["pages"]}
+        if not matched:
+            continue
+        if exact_lots:
+            raise service.AccountingError("Для возврата нужно рассчитать долю позднего расхода по партии.")
+        destinations.append((min(matched), row["delta_byn"], {
+            "shipment_receipt_id": receipt.id, "account": row["account"], "dimensions": row["dimensions"],
+        }))
+    return destinations
 
 
 async def _split_destinations(session, org_id, calculation, targets, exact_fifo_lots):

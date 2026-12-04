@@ -42,7 +42,7 @@ from tests.test_invoice_issuance import command as issue_invoice_command
 from tests.test_invoice_issuance import create as issue_invoice
 
 
-async def _register_ordered_carrier_expenses(api, factory, world, posting_date):
+async def _register_ordered_carrier_expenses(api, factory, world, posting_date, *, amounts=("0.03", "0.03")):
     from modules.accounting.additional_expense_auto_post import REGISTRATION_EVENT
     from tests.accounting.test_additional_expense_sources import expense
 
@@ -78,8 +78,7 @@ async def _register_ordered_carrier_expenses(api, factory, world, posting_date):
     root = f"/procurement/organizations/{org}/additional-expenses"
     core = api._transport.app.state.core
     posted = []
-    for index in range(2):
-        amount = "0.03"
+    for index, amount in enumerate(amounts):
         document = expense(
             invoice_reference=f"R711-DELIVERY-{index + 1}-{uuid4().hex[:6]}",
             document_date=posting_date.isoformat(),
@@ -99,14 +98,17 @@ async def _register_ordered_carrier_expenses(api, factory, world, posting_date):
                 "inventory_allocation": {"basis": "quantity", "targets": [target]},
             }],
         )
-        saved = await api.post(root, headers={"X-Expected-Principal": principal},
-                               json={"key": f"r711-carrier-{uuid4()}", "document": document})
+        command = {"key": f"r711-carrier-{uuid4()}", "document": document}
+        saved = await api.post(root, headers={"X-Expected-Principal": principal}, json=command)
         assert saved.status_code == 201, saved.text
         assert await core.event_bus.relay_pending(
             factory, core.services, event_types=[REGISTRATION_EVENT],
         ) == 1
         status = await api.get(f"{root}/{saved.json()['id']}")
         assert status.status_code == 200 and status.json()["automation"]["state"] == "posted", status.text
+        replay = await api.post(root, headers={"X-Expected-Principal": principal}, json=command)
+        assert replay.status_code == 201 and replay.json()["id"] == saved.json()["id"], replay.text
+        assert await core.event_bus.relay_pending(factory, core.services, event_types=[REGISTRATION_EVENT]) == 0
         posted.append(status.json())
     return posted
 
@@ -230,6 +232,122 @@ async def _resell_returned_unit(api, factory, world, admitted, on, contract_code
     core = api._transport.app.state.core
     assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
     return resale_world, posted.json()
+
+
+@pytest.mark.asyncio
+async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_inventory(issuance_pg):  # noqa: F811
+    import runpy
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy.exc import DBAPIError
+
+    api, factory = issuance_pg
+    core = api._transport.app.state.core
+    first_day, second_day = date(2026, 9, 1), date(2026, 9, 2)
+    world = await _world(api, factory, mode="wms", arrival_date=second_day.isoformat(), purchase_net_amount="200.00")
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    invoice = await _issued_snapshot(factory, world)
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    async with factory() as session:
+        first_origin = await _accepted_origin(
+            api, session, world["ids"], "10.00", arrival_date=first_day.isoformat(), net_amount="100.00",
+            source_dates=(first_day.isoformat(), first_day.isoformat()),
+        )
+        session.add(ContractTemplate(
+            code="weighted-freight", name="Weighted freight shipment contract", body="<p>{{number}}</p><p>{{total}}</p>",
+        ))
+        await session.commit()
+    deal = f"/sales/deals/{world['ids']['deal']}"
+    linked = await api.patch(deal, json={"counterparty_id": invoice["buyer"]["counterparty_id"]})
+    assert linked.status_code == 200, linked.text
+    contract = await api.post(deal + "/contract", json={"template_code": "weighted-freight"})
+    assert contract.status_code == 201, contract.text
+    contract_id = contract.json()["id"]
+    approved = await api.post(f"/sales/documents/{contract_id}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    package = await api.post(deal + "/send-package", json={"invoice_id": world["document_id"], "contract_id": contract_id})
+    assert package.status_code == 200 and not package.json()["sent"], package.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(
+        api, factory, org, auto_shipments=True, late_transport=True, auto_expenses=True,
+        inventory_method="weighted_average",
+    )
+    await _post_receipt_lot_costs(api, factory, org, policy_id, [{**world, "origin": first_origin}], on=first_day)
+    [later_lot] = (await _post_receipt_lot_costs(api, factory, org, policy_id, [world], on=second_day)).values()
+
+    endpoint, issue = await _one_native_partial(api, world)
+    issue["operation_date"] = "2026-09-03"
+    issued = await api.post(endpoint, json=issue)
+    assert issued.status_code == 201, issued.text
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+    async with factory() as session:
+        shipment, = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.act_digest == issued.json()["digest"],
+        ))).all()
+        [cost] = shipment.snapshot["costs"]
+        assert (cost["issue_cost_byn"], cost["inventory_dimensions"]["lot"]) == ("60.00", later_lot)
+
+    [expense] = await _register_ordered_carrier_expenses(api, factory, world, date(2026, 9, 4), amounts=("100.00",))
+    async with factory() as session:
+        booked = (await session.scalars(select(Line).join(Entry, Entry.id == Line.entry_id).where(
+            Entry.organization_id == org, Entry.source == f"procurement:additional-expense:{expense['id']}",
+            Entry.operation == "inventory_late_cost",
+        ))).all()
+        sold = [line for line in booked if line.account_code.startswith("90.4")]
+        stock = [line for line in booked if line.account_code.startswith("41")]
+        payable = [line for line in booked if line.account_code.startswith("60")]
+        assert len(sold) == len(payable) == 1 and len(stock) == 2
+        assert (sold[0].side, sold[0].amount, payable[0].side, payable[0].amount) == (
+            "debit", Decimal("20.00"), "credit", Decimal("100.00"),
+        )
+        assert {line.amount for line in stock} == {Decimal("50.00"), Decimal("30.00")}
+        assert all(line.side == "debit" and line.quantity is None for line in sold + stock)
+        assert len({line.entry_id for line in booked}) == 1
+
+    report = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit", params={
+        "start": "2026-09-03", "end": "2026-09-04", "deal_id": world["ids"]["deal"], "include_late_costs": True,
+    })
+    assert report.status_code == 200, report.text
+    [original_sale] = report.json()["rows"]
+    assert original_sale["with_late_costs"]["late_cost_byn"] == "20.00"
+    assert original_sale["with_late_costs"]["cogs_byn"] == "80.00"
+    return_basis = await api.get(
+        f"/accounting/organizations/{org}/shipments/{issued.json()['source_key']}/return-basis",
+        params={"cost_as_of": "2026-09-04"},
+    )
+    assert return_basis.status_code == 409, return_basis.text
+
+    endpoint, next_issue = await _one_native_partial(api, world, "2.00")
+    next_issue["operation_date"] = "2026-09-05"
+    next_act = await api.post(endpoint, json=next_issue)
+    assert next_act.status_code == 201, next_act.text
+    repeat_act = await api.post(endpoint, json=next_issue)
+    assert repeat_act.status_code == 201 and repeat_act.json() == next_act.json(), repeat_act.text
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+    async with factory() as session:
+        after_freight, = (await session.scalars(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org,
+            ShipmentAccountingReceipt.act_digest == next_act.json()["digest"],
+        ))).all()
+        [cost] = after_freight.snapshot["costs"]
+        assert (Decimal(cost["book_quantity"]), Decimal(cost["book_value_byn"]), cost["issue_cost_byn"]) == (
+            Decimal(16), Decimal(320), "40.00",
+        )
+        migration = runpy.run_path("migrations/versions/0389_weighted_freight_replay.py")
+
+        def downgrade(connection):
+            with Operations.context(MigrationContext.configure(connection)):
+                migration["downgrade"]()
+
+        connection = await session.connection()
+        with pytest.raises(DBAPIError, match="Cannot downgrade posted weighted freight history"):
+            async with connection.begin_nested():
+                await connection.run_sync(downgrade)
 
 
 @pytest.mark.asyncio
