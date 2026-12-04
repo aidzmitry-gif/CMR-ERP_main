@@ -2,6 +2,7 @@ import asyncio
 import json
 from copy import deepcopy
 from datetime import date, datetime
+from decimal import Decimal
 from hashlib import sha256
 from uuid import UUID, uuid4
 
@@ -38,6 +39,7 @@ from modules.accounting.models import (
     Audit,
     Entry,
     Line,
+    OpeningImportReceipt,
     Organization,
     Period,
     Policy,
@@ -714,7 +716,8 @@ async def test_cutover_stock_scope_preserves_native_lot_cost_and_issue_replay(pg
 @pytest.mark.parametrize("case", ("no-vat", "missing-evidence", "historical-evidence", "historical-vat-return",
                                    "historical-input-vat-purchase",
                                    "bank-cashflow", "historical-customer-refund", "historical-supplier-payment",
-                                   "historical-fx", "department-map"))
+                                   "historical-fx", "department-map", "opening-receipt-mismatch",
+                                   "monthly-control-mismatch"))
 async def test_historical_quarter_closes_without_reposting_and_reads_saved_report(issuance_pg, case, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     start = date(2026, 7, 1)
@@ -837,6 +840,67 @@ async def test_historical_quarter_closes_without_reposting_and_reads_saved_repor
         )
         if case == "historical-fx":
             assert "blocker" in await closing_review(session, org_id, "2026-07")
+
+    if case in {"opening-receipt-mismatch", "monthly-control-mismatch"}:
+        if case == "opening-receipt-mismatch":
+            read_opening_receipt = opening_import.read_receipt
+
+            async def mismatched_opening_receipt(session, receipt_org_id, receipt_id):
+                result = await read_opening_receipt(session, receipt_org_id, receipt_id)
+                if receipt_org_id == org_id and receipt_id == booked["opening_receipt_id"]:
+                    assert result is not None
+                    return {**result, "source_digest": "0" * 64}
+                return result
+
+            monkeypatch.setattr(opening_import, "read_receipt", mismatched_opening_receipt)
+        else:
+            read_report = onec_ledger_close.reports.report
+
+            async def mismatched_opening_movements(session, report_org_id, start_date, end_date, **kwargs):
+                result = deepcopy(await read_report(session, report_org_id, start_date, end_date, **kwargs))
+                if report_org_id == org_id and start_date == date(2026, 7, 1):
+                    inventory_opening = next(
+                        row for row in result["opening_movements"] if row["account"] == "41"
+                    )
+                    inventory_opening["amount"] = str(Decimal(inventory_opening["amount"]) + Decimal("0.01"))
+                return result
+
+            monkeypatch.setattr(onec_ledger_close.reports, "report", mismatched_opening_movements)
+
+        async def close_state():
+            async with factory() as session:
+                entries = tuple((await session.execute(select(
+                    Entry.id, Entry.source, Entry.operation, Entry.posting_date, Entry.digest, Entry.opening,
+                ).where(Entry.organization_id == org_id).order_by(Entry.id))).all())
+                lines = tuple((await session.execute(select(
+                    Line.id, Line.entry_id, Line.account_code, Line.side, Line.amount, Line.dimensions,
+                ).join(Entry, Entry.id == Line.entry_id).where(
+                    Entry.organization_id == org_id,
+                ).order_by(Line.id))).all())
+                periods = tuple((await session.execute(select(
+                    Period.month, Period.closed, Period.closed_generation, Period.generation, Period.evidence,
+                ).where(Period.organization_id == org_id).order_by(Period.month))).all())
+                close_receipts = await session.scalar(select(func.count(Audit.id)).where(
+                    Audit.organization_id == org_id, Audit.action == onec_ledger_close.ACTION,
+                ))
+                opening_receipt = await session.get(OpeningImportReceipt, booked["opening_receipt_id"])
+                return entries, lines, periods, close_receipts, (
+                    opening_receipt.source_digest, opening_receipt.digest, opening_receipt.snapshot,
+                )
+
+        before_failed_close = await close_state()
+        if case == "opening-receipt-mismatch":
+            message = "Начальные остатки не подтверждены квитанцией ERP по исходному пакету"
+        else:
+            message = "В ERP не подтверждены контрольное сальдо или операции 1С за 2026-07"
+        with pytest.raises(service.AccountingError, match=message):
+            async with factory.begin() as session:
+                await onec_ledger_close.finalize(session, org_id, "2026-Q3", key, digest)
+        assert await close_state() == before_failed_close
+        assert before_failed_close[3] == 0
+        assert all(not row[1] and row[2] is None for row in before_failed_close[2])
+        assert len(before_failed_close[0]) > 0 and len(before_failed_close[1]) > 0
+        return
 
     if case == "missing-evidence":
         with pytest.raises(service.AccountingError, match=r"output_vat_register \(1\), непроведённых"):

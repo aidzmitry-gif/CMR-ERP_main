@@ -390,6 +390,30 @@ async def test_verified_book_is_staged_once_and_keeps_source_rows(pg_factory, le
         assert (posted["entries"], posted["lines"], posted["opening_lines"]) == (2, 4, 2)
     async with pg_factory.begin() as session:
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        through = date.fromisoformat(first["through"])
+        posted_rows = (await session.execute(
+            select(Entry, Line)
+            .join(Line, Line.entry_id == Entry.id)
+            .where(
+                Entry.organization_id == org_id,
+                Entry.operation == onec_ledger_replay.OPERATION,
+                Entry.posting_date <= through,
+            )
+            .order_by(Entry.id, Line.id)
+        )).all()
+        assert len(posted_rows) == posted["lines"]
+        counts_before = (
+            await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org_id)),
+            await session.scalar(select(func.count(Line.id)).join(Entry).where(Entry.organization_id == org_id)),
+        )
+        with pytest.raises(service.AccountingError, match="Состав исторической проводки ERP отличается"):
+            await onec_ledger_replay.verified_lines(session, org_id, posted_rows[:-1], through)
+        assert counts_before == (
+            await session.scalar(select(func.count(Entry.id)).where(Entry.organization_id == org_id)),
+            await session.scalar(select(func.count(Line.id)).join(Entry).where(Entry.organization_id == org_id)),
+        )
+    async with pg_factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         session.info["accounting_read_only_snapshot"] = True
         blocked = await onec_ledger_replay.preview_destination(session, org_id, package, digest, {})
         assert blocked["status"] == "blocked" and blocked["blockers"] == ["existing_postings"]
