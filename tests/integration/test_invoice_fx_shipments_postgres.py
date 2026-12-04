@@ -8,11 +8,12 @@ from zoneinfo import ZoneInfo
 from httpx import AsyncClient, MockTransport, Response
 from sqlalchemy import func, select
 
-from core.domain.models import Sku
+from core.domain.models import Sku, User
 from core.domain.reference import Currency
 from core.services import nbrb
-from modules.accounting import bank_import, shipment_auto_post
+from modules.accounting import bank_import, reports, shipment_auto_post
 from modules.accounting.models import (
+    AccessGrant,
     Account,
     BankImportReceipt,
     Entry,
@@ -39,6 +40,7 @@ from tests.integration._invoice_issue_quarter import (
     seed_shipment_accounts,
 )
 from tests.integration.test_invoice_issuance_postgres import issuance_pg  # noqa: F401
+from tests.integration.test_invoice_return_postgres import _r998_approve_payout, _r998_post_return
 from tests.test_invoice_issuance import command, create, seed
 
 
@@ -190,7 +192,7 @@ async def test_partial_fx_shipments_keep_one_invoice_amount_and_tax_to_the_cent(
         assert sum(row.amount for row in lines if row.account_code == "68.2") == Decimal("0.06")
 
 
-async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_refund(issuance_pg):  # noqa: F811
+async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg):  # noqa: F811
     api, factory = issuance_pg
     arrival = date(2026, 9, 2)
     shipment_day = date(2026, 9, 10)
@@ -273,8 +275,13 @@ async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_ref
             category="asset", required_dimensions=[], currency_tracking=True, quantity_tracking=False,
             cash=True, normative_ref="Synthetic foreign bank account",
         ))
+        session.add(Account(
+            organization_id=org, code="62.2", title="Synthetic USD return obligation", valid_from=date(2026, 7, 1),
+            category="liability", required_dimensions=[], currency_tracking=True, quantity_tracking=False,
+            cash=False, normative_ref="Synthetic foreign return account",
+        ))
         await session.flush()
-        base_policy_id = await _policy(session, org, monetary_accounts=("51", "62"))
+        base_policy_id = await _policy(session, org, monetary_accounts=("51", "62", "62.2"))
         base_policy = await session.get(Policy, base_policy_id)
         old_buyer = await session.scalar(select(Account).where(
             Account.organization_id == org, Account.code == "62",
@@ -293,7 +300,9 @@ async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_ref
                 "settlement_allocation": "proportional_carrying",
                 "settlement_rate_date": "posting_date",
             },
-            document_posting={"purchase": {}, "sales": dict(ACCOUNTS), "auto_post_shipments": True},
+            document_posting={
+                "purchase": {}, "sales": dict(ACCOUNTS, return_credit_account="62.2"), "auto_post_shipments": True,
+            },
         )
         session.add(policy)
         await session.commit()
@@ -508,3 +517,78 @@ async def test_partial_fx_customer_return_preview_keeps_fx_liability_without_ref
     assert repeated.json()["settlement"]["basis_digest"] == settlement["basis_digest"]
     assert repeated.json() == result
     assert await ledger_snapshot() == before_preview
+
+    _, returned = await _r998_post_return({"api": api}, {
+        "path": shipment_path + f"/return-intakes/{intake_key}/accounting",
+        "body": {"request_key": str(uuid4()), "posting_date": return_day.isoformat()},
+    })
+    credit = returned["foreign_return_credit"]
+    assert (credit["currency"], credit["amount_original"], credit["amount_byn"]) == ("USD", "40.00", "124.00")
+
+    accountant = "fx-return-accountant-" + uuid4().hex[:8]
+    async with factory.begin() as session:
+        session.add_all([
+            User(username=accountant, full_name="Synthetic FX return accountant", role="accountant", status="active"),
+            AccessGrant(organization_id=org, subject=accountant, role="accountant"),
+        ])
+        source = await fx_bank_source(
+            session, org, direction="payment", amount="40.00", on=return_day, payer_unp=payer_unp, commit=False,
+        )
+        payout_command = fx_bank_command(
+            policy_id, source, settlement_account=credit["account"], posting_date=return_day.isoformat(),
+            rate_date=return_day.isoformat(),
+        )
+    payout_command.update(
+        request_key=str(uuid4()), cash_activity="operating", settlement_dimensions=credit["dimensions"],
+        rate={**payout_command["rate"], "rate": "3.10"}, explanation="Synthetic USD customer return payout",
+    )
+
+    headers = {"X-User": accountant, "X-User-Roles": "accountant"}
+    organization_path = f"/accounting/organizations/{org}"
+    request_path = f"{organization_path}/customer-return-accounting/{returned['receipt_id']}/payout-requests"
+    requested = await api.post(request_path, headers=headers, json={
+        "request_key": str(uuid4()), "amount": "40.00", "currency": "USD", "reason": "Synthetic accepted return",
+    })
+    assert requested.status_code == 201 and requested.json()["state"] == "pending", requested.text
+    request = requested.json()
+    bank_path = organization_path + "/bank-import"
+    before_payout = await ledger_snapshot()
+    blocked = await api.post(bank_path + "/preview", headers=headers, json=payout_command)
+    assert blocked.status_code == 422 and "одобрение директора" in blocked.text, blocked.text
+    assert await ledger_snapshot() == before_payout
+    await _r998_approve_payout(api, (request_path, request, {
+        "decision": "approved", "reason": "Director reviewed the verified USD return",
+        "expected_request_digest": request["request_digest"],
+    }))
+
+    preview = await api.post(bank_path + "/preview", headers=headers, json=payout_command)
+    assert preview.status_code == 200 and preview.json()["confirmation_available"], preview.text
+    payout = preview.json()["return_payout"]
+    assert (payout["before_original"], payout["after_original"]) == ("40.00", "0.00")
+    assert (payout["carrying_byn"], payout["documentary_byn"], payout["exchange_result_byn"]) == (
+        "124.00", "124.00", "0.00",
+    )
+    funding, = payout["funding"]
+    assert (funding["entry_id"], funding["amount_original"]) == (payment_receipt.entry_id, "40.00")
+    confirmation = {**payout_command, "basis_digest": preview.json()["basis_digest"], "digest": preview.json()["digest"]}
+    paid = await api.post(bank_path + "/confirm", headers=headers, json=confirmation)
+    assert paid.status_code == 201 and paid.json()["snapshot"]["return_payout"] == payout, paid.text
+    after_payout = await ledger_snapshot()
+    assert len(after_payout[0]) == len(before_payout[0]) + 1 and after_payout[2] == before_payout[2] + 1
+    replay = await api.post(bank_path + "/confirm", headers=headers, json=confirmation)
+    assert replay.status_code == 201 and replay.json() == paid.json(), replay.text
+    assert await ledger_snapshot() == after_payout
+    requests = await api.get(request_path, headers=headers)
+    assert requests.status_code == 200, requests.text
+    fulfilled, = requests.json()["items"]
+    assert (fulfilled["state"], fulfilled["paid_original"], fulfilled["remaining_original"]) == (
+        "fulfilled", "40.00", "0.00",
+    )
+    assert fulfilled["payment_entry_ids"] == [paid.json()["entry_id"]]
+    async with factory() as session:
+        report = await reports.report(session, org, return_day, return_day)
+    cash, = report["cash_movements"]
+    assert (cash["entry_id"], cash["side"], cash["amount"], cash["cash_activity"]) == (
+        paid.json()["entry_id"], "credit", "124.00", "operating",
+    )
+    assert report["cashflow_ledger"]["activities"]["operating"]["outflow"] == "124.00"
