@@ -87,7 +87,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import requests
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -3898,15 +3898,44 @@ def _select_reviewed_bitrix_tasks(
     deals: list[dict],
     known_task_links: set[tuple[str, str]] | None,
 ) -> list[dict]:
-    if snapshot is None or snapshot.task_ids_from_pagination is None:
+    scope = _reviewed_task_scope(snapshot, leads, deals)
+    if scope is None:
         return rows
     captured_refs = {source_ref for source_ref, _ in known_task_links or ()}
-    active_bindings = {f"L_{row['ID']}" for row in leads} | {f"D_{row['ID']}" for row in deals}
+    lead_ids, deal_ids = scope
+    active_bindings = {f"L_{source_id}" for source_id in lead_ids} | {f"D_{source_id}" for source_id in deal_ids}
     # Keep whole tasks. The importer still validates every link on a selected task.
     return [
         row for row in rows if active_bindings.intersection(_bitrix_task_bindings(row))
         or f"{_BITRIX_TASK_PREFIX}{_bitrix_task_id(row)}" in captured_refs
     ]
+
+
+def _reviewed_task_scope(snapshot, leads, deals) -> tuple[set[str], set[str]] | None:
+    if snapshot is None or snapshot.task_ids_from_pagination is None:
+        return None
+    return {str(row["ID"]) for row in leads}, {str(row["ID"]) for row in deals}
+
+
+def _existing_bitrix_task_filter(expected_refs, scope):
+    from modules.leads.models import Lead
+    from modules.sales.models import Deal, DealTask, DealTaskCrmLink
+
+    bitrix_tasks = DealTask.source_ref.like(f"{_BITRIX_TASK_PREFIX}%")
+    if scope is None:
+        return bitrix_tasks
+    lead_ids, deal_ids = scope
+    active_deals = select(Deal.id).where(Deal.number.in_({f"BX-{key}" for key in deal_ids})).correlate(None)
+    active_leads = select(Lead.id).where(Lead.message.in_({f"{LEAD_IMPORT_MARKER}{key}" for key in lead_ids}))
+    bindings = {f"L_{key}" for key in lead_ids} | {f"D_{key}" for key in deal_ids}
+    linked_task_ids = select(DealTaskCrmLink.task_id).where(or_(
+        DealTaskCrmLink.raw_binding.in_(bindings),
+        DealTaskCrmLink.lead_id.in_(active_leads),
+        DealTaskCrmLink.deal_id.in_(active_deals),
+    ))
+    return bitrix_tasks & or_(
+        DealTask.source_ref.in_(expected_refs), DealTask.deal_id.in_(active_deals), DealTask.id.in_(linked_task_ids),
+    )
 
 
 def _prepare_bitrix_tasks(
@@ -4152,6 +4181,7 @@ def _bind_reviewed_bitrix_task_owners(
 
 async def _validate_existing_bitrix_tasks(
     s, prepared: dict[str, object], *, reviewed_open_scope: bool = False,
+    scope: tuple[set[str], set[str]] | None = None,
 ) -> list:
     """Validate locked task rows and return exact legacy lead links eligible for completion."""
     from modules.leads.models import Lead
@@ -4160,7 +4190,7 @@ async def _validate_existing_bitrix_tasks(
     expected = prepared["expected_semantics"]
     existing = (await s.execute(
         select(DealTask)
-        .where(DealTask.source_ref.like(f"{_BITRIX_TASK_PREFIX}%"))
+        .where(_existing_bitrix_task_filter(set(expected), scope))
         .with_for_update()
     )).scalars().all()
     seen_refs: set[str] = set()
@@ -5233,7 +5263,11 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                     deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
                 } if admitted_deal_ids is not None else None,
             )
-            _verify_reviewed_bitrix_task_links(prepared_bitrix_tasks, known_task_links, explicit_task_bindings)
+            missing_task_links = _verify_reviewed_bitrix_task_links(
+                prepared_bitrix_tasks, known_task_links, explicit_task_bindings,
+            )
+            if missing_task_links and cache_snapshot.task_ids_from_pagination is not None:
+                raise ValueError("BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH")
         else:
             prepared_bitrix_tasks = _prepare_bitrix_tasks(task_source_rows, raw_deal_source_rows)
     onec_counterparties = read_cache("onec_counterparties")
@@ -5362,6 +5396,8 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
         if prepared_bitrix_tasks is not None:
             legacy_task_lead_links = await _validate_existing_bitrix_tasks(
                 s, prepared_bitrix_tasks, reviewed_open_scope=reviewed_open_scope,
+                scope=_reviewed_task_scope(cache_snapshot, lead_source_rows, raw_deal_source_rows)
+                if reviewed_open_scope else None,
             )
         if prepared_bitrix_stage_history is not None:
             await _validate_existing_bitrix_stage_events(s, prepared_bitrix_stage_history)
@@ -6073,6 +6109,7 @@ async def _destination_reconciliation(
     onec_sku_identity_expected = onec_sku_identity_expected or {}
     destination_task_semantic_rows = []
     admitted_deal_ids = reviewed_routes.admitted_ids if reviewed_routes is not None else None
+    reviewed_task_audit_scope = None
     async with db.session_factory() as session:
         if postgres_target is not None:
             await _verify_reviewed_postgres_session(session, postgres_target)
@@ -6081,6 +6118,7 @@ async def _destination_reconciliation(
         if reviewed_open_scope and source_semantic_rows is not None:
             leads = _load_jsonl("bx_leads", cache_snapshot)
             deals = _load_jsonl("bx_deals", cache_snapshot)
+            reviewed_task_audit_scope = _reviewed_task_scope(cache_snapshot, leads, deals)
             tasks = _select_reviewed_bitrix_tasks(
                 cache_snapshot, _load_jsonl("bx_tasks", cache_snapshot), leads, deals, known_task_links,
             )
@@ -6236,7 +6274,7 @@ async def _destination_reconciliation(
                     Deal.number,
                 )
                 .outerjoin(Deal, Deal.id == DealTask.deal_id)
-                .where(DealTask.source_ref.like(f"{_BITRIX_TASK_PREFIX}%"))
+                .where(_existing_bitrix_task_filter(expected_task_refs, reviewed_task_audit_scope))
             )).all()
             imported_task_ids = [row[0] for row in destination_task_rows]
             destination_task_semantics: dict[str, tuple] = {}

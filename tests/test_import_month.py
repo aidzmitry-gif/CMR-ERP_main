@@ -1576,6 +1576,7 @@ async def test_reviewed_bitrix_lead_conflict_stops_before_writes(monkeypatch, tm
         ("missing-task-source", None),
         ("missing-captured-task-link", None),
         ("full-task-cache", None),
+        ("full-task-missing-link", "TASK_LINKS_MISMATCH"),
         ("full-task-shared-outside", None),
         ("unexpected-task-link", "TASK_LINKS_MISMATCH"),
         ("closed-card", "CARDS_MISMATCH"),
@@ -1628,11 +1629,14 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
     linked_lead = "L_30" if change == "lead-outside-scope" else "L_40"
     task_pagination = None
     if change != "missing-task-source":
-        bindings = ["D_30"] if change == "missing-captured-task-link" else ["D_30", linked_lead]
+        bindings = (
+            ["D_30"] if change in {"missing-captured-task-link", "full-task-missing-link"}
+            else ["D_30", linked_lead]
+        )
         if change == "full-task-shared-outside":
             bindings.append("L_99")
         tasks = [_bitrix_task_row(ufCrmTask=bindings)]
-        if change in {"full-task-cache", "full-task-shared-outside", "unexpected-task-link"}:
+        if change in {"full-task-cache", "full-task-shared-outside", "full-task-missing-link", "unexpected-task-link"}:
             tasks.append(_bitrix_task_row(task_id="102", responsibleId="8888", ufCrmTask=["D_99", "L_99"]))
             task_pagination = {
                 "scope": "visible_to_connection", "api_total": 2, "page_sizes": [2],
@@ -1683,7 +1687,8 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
                                           "stageSemanticId": "P", "assignedById": 1, "opened": "Y"}},
         ],
     }
-    if change in {None, "missing-captured-task-link", "full-task-cache", "full-task-shared-outside"}:
+    if change in {None, "missing-captured-task-link", "full-task-cache",
+                  "full-task-missing-link", "full-task-shared-outside"}:
         for card in source["cards"]:
             card["taskIds"] = [101]
     elif change == "unexpected-task-link":
@@ -1921,6 +1926,28 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             assert task_gap["captured_activity_links"] == 2
             assert task_gap["missing_captured_activity_links"] == 0
             assert not task_gap["blocker"]
+        if change == "full-task-cache":
+            with closing(sqlite3.connect(db_path)) as db:
+                historical_task_id = db.execute(
+                    "INSERT INTO deal_task (title, source_ref) VALUES ('Historical', 'bitrix:task:102')",
+                ).lastrowid
+                link_id = db.execute(
+                    "INSERT INTO deal_task_crm_link (task_id, ordinal, raw_binding, entity_type, source_id) "
+                    "VALUES (?, 0, 'D_99', 'D', '99')", (historical_task_id,),
+                ).lastrowid
+                db.commit()
+            module._run_cli()
+            assert reconcile_task_links()["destination"]["fidelity"]["bitrix_tasks"]["match"]
+            with closing(sqlite3.connect(db_path)) as db:
+                db.execute("UPDATE deal_task_crm_link SET raw_binding = 'L_40' WHERE id = ?", (link_id,))
+                db.commit()
+            audit = reconcile_task_links()["destination"]["load_counts"]["bitrix_task_source_refs"]
+            assert audit["expected_keys"] == 1 and audit["destination_keys"] == 2
+            assert not audit["set_match"] and not audit["semantic_match"]
+            with pytest.raises(SystemExit) as failure:
+                module._run_cli()
+            assert failure.value.code == 2
+            assert capsys.readouterr().err == "import: failed; code=BITRIX_TASK_CONFLICT\n"
         if explicit:
             stages = report["source"]["stages"]
             assert stages["supported_deal_rows"] == 1
@@ -1982,7 +2009,10 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         "OPENED": "Y", "DATE_CREATE": "2024-11-02T10:00:00+03:00",
     }
     _write_jsonl(cache, "bx_deals", [open_deal, {**open_deal, "ID": "31", "TITLE": "Synthetic second deal"}])
-    _write_bitrix_tasks(cache, [_bitrix_task_row(ufCrmTask=["D_30", "D_31", "L_40"])])
+    _write_bitrix_tasks(cache, [
+        _bitrix_task_row(ufCrmTask=["D_30", "D_31", "L_40"]),
+        _bitrix_task_row(task_id="102", responsibleId="8888", ufCrmTask=["D_99"]),
+    ])
     _set_call_primary_deal(cache)
     _write_bitrix_product_sources(cache, [{
         "ID": "61", "OWNER_ID": "30", "OWNER_TYPE": "D", "PRODUCT_ID": "501",
@@ -1999,7 +2029,10 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     attachment = b"synthetic PostgreSQL attachment"
     _write_comment_binary_bundle(cache, [("30", "77", "901", attachment, "fixture.pdf", "application/pdf")])
     monkeypatch.setattr(timeline_storage, "storage_root", lambda: pytest.fail("used shared attachment storage"))
-    _seal_private_cache_for_test(cache, include_tasks=True, binary_v2=True)
+    _seal_private_cache_for_test(cache, include_tasks=True, binary_v2=True, task_pagination={
+        "scope": "visible_to_connection", "api_total": 2, "page_sizes": [2],
+        "task_ids_sha256": hashlib.sha256(b"101\n102").hexdigest(),
+    })
     manifest = json.loads((cache / "private-source-manifest.json").read_bytes())["cache"]
     digests = {name: entry["sha256"] for name, entry in manifest.items()}
     _set_reviewed_route_approval(monkeypatch, tmp_path, {
@@ -2014,11 +2047,11 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     scope_bytes = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests,
         "source": {"format": 1, "capturedAt": captured_at, "cards": [
-            {"entityType": 1, "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
+            {"entityType": 1, "taskIds": [101], "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
                                          "assignedById": 1, "opened": "N"}},
-            {"entityType": 2, "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
+            {"entityType": 2, "taskIds": [101], "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
                                          "categoryId": 21, "assignedById": 1, "opened": "Y"}},
-            {"entityType": 2, "source": {"id": 31, "stageId": source_stage, "stageSemanticId": "P",
+            {"entityType": 2, "taskIds": [101], "source": {"id": 31, "stageId": source_stage, "stageSemanticId": "P",
                                          "categoryId": 21, "assignedById": 1, "opened": "Y"}},
         ]},
     }).encode()
@@ -2103,6 +2136,15 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         assert await rows_snapshot(session) == imported
         assert (await session.execute(task_links)).all() == expected_links
     assert [path for path in attachment_root.rglob("*") if path.is_file()] == [recovered_blob]
+
+    async with pg_factory.begin() as session:
+        historical = DealTask(title="Historical", source_ref="bitrix:task:102")
+        session.add(historical)
+        await session.flush()
+        session.add(DealTaskCrmLink(
+            task_id=historical.id, ordinal=0, raw_binding="D_99", entity_type="D", source_id="99",
+        ))
+    await asyncio.to_thread(module._run_cli)
 
     capsys.readouterr()
     monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
