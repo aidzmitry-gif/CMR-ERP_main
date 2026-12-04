@@ -812,8 +812,13 @@ async def test_one_command_closes_three_months_and_replays_original_report(clien
 async def test_saved_report_reads_only_attested_details_and_refuses_summary_only_receipts(client, db, book):
     org = book[0]
     await setup_policy(client, book, normative_verified=True)
-    command = await reviewed_command(db, org)
-    receipt = await quarter_closing.confirm(db, org, QUARTER, command, "tester")
+    admitted_quantity = {
+        "account": "41.2", "title": "Товары", "dimensions": {"warehouse": "W", "sku": "SKU", "lot": "return:1"},
+        "quantity": Decimal("1.00"), "side": "debit", "posting_date": date(2026, 10, 2),
+    }
+    with patch.object(reports, "report_events", return_value=(admitted_quantity,)):
+        command = await reviewed_command(db, org)
+        receipt = await quarter_closing.confirm(db, org, QUARTER, command, "tester")
     await db.commit()
 
     legacy_snapshot = deepcopy(receipt.snapshot)
@@ -850,7 +855,11 @@ async def test_saved_report_reads_only_attested_details_and_refuses_summary_only
         frozen = await quarter_closing.saved_report(db, org, QUARTER, receipt.id)
         assert frozen["digest"] == receipt.digest
         assert frozen["report"]["organization_id"] == org
-        assert frozen["report"]["trial_balance"] == []
+        [retained_quantity] = frozen["report"]["trial_balance"]
+        assert retained_quantity["account"] == admitted_quantity["account"]
+        assert retained_quantity["dimensions"] == admitted_quantity["dimensions"]
+        assert retained_quantity["debit"] == retained_quantity["closing"] == "0.00"
+        assert retained_quantity["quantity_debit"] == retained_quantity["quantity_closing"] == "1.000000"
         assert (frozen["output_vat"]["start"], frozen["output_vat"]["end"],
                 frozen["output_vat"]["rows"]) == ("2026-10-01", "2026-12-31", [])
         assert (frozen["input_vat"]["start"], frozen["input_vat"]["end"],
@@ -873,7 +882,7 @@ async def test_saved_report_reads_only_attested_details_and_refuses_summary_only
             await quarter_closing.saved_report(db, org, QUARTER, legacy.id)
         assert quarter_closing.result(legacy)["report"] == quarter_closing.result(receipt)["report"]
         for key, change in (
-            ("report_details", {"trial_balance": [{"account": "41", "closing": "1.00"}]}),
+            ("report_details", {"trial_balance": [{**retained_quantity, "quantity_closing": "2.000000"}]}),
             ("input_vat", {"totals_by_status": {"eligible": "99.99"}}),
             ("depreciation_register", {"amount": "99.99"}),
             ("foreign_trade_register", {"rows": [{"id": 1}]}),

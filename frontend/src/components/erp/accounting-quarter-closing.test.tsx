@@ -226,6 +226,70 @@ it("recovers the same accepted command after a lost response and opens its archi
   expect(fetcher.mock.calls.filter(([url]) => url.endsWith(`-status/${key}`))).toHaveLength(1);
 });
 
+it("shows a quantity-only lot in the saved quarter trial balance", async () => {
+  const receipt = { ...closed, receipt_id: 5, digest, request_key: "request", actor: "chief", active: true,
+    created_at: "2026-10-01T10:00:00Z" };
+  const row = {
+    account: "41.2", title: "Товары", currency: "BYN",
+    dimensions: { warehouse: "Минск", sku: "АКБ-12", lot: "return:77" }, off_balance: false,
+    opening: "0.00", debit: "0.00", credit: "0.00", closing: "0.00",
+    quantity_opening: "0.000000", quantity_debit: "1.000000",
+    quantity_credit: "0.000000", quantity_closing: "1.000000",
+  };
+  const legacyRow = {
+    account: row.account, title: row.title, currency: "USD", dimensions: row.dimensions, off_balance: false,
+    opening: "0.00", debit: "0.00", credit: "0.00", closing: "0.00",
+  };
+  const fetcher = vi.fn(async (url: string) => {
+    if (url.includes("-readiness?")) return response(closed);
+    if (url.endsWith("-history")) return response({ ...ready, receipts: [receipt] });
+    expect(url).toBe("/api/accounting/organizations/9/quarters/2026-Q3/financial-closing-history/5/report");
+    return response({ ...receipt, report: {
+      ...reportPeriod, status: "closed_periods", pending_documents: 0,
+      pnl: { profit: "0.00" }, balance: { equity: "0.00", difference: "0.00" },
+      cashflow: { closing: "0.00" }, trial_balance: [row, legacyRow],
+    } });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Открыть сохранённые отчёты" }));
+  const dialog = (await screen.findByText("Сохранённые отчёты")).closest("dialog")!;
+  dialog.open = true;
+  const view = within(dialog);
+  fireEvent.click(view.getByRole("button", { name: "ОСВ" }));
+  expect(view.getByRole("columnheader", { name: "Кол-во дебет" })).toBeVisible();
+  const balance = view.getByRole("row", { name: /BYN.*Склад Минск.*Номенклатура АКБ-12.*Партия return:77/ });
+  const cells = within(balance).getAllByRole("cell");
+  expect(cells.slice(0, 4).map(cell => cell.textContent)).toEqual(["0,00", "0,00", "0,00", "0,00"]);
+  expect(cells.slice(4).map(cell => cell.textContent)).toEqual(["0", "1", "0", "1"]);
+  const legacy = view.getByRole("row", { name: /USD.*Склад Минск.*Номенклатура АКБ-12.*Партия return:77/ });
+  expect(within(legacy).getAllByRole("cell").slice(4).map(cell => cell.textContent)).toEqual(["—", "—", "—", "—"]);
+  expect(view.getByRole("button", { name: "Скачать ОСВ с аналитикой" })).toBeVisible();
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith("financial-closing-history/5/report"))).toHaveLength(1);
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+});
+
+it("keeps the saved trial balance readable when the archive omits export metadata", async () => {
+  const receipt = { ...closed, receipt_id: 5, digest, request_key: "request", actor: "chief", active: true,
+    created_at: "2026-10-01T10:00:00Z" };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("-readiness?")) return response(closed);
+    if (url.endsWith("-history")) return response({ ...ready, receipts: [receipt] });
+    return response({ ...receipt, report: {
+      ...reportPeriod, pnl: { profit: "0.00" }, balance: { equity: "0.00", difference: "0.00" },
+      cashflow: { closing: "0.00" }, trial_balance: [],
+    } });
+  }));
+  show();
+  fireEvent.click(await screen.findByRole("button", { name: "Открыть сохранённые отчёты" }));
+  const dialog = (await screen.findByText("Сохранённые отчёты")).closest("dialog")!;
+  dialog.open = true;
+  const view = within(dialog);
+  fireEvent.click(view.getByRole("button", { name: "ОСВ" }));
+  expect(view.getByText("В сохранённом отчёте нет строк ОСВ.")).toBeVisible();
+  expect(view.queryByRole("button", { name: "Скачать ОСВ с аналитикой" })).not.toBeInTheDocument();
+});
+
 it("shows every native cost posting in a saved 1C sale's basis", async () => {
   const document = "52894c0f-ebe2-11f1-bfcd-010101010000";
   const row = { state: "confirmed", source: `1c:sale-cost:${document}`, number: "0000-000003",

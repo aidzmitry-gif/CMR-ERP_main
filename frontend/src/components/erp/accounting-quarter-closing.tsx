@@ -65,7 +65,9 @@ type Saved = {
   organization_name?: string | null;
   historical?: HistoricalReport;
   report: {
-    from: string; to: string; pnl: { profit: string; income?: string; expenses?: string };
+    from: string; to: string; status?: string; pending_documents?: number;
+    trial_balance?: ExportReport["trial_balance"];
+    pnl: { profit: string; income?: string; expenses?: string };
     balance: { equity: string; difference: string }; cashflow: { opening?: string; closing: string };
     pnl_movements?: { account: string; title: string; amount: string; side: "debit" | "credit"; category: "income" | "expense" }[];
     onec_sales?: { state: "confirmed"; source: string; number: string; entry_id: number; revenue: string; cost: string; gross_profit: string; original_number?: string }[];
@@ -365,6 +367,44 @@ function SavedBalance({ balance, settlements }: { balance: Saved["report"]["bala
   </div>;
 }
 
+function quantity(value?: string) {
+  if (value === undefined) return "—";
+  return value.replace(/(\.\d*?[1-9])0+$|\.0+$/, "$1").replace(".", ",");
+}
+
+function SavedTrialBalance({ rows }: { rows: ExportReport["trial_balance"] }) {
+  const quantityFields = ["quantity_opening", "quantity_debit", "quantity_credit", "quantity_closing"] as const;
+  const hasQuantities = rows.some(row => quantityFields.some(field => Number(row[field] ?? "0") !== 0));
+  const dimensionLabels: Record<string, string> = { warehouse: "Склад", sku: "Номенклатура", lot: "Партия" };
+  return <div className={card}>
+    <h3 className="font-semibold">Оборотно-сальдовая ведомость</h3>
+    {rows.length === 0 ? <p className="mt-2 text-sm text-muted">В сохранённом отчёте нет строк ОСВ.</p>
+      : <div className="mt-2 overflow-x-auto"><table className="w-full text-right text-sm tabular-nums">
+        <thead><tr>{["Счёт и аналитика", "На начало", "Дебет", "Кредит", "На конец",
+          ...(hasQuantities ? ["Кол-во на начало", "Кол-во дебет", "Кол-во кредит", "Кол-во на конец"] : [])].map(label =>
+          <th className={`whitespace-nowrap px-2 py-1 ${label === "Счёт и аналитика" ? "sticky left-0 z-20 bg-surface text-left" : ""}`} key={label} scope="col">{label}</th>)}</tr></thead>
+        <tbody>{rows.map(row => {
+          const dimensions = Object.entries(row.dimensions).map(([key, value]) =>
+            `${dimensionLabels[key] ?? key} ${value}`,
+          );
+          return <tr key={`${row.account}/${row.currency}/${JSON.stringify(row.dimensions)}`} className="border-t border-line">
+            <th className="sticky left-0 z-10 w-32 min-w-32 bg-surface px-2 py-1 text-left sm:w-64 sm:min-w-64" scope="row">
+              <span className="break-words">{row.account} · {row.title}</span>
+              <span className="block text-xs font-normal text-muted">{row.currency}</span>
+              {dimensions.length > 0 && <span className="block break-words text-xs font-normal text-muted">{dimensions.join(" · ")}</span>}
+            </th>
+            {[row.opening, row.debit, row.credit, row.closing].map((amount, slot) =>
+              <td className="whitespace-nowrap px-2 py-1" key={slot}>{money(amount)}</td>)
+            }
+            {hasQuantities && quantityFields.map(field =>
+              <td className="whitespace-nowrap px-2 py-1" key={field}>{quantity(row[field])}</td>)
+            }
+          </tr>;
+        })}</tbody>
+      </table></div>}
+  </div>;
+}
+
 function ReportAmounts({ rows }: { rows: readonly (readonly [string, number])[] }) {
   return <dl className="my-2 space-y-1 text-sm">{rows.map(([label, amount]) =>
     <div key={label} className="flex flex-wrap justify-between gap-x-3">
@@ -506,6 +546,7 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
   const historical = saved.historical;
   const reports: [ReportKind, string][] = [["pnl", "ОПиУ"], ["balance", "Баланс"], ["cashflow", "ДДС"]];
   if (historical) reports.push(["trial", "ОСВ"], ["vat", "НДС"]);
+  else if (Array.isArray(saved.report.trial_balance)) reports.push(["trial", "ОСВ"]);
   const breakdown = useMemo(() => pnlAccounts(saved.report.pnl_movements ?? []), [saved.report.pnl_movements]);
   const sources = Object.values(saved.late_cost_reviews ?? {}).flatMap(review => review.entries)
     .filter(source => source.source.startsWith("procurement:additional-expense:"));
@@ -514,6 +555,7 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [reportKind, setReportKind] = useState<ReportKind>("pnl");
+  const ordinaryTrial = reportKind === "trial" && !historical && Array.isArray(saved.report.trial_balance);
   const dialog = useRef<HTMLDialogElement | null>(null);
   const origin = useRef<HTMLButtonElement | null>(null);
   const sourceHeading = useRef<HTMLHeadingElement | null>(null);
@@ -543,6 +585,20 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Не удалось скачать ОСВ.");
     } finally { setPending(false); }
+  }
+
+  function downloadSavedTrial() {
+    const { trial_balance: rows, status, pending_documents: pendingDocuments } = saved.report;
+    if (!Array.isArray(rows) || typeof status !== "string" || typeof pendingDocuments !== "number"
+        || !Number.isSafeInteger(pendingDocuments) || pendingDocuments < 0) return;
+    downloadTrialBalance({
+      organization_id: saved.organization_id,
+      from: saved.report.from,
+      to: saved.report.to,
+      status,
+      pending_documents: pendingDocuments,
+      trial_balance: rows,
+    });
   }
 
   async function openOnec(row: NonNullable<Saved["report"]["onec_sales"]>[number], trigger: HTMLButtonElement) {
@@ -594,7 +650,7 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
 
   return <dialog ref={dialog} aria-labelledby="quarter-saved-report" aria-modal="true" onCancel={event => { event.preventDefault(); onClose(); }}
     style={{ position: "fixed", inset: "50% auto auto 50%", transform: "translate(-50%, -50%)", margin: 0 }}
-    className="max-h-[min(85dvh,44rem)] w-[calc(100%_-_1.5rem)] max-w-xl overflow-auto rounded-xl border border-line bg-surface p-4 text-ink shadow-xl backdrop:bg-black/45 sm:p-6">
+    className={`max-h-[min(85dvh,44rem)] w-[calc(100%_-_1.5rem)] ${ordinaryTrial ? "max-w-6xl" : "max-w-xl"} overflow-auto rounded-xl border border-line bg-surface p-4 text-ink shadow-xl backdrop:bg-black/45 sm:p-6`}>
     <h2 id="quarter-saved-report" className="text-xl font-semibold">Сохранённые отчёты</h2>
     <p className="mt-1 text-sm text-muted">Протокол № {saved.receipt_id}{historical ? " · Сверено с 1С" : active ? "" : " · Исторический"}</p>
     <p className="mt-1 flex flex-wrap gap-x-2 text-sm text-muted">
@@ -663,6 +719,12 @@ function SavedQuarterReport({ saved, active, onClose }: { saved: Saved; active: 
         </details>)}
         <Button variant="secondary" disabled={pending} onClick={() => void downloadHistoricalTrial()}>Скачать ОСВ с аналитикой</Button>
       </div>}
+      {reportKind === "trial" && !historical && Array.isArray(saved.report.trial_balance) && <>
+        <SavedTrialBalance rows={saved.report.trial_balance} />
+        {typeof saved.report.status === "string" && typeof saved.report.pending_documents === "number"
+          && Number.isSafeInteger(saved.report.pending_documents) && saved.report.pending_documents >= 0
+          && <Button variant="secondary" onClick={downloadSavedTrial}>Скачать ОСВ с аналитикой</Button>}
+      </>}
       {reportKind === "vat" && historical && <div className={card}>
         <h3 className="font-semibold">Регистр НДС</h3>
         {([
