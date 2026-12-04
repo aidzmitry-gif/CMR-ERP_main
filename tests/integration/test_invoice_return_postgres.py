@@ -1399,6 +1399,8 @@ async def test_return_credit_fully_offsets_debt_without_cash_payout(issuance_pg)
 
 @pytest.mark.asyncio
 async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuance_pg):  # noqa: F811
+    import asyncio
+
     api, factory = issuance_pg
     context = await _r998_prepare(api, factory)
     first_intake = await _r998_receive_return(context, "2.00")
@@ -1408,7 +1410,37 @@ async def test_two_return_credits_are_paid_from_three_imported_bank_lines(issuan
     payment_ids, cash_before_returns = await _r998_pay_invoice(context, before_payment.json()["receivable"])
     assert len(set(payment_ids)) == 2
 
-    first_plan, first_return = await _r998_post_return(context, first_intake)
+    commands = []
+    plans = []
+    for body in (first_intake["body"], {**first_intake["body"], "request_key": str(uuid4())}):
+        preview = await api.post(first_intake["path"] + "/preview", json=body)
+        assert preview.status_code == 200, preview.text
+        plans.append(preview.json())
+        commands.append({**body, "expected_basis_digest": plans[-1]["basis_digest"]})
+
+    confirm_path = first_intake["path"] + "/confirm"
+    confirmations = await asyncio.gather(*(api.post(confirm_path, json=command) for command in commands))
+    assert sorted(response.status_code for response in confirmations) == [201, 409], [
+        response.text for response in confirmations
+    ]
+    winner = next(index for index, response in enumerate(confirmations) if response.status_code == 201)
+    first_plan = plans[winner]
+    first_post = confirmations[winner].json()
+    assert first_post["replayed"] is False
+    first_return = first_post["receipt"]
+    replay = await api.post(confirm_path, json=commands[winner])
+    assert replay.status_code == 201 and replay.json()["replayed"] is True, replay.text
+    assert replay.json()["receipt"] == {**first_return, "replayed": True}
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == context["org"],
+            ShipmentReturnAccountingReceipt.intake_request_key == first_intake["intake_key"],
+        )) == 1
+        return_entries = (await session.scalars(select(Entry.id).where(
+            Entry.organization_id == context["org"], Entry.operation == "customer_return",
+        ))).all()
+        assert len(return_entries) == 1 and return_entries == first_return["posting_entry_ids"]
+
     assert first_plan["receivable"]["amount_byn"] == "60.00"
     assert first_return["return_credit"]["amount_byn"] == "180.00"
     assert first_return["return_credit"]["applied_to_debt_byn"] == "60.00"

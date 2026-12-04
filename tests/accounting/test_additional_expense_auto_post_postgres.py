@@ -24,6 +24,7 @@ from modules.accounting.additional_expense_auto_post import (
 from modules.accounting.closing_commands import checksum
 from modules.accounting.expense_models import ExpenseArticle, ExpenseGroup
 from modules.accounting.models import Account, Audit, Entry, Line, Policy
+from modules.procurement.additional_expenses import AdditionalExpenseRevision
 from modules.procurement.supplier_contracts import SupplierContract
 from tests.accounting.test_additional_expense_sources import expense
 from tests.accounting.test_expense_worker_reopen_quarter_postgres import _close_quarter
@@ -500,6 +501,62 @@ async def test_registered_expense_recovery_closes_q3_from_saved_report(issuance_
         ))).all()
         assert [row.id for row in entries] == [entry_id]
     assert await services.event_bus.relay_pending(factory, services, event_types={REGISTRATION_EVENT}) == 0
+
+
+@pytest.mark.asyncio
+async def test_late_september_service_cannot_change_closed_q3(issuance_pg, pg_book):
+    api, factory = issuance_pg
+    api.headers.update({"X-User": "tester", "X-Expected-Principal": "tester"})
+    org = pg_book[0]
+    accounting = f"/accounting/organizations/{org}"
+    expense_path = f"/procurement/organizations/{org}/additional-expenses"
+    contract_id, articles = await _seed_expense_quarter(factory, org, {"SERVICE": "Services"})
+
+    closed, report_url, archived, _ = await _close_quarter(api, accounting)
+    assert [row["month"] for row in closed["months"]] == ["2026-07", "2026-08", "2026-09"]
+
+    async with factory() as session:
+        entries_before = (await session.execute(select(Entry.id, Entry.source, Entry.digest).where(
+            Entry.organization_id == org,
+        ).order_by(Entry.id))).all()
+        lines_before = (await session.execute(select(Line.id, Line.entry_id, Line.amount).join(
+            Entry, Entry.id == Line.entry_id,
+        ).where(Entry.organization_id == org).order_by(Line.id))).all()
+
+    source = expense(
+        supplier="supplier1", contract="AUTO-Q3", invoice_reference="ERP-Q3-LATE-SERVICE",
+        amount="100.00", expense_scope="period", receipt_lines=[],
+        operation_date="2026-09-10", document_date="2026-09-12",
+        expense_lines=[{
+            "line_number": 1, "description": "Late September service", "evidence": "Synthetic original",
+            "net_amount": "100.00", "input_vat": "0.00",
+        }],
+        registration={
+            "supplier_id": 1, "supplier_unp": "190000001", "contract_id": contract_id,
+            "expense_articles_by_line": {"1": articles["SERVICE"]},
+        },
+    )
+    command = {"key": "quarter-late-service", "document": source}
+    for _ in range(2):
+        refused = await api.post(expense_path, json=command)
+        assert refused.status_code == 409, refused.text
+        assert "Source affects a closed period" in refused.json()["detail"]
+
+    async with factory() as session:
+        entries_after = (await session.execute(select(Entry.id, Entry.source, Entry.digest).where(
+            Entry.organization_id == org,
+        ).order_by(Entry.id))).all()
+        lines_after = (await session.execute(select(Line.id, Line.entry_id, Line.amount).join(
+            Entry, Entry.id == Line.entry_id,
+        ).where(Entry.organization_id == org).order_by(Line.id))).all()
+        assert await session.scalar(select(AdditionalExpenseRevision.id).limit(1)) is None
+        assert await session.scalar(select(OutboxEvent.id).where(
+            OutboxEvent.event_type == REGISTRATION_EVENT,
+        ).limit(1)) is None
+
+    assert entries_after == entries_before
+    assert lines_after == lines_before
+    assert (await api.get(report_url)).json() == archived
 
 
 @pytest.mark.asyncio
