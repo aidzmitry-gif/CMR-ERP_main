@@ -168,7 +168,7 @@ async def _verified_byn_resale_origin(session, org, saved, part, batch, allocati
     return {"customer_return_origin": returned, **({"booked_return_groups": sealed["groups"]} if has_cost else {})}
 
 
-async def _split_purchase_return_costs(session, org, saved, allocation, sources, *, foreign):
+async def _split_purchase_return_costs(session, org, saved, allocation, sources, *, foreign, weighted):
     error = "Нет однозначной связи партии отгрузки со строкой поступления."
     locators = {(batch["receipt_line_id"], batch["source_movement_id"]) for batch in sources}
     primary = {batch.get("primary_source_line") for batch in sources}
@@ -178,13 +178,14 @@ async def _split_purchase_return_costs(session, org, saved, allocation, sources,
     locator_quantities = {(batch["receipt_line_id"], batch["source_movement_id"]): _qty(batch["qty"])
                           for batch in sources}
     expected_cost = valuation._units(allocation["original_cogs_byn"])
-    if expected_cost:
-        if not await session.scalar(text("""
-            SELECT to_regprocedure('accounting.monetary_purchase_return_slices(integer,integer,text,text)') IS NOT NULL
-        """)):
+    if expected_cost or weighted:
+        function = "weighted_purchase_return_slices" if weighted else "monetary_purchase_return_slices"
+        if not await session.scalar(text("SELECT to_regprocedure(:signature) IS NOT NULL"), {
+            "signature": f"accounting.{function}(integer,integer,text,text)",
+        }):
             raise service.AccountingError(error)
-        shares = (await session.execute(text("""
-            SELECT * FROM accounting.monetary_purchase_return_slices(:org,:shipment,:source,:lot)
+        shares = (await session.execute(text(f"""
+            SELECT * FROM accounting.{function}(:org,:shipment,:source,:lot)
         """), {"org": org, "shipment": saved.id, "source": allocation["line_source"], "lot": allocation["lot"]})).all()
         amounts = {(row.receipt_line_id, row.source_movement_id): format(row.original_byn, ".2f") for row in shares}
         if (len(shares) != len(sources) or
@@ -226,6 +227,9 @@ async def original_basis(session, org, receipt, *, cost_as_of=None, core=None):
         posted, origins = _verified_foreign_amounts(saved, receipt, terms)
     else:
         posted = {r["line_no"]: r for r in saved.snapshot["commercial"]}
+    weighted_lots = {(cost["inventory_dimensions"]["warehouse"], cost["inventory_dimensions"]["sku"],
+                      cost["inventory_dimensions"]["lot"]) for cost in saved.snapshot["costs"]
+                     if cost.get("method") == "weighted_average"}
     physical = {r["source"]: r for r in act["lines"]}
     costs = defaultdict(lambda: [0, 0])
     for r in saved.snapshot["mapping"]:
@@ -269,7 +273,10 @@ async def original_basis(session, org, receipt, *, cost_as_of=None, core=None):
                     raise service.AccountingError("Количество, единица или основание партии не подтверждены.")
                 shares = None
                 if len(sources) > 1:
-                    shares = await _split_purchase_return_costs(session, org, saved, allocation, sources, foreign=foreign)
+                    weighted = (part["warehouse"], row["sku_code"], allocation["lot"]) in weighted_lots
+                    shares = await _split_purchase_return_costs(
+                        session, org, saved, allocation, sources, foreign=foreign, weighted=weighted,
+                    )
                 for batch in sources:
                     origin = _verified_foreign_origin(origins, part, batch) if foreign else {}
                     if not foreign and not batch.get("primary_source_line"):
@@ -389,6 +396,9 @@ def attach_late_costs(lines, costs, pages, *, supports_reversed_splits=False, di
                     raise service.AccountingError("Не подтверждены товар, склад и лот позднего расхода.")
                 matches = [lot for lot in by_origin.get((primary, dims["sku"], dims["warehouse"], dims["lot"]), [])
                            if lot["line_source"] == source.get("split_line_source")]
+                if "split_receipt_line_id" in source:
+                    matches = [lot for lot in matches if lot["receipt_line_id"] == source["split_receipt_line_id"]
+                               and lot["source_movement_id"] == source["split_source_movement_id"]]
                 if len(matches) != 1 or entry_id not in postings or source["shipment_entry_id"] != entry_id:
                     raise service.AccountingError("Партия распределённого расхода отсутствует в исходной выдаче.")
                 lot, = matches

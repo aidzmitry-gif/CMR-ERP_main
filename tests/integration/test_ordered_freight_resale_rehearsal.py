@@ -410,6 +410,163 @@ async def test_freight_after_native_weighted_issue_posts_to_sold_and_remaining_i
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("purchase_amount,expenses,sale_cost,slice_costs,return_costs,next_cost", [
+    pytest.param("150.00", ("100.03", "0.03"), ("100.02", "40.02"),
+                 (("30.00", "20.01"), ("30.00", "20.01")),
+                 (("15.00", "10.01", "25.01"), ("15.00", "10.01", "25.01"), ("15.00", "10.00", "25.00")),
+                 ("225.06", "50.01"), id="residual-cent"),
+    pytest.param("0.03", ("0.06", "0.03"), ("0.05", "0.04"),
+                 (("0.00", "0.02"), ("0.01", "0.02")),
+                 (("0.00", "0.01", "0.01"), ("0.01", "0.01", "0.02"), ("0.00", "0.01", "0.01")),
+                 ("0.11", "0.02"), id="original-zero-with-freight"),
+])
+async def test_weighted_freight_return_keeps_two_receipt_slices(
+    issuance_pg, monkeypatch, purchase_amount, expenses, sale_cost, slice_costs, return_costs, next_cost,  # noqa: F811
+):
+    api, factory = issuance_pg
+    core = api._transport.app.state.core
+    first_day, second_day = date(2026, 9, 1), date(2026, 9, 2)
+    today = datetime.now(ZoneInfo("Europe/Minsk")).date()
+    origins = []
+
+    async def receive_in_two_parts(http, session, ids, quantity, **options):
+        assert quantity == "10.00"
+        first = await _accepted_origin(http, session, ids, "2.00", purchase_quantity=quantity,
+                                       source_dates=(first_day.isoformat(), first_day.isoformat()), **options)
+        command = PrimaryReceiptCommand.model_validate({
+            "request_key": str(uuid4()), "expected_version": 1,
+            "warehouse_id": first["warehouse_id"], "warehouse": first["warehouse_name"],
+            "arrival_date": second_day.isoformat(), "evidence": "Synthetic second delivery of the same acquisition",
+            "lines": [{"position": 1, "sku_code": ids["code"], "quantity": "8.00"}],
+        })
+        second = await create_from_primary(
+            session, core, CurrentUser("issuer", ["director"]), ids["org"], first["purchase_document_id"], command,
+        )
+        receipt_line_id = second.line_bindings[0]["receipt_line_id"]
+        line = await session.get(ReceiptLine, receipt_line_id)
+        assert line is not None
+        line.accepted_qty, line.rejected_qty = Decimal("8.00"), Decimal("0.00")
+        await session.commit()
+        accepted = await http.post(f"/wms/receipts/{second.receipt_id}/accept")
+        assert accepted.status_code == 200, accepted.text
+        movement_id = await session.scalar(select(StockMovement.id).where(
+            StockMovement.receipt_line_id == receipt_line_id, StockMovement.kind == "in",
+        ))
+        assert movement_id is not None
+        origins.extend([first, {**first, "receipt_line_id": receipt_line_id, "source_movement_id": movement_id}])
+        return first
+
+    async def reserve_split_sale(ids, base):
+        body, _ = await issue_invoice_command(api, ids, base, key=str(uuid4()))
+        body["allocations"] = [
+            {"line_no": 1, "warehouse": "NATIVE", "qty": "10.00",
+             "origin_slices": [_slice(origins[0], "2.00"), _slice(origins[1], "8.00")]},
+            {"line_no": 1, "warehouse": "SECOND", "qty": "5.00"},
+        ]
+        return await issue_invoice(api, ids, body)
+
+    monkeypatch.setattr("tests.integration._invoice_issue_quarter._accepted_origin", receive_in_two_parts)
+    world = await _world(api, factory, mode="wms", accountant=True, arrival_date=first_day.isoformat(),
+                         purchase_net_amount=purchase_amount, issue_sale=reserve_split_sale)
+    org = world["ids"]["org"]
+    _actor(api, world, "wms")
+    invoice = await _issued_snapshot(factory, world)
+    core.config = core.config.model_copy(update={
+        "seller_name": invoice["seller"]["name"], "seller_unp": invoice["seller"]["unp"],
+    })
+    async with factory.begin() as session:
+        session.add(ContractTemplate(
+            code="weighted-multi-receipt", name="Weighted shipment contract", body="<p>{{number}}</p>",
+        ))
+    deal = f"/sales/deals/{world['ids']['deal']}"
+    linked = await api.patch(deal, json={"counterparty_id": invoice["buyer"]["counterparty_id"]})
+    assert linked.status_code == 200, linked.text
+    contract = await api.post(deal + "/contract", json={"template_code": "weighted-multi-receipt"})
+    assert contract.status_code == 201, contract.text
+    contract_id = contract.json()["id"]
+    approved = await api.post(f"/sales/documents/{contract_id}/decide", json={"approved": True})
+    assert approved.status_code == 200, approved.text
+    packaged = await api.post(deal + "/send-package", json={"invoice_id": world["document_id"], "contract_id": contract_id})
+    assert packaged.status_code == 200 and not packaged.json()["sent"], packaged.text
+
+    await seed_shipment_accounts(factory, org)
+    policy_id = await _q3_policy(
+        api, factory, org, auto_shipments=True, late_transport=True, auto_expenses=True,
+        inventory_method="weighted_average",
+    )
+    [lot] = (await _post_receipt_lot_costs(
+        api, factory, org, policy_id, [{**world, "receipt_quantity": "2.00"}], on=second_day,
+    )).values()
+    async with factory() as session:
+        receipt_lines = [await session.get(ReceiptLine, origin["receipt_line_id"]) for origin in origins]
+        assert len({line.id for line in receipt_lines}) == 2
+        assert {line.batch_ref for line in receipt_lines} == {lot}
+
+    endpoint, issue = await _one_native_partial(api, world, "2.00")
+    shipped_slices = [_slice(origin, "2.00") for origin in origins]
+    issue["operation_date"] = "2026-09-03"
+    issue["lines"][0]["qty"] = "4.00"
+    issue["lines"][0]["origin_slices"] = shipped_slices
+    response = await api.post(endpoint, json=issue)
+    assert response.status_code == 201, response.text
+    issued = response.json()
+    [physical] = issued["snapshot"]["lines"]
+    assert physical["origin_slices"] == shipped_slices
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+
+    await _register_ordered_carrier_expenses(api, factory, world, date(2026, 9, 4), amounts=expenses)
+    accounting_root = f"/accounting/organizations/{org}/shipments/{issued['source_key']}"
+    report = await api.get(f"/accounting/organizations/{org}/reports/shipment-profit", params={
+        "start": "2026-09-03", "end": "2026-09-04", "deal_id": world["ids"]["deal"], "include_late_costs": True,
+    })
+    assert report.status_code == 200, report.text
+    [sale] = report.json()["rows"]
+    assert (sale["with_late_costs"]["cogs_byn"], sale["with_late_costs"]["late_cost_byn"]) == sale_cost
+
+    basis = await api.get(accounting_root + "/return-basis", params={"cost_as_of": today.isoformat()})
+    assert basis.status_code == 200, basis.text
+    [basis_line] = basis.json()["lines"]
+    first_id, second_id = (origin["receipt_line_id"] for origin in origins)
+    assert {row["receipt_line_id"]: (row["original_cogs_byn"], row["posted_late_cost_byn"])
+            for row in basis_line["lots"]} == dict(zip((first_id, second_id), slice_costs, strict=True))
+    assert len({row["primary_source_line"] for row in basis_line["lots"]}) == 1
+
+    context = {"api": api, "factory": factory, "world": world, "org": org, "today": today,
+               "policy_id": policy_id, "acts": [issued], **await _r998_return_baseline(api, factory, world, issued, today)}
+    wms_root = f"/wms/organizations/{org}/shipments/{issued['source_key']}"
+    for receipt_line_id, cost in zip((first_id, second_id, second_id), return_costs, strict=True):
+        _actor(api, world, "wms")
+        intake = await api.get(wms_root + "/return-intake-basis")
+        assert intake.status_code == 200, intake.text
+        [selected] = [row for row in intake.json()["lots"] if row["receipt_line_id"] == receipt_line_id]
+        context["selected_lot"] = selected
+        prepared = await _r998_receive_return(context, "1.00")
+        _, returned = await _r998_post_return(context, prepared)
+        [line] = returned["lines"]
+        assert (line["receipt_line_id"], line["source_movement_id"]) == (receipt_line_id, selected["source_movement_id"])
+        assert (line["original_cogs_byn"], line["late_cogs_byn"], line["restored_cost_byn"]) == cost
+        await _admit_verified_return(context, prepared, returned)
+
+    endpoint, issue = await _one_native_partial(api, world, "2.00")
+    issue["operation_date"] = today.isoformat()
+    next_sale = await api.post(endpoint, json=issue)
+    assert next_sale.status_code == 201, next_sale.text
+    assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 1
+    async with factory() as session:
+        assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == issued["source_key"],
+        )) == 3
+        shipment = await session.scalar(select(ShipmentAccountingReceipt).where(
+            ShipmentAccountingReceipt.organization_id == org, ShipmentAccountingReceipt.act_digest == next_sale.json()["digest"],
+        ))
+        assert shipment is not None
+        [cost] = shipment.snapshot["costs"]
+        assert Decimal(cost["book_quantity"]) == 9
+        assert (cost["book_value_byn"], cost["issue_cost_byn"]) == next_cost
+
+
+@pytest.mark.asyncio
 async def test_ordered_freight_resale_return_before_reversal(issuance_pg, monkeypatch):  # noqa: F811
     api, factory = issuance_pg
     core = api._transport.app.state.core

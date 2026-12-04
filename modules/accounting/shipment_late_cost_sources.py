@@ -82,6 +82,12 @@ async def weighted_return_adjustments(session, org_id, cutoff, shipment, lines):
                IS NOT NULL
     """)):
         return None
+    sliced = await session.scalar(text("""
+        SELECT to_regprocedure(
+            'accounting.weighted_freight_return_sources(integer,integer,text,text,jsonb,date,integer,integer,integer)'
+        ) IS NOT NULL
+    """))
+    locator_arguments = ",s.receipt_line_id,s.source_movement_id" if sliced else ""
     await service.lock_organization(session, org_id)
     scopes = []
     for line in lines:
@@ -89,15 +95,18 @@ async def weighted_return_adjustments(session, org_id, cutoff, shipment, lines):
             cost = costs.get((lot["warehouse"], line["sku"], lot["lot"]))
             if cost is not None:
                 scopes.append({"line_source": lot["line_source"], "account": cost["account"],
-                               "dimensions": cost["inventory_dimensions"], "primary_source": lot["primary_source_line"]})
+                               "dimensions": cost["inventory_dimensions"], "primary_source": lot["primary_source_line"],
+                               "receipt_line_id": lot["receipt_line_id"], "source_movement_id": lot["source_movement_id"]})
     try:
         async with session.begin_nested():
-            rows = (await session.execute(text("""
-                SELECT s.line_source,s.dimensions,s.primary_source,part.value AS allocation
+            rows = (await session.execute(text(f"""
+                SELECT s.line_source,s.dimensions,s.primary_source,s.receipt_line_id,s.source_movement_id,
+                       part.value AS allocation
                 FROM jsonb_to_recordset(CAST(:scopes AS jsonb))
-                  s(line_source text,account text,dimensions jsonb,primary_source text)
+                  s(line_source text,account text,dimensions jsonb,primary_source text,
+                    receipt_line_id integer,source_movement_id integer)
                 CROSS JOIN LATERAL jsonb_array_elements(accounting.weighted_freight_return_sources(
-                  :org,:shipment,s.line_source,s.account,s.dimensions,:cutoff,NULL
+                  :org,:shipment,s.line_source,s.account,s.dimensions,:cutoff,NULL{locator_arguments}
                 )) part(value)
                 ORDER BY part.value->>'posting_date',(part.value->>'expense_entry_id')::integer,s.line_source
             """), {"org": org_id, "shipment": shipment.id, "cutoff": cutoff,
@@ -121,6 +130,8 @@ async def weighted_return_adjustments(session, org_id, cutoff, shipment, lines):
             "shipment_receipt_id": shipment.id, "split_inventory_dimensions": row.dimensions,
             "split_line_source": row.line_source, "split_cost_allocations": parts,
             "receipt_id": receipt_id, "receipt_version": version, "receipt_line_number": line_number,
+            **({"split_receipt_line_id": row.receipt_line_id,
+                "split_source_movement_id": row.source_movement_id} if sliced else {}),
         }))
     return adjustments
 
