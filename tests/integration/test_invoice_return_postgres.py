@@ -1171,6 +1171,81 @@ async def test_return_intake_from_deal_handoff_task_is_bound_and_replayed_once(i
             ShipmentReturnIntake.source_key == act["source_key"],
         )) == 1
 
+    _actor(api, world, "wms")
+    quality_path = (
+        f"/wms/organizations/{org}/shipments/{act['source_key']}/return-intakes/{intake_key}/quality"
+    )
+    pending = await api.get(quality_path)
+    assert pending.status_code == 200, pending.text
+    pending_line, = pending.json()["lines"]
+    quality = await api.post(quality_path, json={
+        "request_key": str(uuid4()), "warehouse_id": lot["warehouse_id"],
+        "expected_intake_digest": intake.json()["receipt"]["record_digest"], "expected_state": "pending",
+        "decision_reason": "Synthetic quality control for the return-task receipt",
+        "evidence_refs": [f"test:return-task-qc:{intake_key}"],
+        "lines": [{
+            "intake_line_id": pending_line["intake_line_id"],
+            "line_source": pending_line["line_source"], "lot": pending_line["lot"],
+            "receipt_line_id": pending_line["receipt_line_id"],
+            "source_movement_id": pending_line["source_movement_id"],
+            "expected_quantity": pending_line["expected_quantity"],
+            "ready_for_available_stock_quantity": pending_line["expected_quantity"],
+            "rework_quantity": "0", "return_to_supplier_quantity": "0", "writeoff_quantity": "0",
+        }],
+    })
+    assert quality.status_code == 201, quality.text
+    assert not quality.json()["stock_effect"] and not quality.json()["accounting_effect"]
+
+    async with factory() as session:
+        entries_before_return = await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org,
+        ))
+        assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        )) == 0
+    prepared = {
+        "path": f"{context['shipment_path']}/return-intakes/{intake_key}/accounting",
+        "intake_key": intake_key,
+        "quality_digest": quality.json()["quality_decision"]["decision_digest"],
+        "body": {"request_key": str(uuid4()), "posting_date": context["today"].isoformat()},
+    }
+    _actor(api, world, "accounting")
+    plan, returned = await _r998_post_return(context, prepared)
+    [returned_line] = returned["lines"]
+    assert returned_line["restored_cost_byn"] == plan["totals"]["restored_cost_byn"]
+
+    async with factory() as session:
+        stock_before_admission = await session.scalar(select(func.count()).select_from(StockMovement))
+    admission = await _admit_verified_return(context, prepared, returned)
+    [admitted_line] = admission["lines"]
+    assert (admitted_line["accounting_line_id"], admitted_line["quantity"], admitted_line["lot"]) == (
+        returned_line["accounting_line_id"], "2.00", f"return:{returned_line['quality_line_id']}",
+    )
+    async with factory() as session:
+        entry = await session.get(Entry, returned["posting_entry_id"])
+        inventory = await session.get(Line, returned_line["accounting_line_id"])
+        accounting_receipt = await session.scalar(select(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        ))
+        assert entry is not None and inventory is not None and accounting_receipt is not None
+        assert (entry.operation, inventory.entry_id, inventory.side) == (
+            "customer_return", entry.id, "debit",
+        )
+        assert (inventory.quantity, inventory.amount, inventory.dimensions["lot"]) == (
+            Decimal("2.00"), Decimal(plan["totals"]["restored_cost_byn"]), admitted_line["lot"],
+        )
+        assert accounting_receipt.anchor_entry_id == entry.id
+        assert await session.scalar(select(func.count()).select_from(Entry).where(
+            Entry.organization_id == org,
+        )) == entries_before_return + 1
+        assert await session.scalar(select(func.count()).select_from(ShipmentReturnAccountingReceipt).where(
+            ShipmentReturnAccountingReceipt.organization_id == org,
+            ShipmentReturnAccountingReceipt.source_key == act["source_key"],
+        )) == 1
+        assert await session.scalar(select(func.count()).select_from(StockMovement)) == stock_before_admission + 1
+
 
 async def _r998_pay_invoice(context, receivable):
     api, org = context["api"], context["org"]
