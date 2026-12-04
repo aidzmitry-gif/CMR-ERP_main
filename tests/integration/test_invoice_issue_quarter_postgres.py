@@ -1225,6 +1225,7 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa
 ):
     from hashlib import sha256
 
+    from modules.sales.invoice_settlements import InvoiceSettlement
     from tests.integration._invoice_issue_quarter import (
         _actor,
         _cargo_issue_payload,
@@ -1421,6 +1422,30 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa
     )
     assert first_issue.status_code == 201 and first_issue.json()["state"] == "issued", first_issue.text
 
+    invoice_id = world["document_id"]
+    invoice_path = f"/sales/organizations/{org}/invoices/{invoice_id}"
+    async with factory() as session:
+        [buyer_line] = (await session.scalars(select(Line).join(Entry).where(
+            Entry.organization_id == org, Entry.operation == "inventory_sale",
+            Line.account_code == "62", Line.side == "debit",
+        ))).all()
+        assert buyer_line.dimensions["settlement_document"] == f"sales:document:{invoice_id}"
+        settlement_dimensions = dict(buyer_line.dimensions)
+    payment_source = "first-partial-invoice-payment"
+    bank_entry_id = await bank(
+        api, (org, policy_id), f"sales:document:{invoice_id}", source=payment_source,
+        day=day, amount="480.10", dimensions=settlement_dimensions,
+    )
+    allocation = await api.post(f"{invoice_path}/settlements", json={
+        "bank_entry_id": bank_entry_id, "source_key": payment_source, "amount": "480.10",
+        "evidence": "Synthetic proceeds from the first partial delivery",
+    })
+    assert allocation.status_code == 201, allocation.text
+    payment_before_cancellation = await api.get(f"{invoice_path}/payment-summary")
+    assert payment_before_cancellation.status_code == 200, payment_before_cancellation.text
+    payment_snapshot = payment_before_cancellation.json()
+    assert payment_snapshot["net_received"] == "480.10"
+
     _actor(api, world, "accounting")
     second_print_after_issue = await api.get(second_url, params=second_params)
     assert second_print_after_issue.status_code == 200, second_print_after_issue.text
@@ -1462,6 +1487,9 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa
     assert obsolete["state"] == "blocked" and obsolete["paper"]["state"] == "cancelled"
     cancelled_print = await api.get(second_url, params=second_params)
     assert cancelled_print.status_code == 409, cancelled_print.text
+    _actor(api, world, "wms")
+    after_cancellation = await api.get(f"{invoice_path}/payment-summary")
+    assert after_cancellation.status_code == 200 and after_cancellation.json() == payment_snapshot, after_cancellation.text
 
     replacement = await prepare("000265", electronic=mixed_waybill)
     if not mixed_waybill:
@@ -1536,6 +1564,18 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa
     assert await core.event_bus.relay_pending(factory, core.services, event_types=[shipment_auto_post.EVENT_TYPE]) == 2
     assert [row.anchor_entry_id for row in await postings()] == entry_ids
 
+    final_payment = await api.get(f"{invoice_path}/payment-summary")
+    assert final_payment.status_code == 200 and final_payment.json() == payment_snapshot, final_payment.text
+    final_receivable = await api.get(f"{invoice_path}/posted-receivable")
+    assert final_receivable.status_code == 200 and final_receivable.json()["amount"] == "480.09", final_receivable.text
+    async with factory() as session:
+        [settlement] = (await session.scalars(select(InvoiceSettlement).where(
+            InvoiceSettlement.organization_id == org,
+        ))).all()
+        assert (settlement.document_id, settlement.bank_entry_id, settlement.amount) == (
+            invoice_id, bank_entry_id, Decimal("480.10"),
+        )
+
     _actor(api, world, "accounting")
     vat_rows = await api.get(f"{book}/output-vat-lines", params={
         "start": "2026-09-01", "end": "2026-09-30", "review": "unregistered",
@@ -1579,6 +1619,7 @@ async def test_two_partial_tn_cargos_reprepare_second_after_first_issue(  # noqa
     saved_report = archive.json()
     assert saved_report["digest"] == receipt["digest"]
     assert saved_report["report"]["balance"]["difference"] == "0.00"
+    assert saved_report["report"]["cashflow"]["closing"] == "480.10"
     pnl = saved_report["report"]["pnl"]
     assert (pnl["income"], pnl["expenses"], pnl["profit"]) == ("800.16", "80.00", "720.16")
     assert {row["entry_id"]: row["amount"] for row in saved_report["output_vat"]["rows"]} == {

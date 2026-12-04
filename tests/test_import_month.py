@@ -1691,12 +1691,12 @@ def test_reviewed_open_bitrix_load_binds_writes_to_verified_snapshot(monkeypatch
             module._run_cli()
         assert failure.value.code == 2
         assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
-        if change in {"unmapped-lead", "terminal-route"}:
+        if change in {"unmapped-lead", "terminal-route", "unexpected-task-link"}:
             monkeypatch.setattr(sys, "argv", ["import_month.py", "reconcile-reviewed-open-bitrix"])
             with pytest.raises(SystemExit) as failure:
                 module._run_cli()
             assert failure.value.code == 2
-            assert capsys.readouterr().err == "import: failed; code=BITRIX_OPEN_SCOPE_DESTINATION_STAGE\n"
+            assert capsys.readouterr().err == f"import: failed; code=BITRIX_OPEN_SCOPE_{error}\n"
         assert not db_path.exists()
         return
 

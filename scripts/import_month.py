@@ -74,7 +74,7 @@ import stat
 import sys
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Set
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -2335,6 +2335,7 @@ def _source_reconciliation(
     cache_snapshot: _PrivateCacheSnapshot | None = None,
     reviewed_routes: _ReviewedBitrixRoutes | None = None,
     known_task_links: set[tuple[str, str]] | None = None,
+    explicit_task_bindings: Set[str] = frozenset(),
 ) -> dict:
     """Собрать безопасную агрегированную сверку кэша без вывода исходных значений."""
     cache_dir = cache_snapshot.cache_dir if cache_snapshot is not None else OUT_DIR
@@ -2359,6 +2360,7 @@ def _source_reconciliation(
         try:
             prepared_bitrix_tasks = _prepare_bitrix_tasks(
                 task_rows, deals,
+                admitted_lead_ids={str(row["ID"]) for row in leads} if reviewed_routes is not None else None,
                 admitted_deal_numbers={
                     deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
                 } if admitted_deal_ids is not None else None,
@@ -2366,14 +2368,9 @@ def _source_reconciliation(
         except ValueError:
             prepared_bitrix_tasks = None
             task_source_invalid = True
-    missing_known_task_links = None
-    if known_task_links is not None and not task_source_invalid:
-        imported_task_links = {
-            (task["source_ref"], link["raw_binding"])
-            for task in (prepared_bitrix_tasks or {}).get("tasks", [])
-            for link in task["links"]
-        }
-        missing_known_task_links = len(known_task_links - imported_task_links)
+    missing_known_task_links = None if task_source_invalid else _verify_reviewed_bitrix_task_links(
+        prepared_bitrix_tasks, known_task_links, explicit_task_bindings,
+    )
     call_deal_source_available = "bx_calls" in files
     call_deal_source_invalid = False
     call_deal_expected_links = None
@@ -4042,6 +4039,24 @@ def _prepare_bitrix_tasks(
     }
 
 
+def _verify_reviewed_bitrix_task_links(
+    prepared: dict[str, object] | None,
+    approved_links: set[tuple[str, str]] | None,
+    explicit_bindings: Set[str],
+) -> int | None:
+    if approved_links is None:
+        return None
+    tasks = prepared["tasks"] if prepared is not None else ()
+    imported_links = {
+        (task["source_ref"], link["raw_binding"])
+        for task in tasks
+        for link in task["links"]
+    }
+    if any(binding in explicit_bindings for _, binding in imported_links - approved_links):
+        raise ValueError("BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH")
+    return len(approved_links - imported_links)
+
+
 def _bind_reviewed_bitrix_task_owners(
     prepared: dict[str, object], employee_by_portal: Mapping[str, int],
 ) -> None:
@@ -5145,18 +5160,7 @@ async def load(*, reviewed_deals: bool = False, reviewed_open_scope: bool = Fals
                     deal_id: f"BX-{deal_id}" for deal_id in admitted_deal_ids
                 } if admitted_deal_ids is not None else None,
             )
-            if explicit_task_bindings:
-                imported_task_links = {
-                    (task["source_ref"], link["raw_binding"])
-                    for task in prepared_bitrix_tasks["tasks"]
-                    for link in task["links"]
-                }
-                approved_task_links = known_task_links or set()
-                if any(
-                    binding in explicit_task_bindings and (task_ref, binding) not in approved_task_links
-                    for task_ref, binding in imported_task_links
-                ):
-                    raise ValueError("BITRIX_OPEN_SCOPE_TASK_LINKS_MISMATCH")
+            _verify_reviewed_bitrix_task_links(prepared_bitrix_tasks, known_task_links, explicit_task_bindings)
         else:
             prepared_bitrix_tasks = _prepare_bitrix_tasks(task_source_rows, raw_deal_source_rows)
     onec_counterparties = read_cache("onec_counterparties")
@@ -7128,9 +7132,10 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     cache_snapshot = _require_isolated_cache_snapshot(postgres_target=postgres_target)
     reviewed_routes = None
     known_task_links = None
+    explicit_task_bindings: set[str] = set()
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-        _, known_task_links, _ = _verify_bitrix_open_scope(
+        _, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
             cache_snapshot, source_cards, for_load=True,
         )
         reviewed_routes = _require_reviewed_deal_routes(
@@ -7154,6 +7159,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
         cache_snapshot=cache_snapshot,
         reviewed_routes=reviewed_routes,
         known_task_links=known_task_links,
+        explicit_task_bindings=explicit_task_bindings,
     )
     source_semantic_rows = source_report.pop("_semantic_rows")
     source_identity_ids = source_report.pop("_source_identity_ids", {})
