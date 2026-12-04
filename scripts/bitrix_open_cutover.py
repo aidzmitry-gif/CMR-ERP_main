@@ -69,10 +69,25 @@ def prepare_bitrix_open_tasks(
 def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
     """Report missing source evidence for the reviewed scope."""
     unverified_access = 0
+    companies_unavailable = set()
+    contacts_unavailable = set()
+    cards_missing_companies = 0
+    cards_missing_contacts = 0
     for card in capture["cards"]:
         readiness = card.get("readiness")
         if not isinstance(readiness, dict) or readiness.get("accessPolicyVerified") is not True:
             unverified_access += 1
+        company = card.get("company")
+        if company is not None and company.get("sourceAvailable") is not True:
+            companies_unavailable.add(company["companyId"])
+            cards_missing_companies += 1
+        missing_contacts = {
+            contact["contactId"] for contact in card.get("contacts", ())
+            if contact.get("sourceAvailable") is not True
+        }
+        if missing_contacts:
+            contacts_unavailable.update(missing_contacts)
+            cards_missing_contacts += 1
     blockers: list[dict[str, str | int]] = []
     if unverified_access:
         blockers.append({"reason": "crm_access_policy_unverified", "cardCount": unverified_access})
@@ -82,6 +97,16 @@ def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
         if isinstance(references, list):
             task_blocker["taskReferenceCount"] = len(references)
         blockers.append(task_blocker)
+    if companies_unavailable:
+        blockers.append({
+            "reason": "crm_linked_companies_unavailable", "cardCount": cards_missing_companies,
+            "companyCount": len(companies_unavailable),
+        })
+    if contacts_unavailable:
+        blockers.append({
+            "reason": "crm_linked_contacts_unavailable", "cardCount": cards_missing_contacts,
+            "contactCount": len(contacts_unavailable),
+        })
     return blockers
 
 

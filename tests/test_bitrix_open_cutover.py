@@ -151,6 +151,7 @@ def test_preserves_typed_cards_multiple_contacts_and_shared_task(capture):
     assert batch["cutoverBlockers"] == [
         {"reason": "crm_access_policy_unverified", "cardCount": 2},
         {"reason": "task_details_unverified", "taskReferenceCount": 1},
+        {"reason": "crm_linked_contacts_unavailable", "cardCount": 1, "contactCount": 1},
     ]
 
 
@@ -166,10 +167,26 @@ def test_cutover_blockers_require_explicit_access_and_task_evidence(capture):
     assert batch["cutoverBlockers"] == [
         {"reason": "crm_access_policy_unverified", "cardCount": 1},
         {"reason": "task_details_unverified", "taskReferenceCount": 1},
+        {"reason": "crm_linked_contacts_unavailable", "cardCount": 1, "contactCount": 1},
     ]
 
     deal["accessPolicyVerified"] = True
     task_summary["fullTaskApiVerified"] = True
+    directory = capture["directory"]
+    company = directory["companies"].pop()
+    company_link, = directory["companyLinks"]
+    company_link["sourceAvailable"] = False
+    directory["missingCompanies"]["12"] = {}
+    assert prepare_bitrix_open_cutover(**capture)["cutoverBlockers"] == [
+        {"reason": "crm_linked_companies_unavailable", "cardCount": 1, "companyCount": 1},
+        {"reason": "crm_linked_contacts_unavailable", "cardCount": 1, "contactCount": 1},
+    ]
+    directory["companies"].append(company)
+    company_link["sourceAvailable"] = True
+    directory["missingCompanies"].clear()
+    directory["contacts"].append({"ID": "15"})
+    directory["missingContacts"].clear()
+    next(link for link in directory["contactLinks"] if link["contactId"] == 15)["sourceAvailable"] = True
     assert prepare_bitrix_open_cutover(**capture)["cutoverBlockers"] == []
 
 
@@ -358,7 +375,7 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
             "captured_at_utc": "2026-11-30T12:00:00+00:00", "open_card_counts": {"bx_leads": 1, "bx_deals": 1},
             "cutover_blockers": [
                 {"reason": "crm_access_policy_unverified", "cardCount": 2},
-                {"reason": "task_details_unverified", "taskReferenceCount": 1},
+                {"reason": "crm_linked_contacts_unavailable", "cardCount": 1, "contactCount": 1},
             ],
         }
         if has_task_pages:
@@ -367,9 +384,11 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
                 "captured_task_count": 1, "captured_tasks_missing": 1 - len(task_ids),
             }
         if change == "empty-task-pages":
-            expected["cutover_blockers"][-1] = {
+            expected["cutover_blockers"].append({
                 "reason": "captured_tasks_missing_from_export", "taskCount": 1,
-            }
+            })
+        else:
+            expected["cutover_blockers"].insert(1, {"reason": "task_details_unverified", "taskReferenceCount": 1})
         assert "Private task title" not in output.out
         assert json.loads(output.out) == expected
 

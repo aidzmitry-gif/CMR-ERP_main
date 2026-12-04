@@ -7917,7 +7917,7 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             "area": "bitrix_open_cutover_source",
             "status": "source_evidence_incomplete" if blocked else "source_evidence_verified",
             "blocker": blocked,
-            "reason": "Source CRM access and task completeness for the reviewed open-card capture",
+            "reason": "Source CRM access, tasks and linked directory for the reviewed open-card capture",
             **open_scope_report,
         })
     if destination_report["counts"]["deal_counterparty_ambiguous_names"]:
