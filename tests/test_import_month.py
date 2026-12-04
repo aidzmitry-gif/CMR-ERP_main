@@ -2062,7 +2062,8 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
     scope_file = tmp_path / "verified-open.json"
     scope_bytes = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "cache_sha256": digests,
-        "source": {"format": 1, "capturedAt": captured_at, "cards": [
+        "source": {"format": 1, "capturedAt": captured_at, "taskDetailsVerified": False,
+                   "taskReferences": [{"taskId": 101}], "cards": [
             {"entityType": 1, "taskIds": [101], "source": {"id": 40, "stageId": "NEW", "stageSemanticId": "P",
                                          "assignedById": 1, "opened": "N"}},
             {"entityType": 2, "taskIds": [101], "source": {"id": 30, "stageId": source_stage, "stageSemanticId": "P",
@@ -2234,6 +2235,17 @@ async def test_reviewed_open_bitrix_postgres_replay_and_rollback(pg_factory, mon
         "bitrix_deals", "bitrix_leads", "bitrix_tasks", "bitrix_calls",
     ))
     gaps = {gap["area"]: gap for gap in report["gaps"]}
+    scope_gap = gaps["bitrix_open_cutover_source"]
+    assert scope_gap["blocker"] and scope_gap["status"] == "source_evidence_incomplete"
+    scope_report = module.verify_bitrix_open_scope()
+    assert scope_gap["cutover_blockers"] == scope_report["cutover_blockers"] == [
+        {"reason": "crm_access_policy_unverified", "cardCount": 3},
+        {"reason": "task_details_unverified", "taskReferenceCount": 1},
+    ]
+    assert scope_gap["task_pagination"] == scope_report["task_pagination"] == {
+        "scope": "visible_to_connection", "task_count": 2,
+        "captured_task_count": 1, "captured_tasks_missing": 0,
+    }
     for area in ("bitrix_call_deal_links", "bitrix_tasks", "bitrix_stage_history",
                  "bitrix_timeline_comments", "bitrix_timeline_attachments"):
         assert gaps[area]["source_ref_semantic_match"] and not gaps[area]["blocker"]

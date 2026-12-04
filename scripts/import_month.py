@@ -3762,33 +3762,18 @@ def _verify_bitrix_open_scope(
     ):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
     blockers = bitrix_open_cutover_blockers(capture)
-    if snapshot.task_ids_from_pagination is not None:
+    report = {
+        "captured_at_utc": observed.astimezone(timezone.utc).isoformat(),
+        "open_card_counts": counts,
+        "cutover_blockers": blockers,
+    }
+    visible_task_ids = snapshot.task_ids_from_pagination
+    if visible_task_ids is not None:
         unreviewed_cards = len(capture["cards"]) - len(explicit_task_bindings)
         if unreviewed_cards:
             if for_load:
                 raise ValueError("BITRIX_OPEN_SCOPE_TASK_REVIEW_INCOMPLETE")
             blockers.append({"reason": "crm_task_links_unreviewed", "cardCount": unreviewed_cards})
-    return (
-        {
-            "captured_at_utc": observed.astimezone(timezone.utc).isoformat(),
-            "open_card_counts": counts,
-            "cutover_blockers": blockers,
-        },
-        known_task_links,
-        explicit_task_bindings,
-    )
-
-
-def _read_bitrix_open_scope(
-    cache_dir: Path, *, scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
-) -> tuple[dict, dict[str, list[dict]]]:
-    snapshot = _verify_private_cache(cache_dir)
-    if snapshot is None:
-        raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
-    rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-    report, known_task_links, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
-    visible_task_ids = snapshot.task_ids_from_pagination
-    if visible_task_ids is not None:
         pagination: dict[str, str | int] = {
             "scope": "visible_to_connection", "task_count": len(visible_task_ids),
         }
@@ -3800,10 +3785,21 @@ def _read_bitrix_open_scope(
             pagination["captured_task_count"] = len(referenced_task_ids)
             pagination["captured_tasks_missing"] = missing_task_count
             if missing_task_count:
-                report["cutover_blockers"].append({
+                blockers.append({
                     "reason": "captured_tasks_missing_from_export", "taskCount": missing_task_count,
                 })
         report["task_pagination"] = pagination
+    return report, known_task_links, explicit_task_bindings
+
+
+def _read_bitrix_open_scope(
+    cache_dir: Path, *, scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
+) -> tuple[dict, dict[str, list[dict]]]:
+    snapshot = _verify_private_cache(cache_dir)
+    if snapshot is None:
+        raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
+    rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
+    report, _, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
     return report, rows
 
 
@@ -7316,9 +7312,10 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
     reviewed_routes = None
     known_task_links = None
     explicit_task_bindings: set[str] = set()
+    open_scope_report = None
     if reviewed_open_scope:
         source_cards = {name: _load_jsonl(name, cache_snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-        _, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
+        open_scope_report, known_task_links, explicit_task_bindings = _verify_bitrix_open_scope(
             cache_snapshot, source_cards, for_load=True,
         )
         reviewed_routes = _require_reviewed_deal_routes(
@@ -7914,6 +7911,15 @@ async def reconcile(*, reviewed_open_scope: bool = False) -> None:
             },
         ],
     }
+    if open_scope_report is not None:
+        blocked = bool(open_scope_report["cutover_blockers"])
+        report["gaps"].append({
+            "area": "bitrix_open_cutover_source",
+            "status": "source_evidence_incomplete" if blocked else "source_evidence_verified",
+            "blocker": blocked,
+            "reason": "Source CRM access and task completeness for the reviewed open-card capture",
+            **open_scope_report,
+        })
     if destination_report["counts"]["deal_counterparty_ambiguous_names"]:
         report["gaps"].append({
             "area": "deal_counterparty_identity",
