@@ -356,6 +356,16 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     monkeypatch.setenv("ONEC_CUTOVER_DB_URL", db_url)
     monkeypatch.setenv("ONEC_PREFLIGHT_DB_URL", db_url)
     package, vat, cash, trial = _quarter_trial_inputs(unp)
+    source_book = package["book"]["source"]
+    cash_source = source_book["ledger"][-1]
+    later_payments = {date(2026, 10, 12): 230, date(2026, 11, 17): 470}
+    package["book"]["scope"]["through"] = "2026-11-30"
+    for day, cents in later_payments.items():
+        source_book["ledger"].append({
+            **cash_source, "recorder": str(uuid4()), "period": f"{day}T00:00:00", "bynCents": cents,
+        })
+        source_book["monthDrCr"].extend([str(day)[:7], side, "onBalance", cents] for side in ("Dr", "Cr"))
+    open_months = dict.fromkeys((*trial["months"], "2026-10", "2026-11"), False)
     draft = await preview_target(org_id, package, {}, include_opening_command=True)
     async with factory.begin() as session:
         await opening_import.confirm(session, org_id, ImportInput.model_validate(draft["opening_command"]), actor)
@@ -386,9 +396,8 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     async with factory() as session:
         assert not await session.scalar(select(Audit.id).where(Audit.organization_id == org_id, Audit.action.in_(controls)))
         periods = await session.scalars(select(Period).where(Period.organization_id == org_id))
-        assert {period.month: period.closed for period in periods} == dict.fromkeys(trial["months"], False)
+        assert {period.month: period.closed for period in periods} == open_months
 
-    cash_source = package["book"]["source"]["ledger"][-1]
     entity = cash_source["recorderType"]
     org_ref = cash["directory"]["bankCrosswalk"][0]["owner"]
     cash_header = {
@@ -408,7 +417,7 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
             period_start=datetime(2026, 7, 1), period_end=datetime(2026, 8, 1),
         ))
     archive = {
-        "namespace": "cutover-july-september", "period_start": "2026-07-01", "period_end": "2026-10-01",
+        "namespace": "cutover-july-november", "period_start": "2026-07-01", "period_end": "2026-12-01",
         "organization_ref": org_ref, "entity_scopes": entity_scopes,
         "rows": [
             _held_revision(entity, {**cash_header, "DataVersion": "cutover-v2"}),
@@ -418,6 +427,9 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
             {"entity": entity, "source_guid": row["source_guid"], "sha256": row["source_sha256"]} for row in originals
         ],
     }
+    with pytest.raises(DocumentStageConflict, match="ARCHIVE_BOOK_PERIOD_MISMATCH"):
+        await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan,
+                            {**archive, "period_end": "2026-10-01"})
     initial_results = await asyncio.gather(
         apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive),
         apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive),
@@ -429,6 +441,7 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     assert await ledger_state() == before
 
     closed = await close(trial)
+    assert await apply_cutover(org_id, package, {}, plan) == booked
     assert await apply_archive(org_id, booked["receipt_id"], booked["digest"], plan, archive) == {
         "created": 0, "corrected": 0, "moved": 0, "replayed": 2, "held": 2,
     }
@@ -510,6 +523,10 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     assert archived.status_code == 200 and archived.json()["digest"] == closed["digest"]
     report = archived.json()["report"]
     assert report["status"] == "closed_periods"
+    assert (report["from"], report["to"]) == ("2026-07-01", "2026-09-30")
+    quarter_cash = report["historical_cashflow"]
+    assert quarter_cash["closing_cents"] == cash_source["bynCents"]
+    assert [row["recorder"] for row in quarter_cash["details"]] == [cash_source["recorder"]]
     assert report["historical_pnl"]["totals"]["net_profit"] == 0
     assert [month["month"] for month in report["historical_account_reconciliation"]] == list(trial["months"])
     balances = report["historical_balance_reconciliation"]
@@ -539,6 +556,13 @@ async def test_operator_closes_quarter_only_with_reconciled_trial(issuance_pg, m
     assert replayed_result["historical_cutover"] == historical_cutover
     assert replayed_result["basis_digest"] == result["basis_digest"]
     async with factory.begin() as session:
+        periods = await session.scalars(select(Period).where(Period.organization_id == org_id))
+        assert {period.month: period.closed for period in periods} == {**open_months, **dict.fromkeys(trial["months"], True)}
+        later_debits = await session.execute(select(Entry.posting_date, Line.amount).join(Entry).where(
+            Entry.organization_id == org_id, Entry.posting_date.in_(later_payments),
+            Line.account_code == "51", Line.side == "debit",
+        ).order_by(Entry.posting_date))
+        assert [(day, int(amount * 100)) for day, amount in later_debits] == list(later_payments.items())
         receipts = (await session.scalars(select(Audit).where(
             Audit.organization_id == org_id, Audit.action.in_(controls),
         ))).all()
