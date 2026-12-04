@@ -24,6 +24,8 @@ from modules.accounting.models import (
 from modules.sales.models import ContractTemplate, DealDocument, DealItem
 from modules.wms.models import StockMovement
 from tests.accounting.test_bank_import import map_source as map_bank_source
+from tests.accounting.test_closing_policy import policy_body as closing_policy_body
+from tests.accounting.test_closing_policy import seed_accounts as seed_closing_accounts
 from tests.accounting.test_fx_bank_quarter_boundaries_postgres import save_synthetic_rate
 from tests.accounting.test_fx_bank_quarter_boundaries_postgres import source as fx_bank_source
 from tests.accounting.test_fx_bank_settlement_preview import command as fx_bank_command
@@ -269,7 +271,10 @@ async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg)
     assert package.status_code == 200 and not package.json()["sent"], package.text
 
     await seed_shipment_accounts(factory, org)
+    closing_settings = closing_policy_body()["financial_closing"]
+    closing_settings["monthly_accounts"].extend(["90.2", "91.1", "91.2"])
     async with factory() as session:
+        await seed_closing_accounts(session, org)
         session.add(Account(
             organization_id=org, code="51", title="Synthetic USD cash", valid_from=date(2026, 7, 1),
             category="asset", required_dimensions=[], currency_tracking=True, quantity_tracking=False,
@@ -295,6 +300,7 @@ async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg)
             organization_id=org, effective_from=date(2026, 7, 1), reference="Synthetic FX return policy",
             inventory_method="specific", allocation_basis="direct_cost", depreciation_method="straight_line",
             normative_reference="Synthetic only", normative_verified=True, approved_by="issuer",
+            financial_closing=closing_settings,
             currency_revaluation={
                 **base_policy.currency_revaluation,
                 "settlement_allocation": "proportional_carrying",
@@ -415,6 +421,31 @@ async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg)
         assert (payment_line.side, payment_line.currency, payment_line.original_amount, payment_line.amount) == (
             "credit", "USD", Decimal("60.00"), Decimal("180.00"),
         )
+
+    quarter_end = date(2026, 9, 30)
+    assert return_day > quarter_end
+    async with factory.begin() as session:
+        await save_synthetic_rate(session, quarter_end, "300.00")
+    organization_path = f"/accounting/organizations/{org}"
+    closing_path = organization_path + "/quarters/2026-Q3/financial-closing"
+    ready = await api.get(closing_path + "-readiness", params={"automatic_evidence": True})
+    assert ready.status_code == 200 and ready.json()["status"] == "ready", ready.text
+    closing_command = {
+        "request_key": str(uuid4()), "expected_basis_digest": ready.json()["basis_digest"], "automatic_evidence": True,
+    }
+    closed = await api.post(closing_path + "-confirm", json=closing_command)
+    assert closed.status_code == 201, closed.text
+    report_path = f"{closing_path}-history/{closed.json()['receipt_id']}/report"
+    original_report = await api.get(report_path)
+    assert original_report.status_code == 200, original_report.text
+    original_book = original_report.json()["report"]
+    assert original_book["balance"]["difference"] == "0.00"
+    assert original_book["pnl"]["income"] == "300.00"
+    assert original_book["cashflow"]["closing"] == "180.00"
+    payment_cash, = original_book["cash_movements"]
+    assert (payment_cash["entry_id"], payment_cash["side"], payment_cash["amount"]) == (
+        payment_receipt.entry_id, "debit", "180.00",
+    )
 
     return_basis_response = await api.get(shipment_path + "/return-basis")
     assert return_basis_response.status_code == 200, return_basis_response.text
@@ -544,7 +575,6 @@ async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg)
     )
 
     headers = {"X-User": accountant, "X-User-Roles": "accountant"}
-    organization_path = f"/accounting/organizations/{org}"
     request_path = f"{organization_path}/customer-return-accounting/{returned['receipt_id']}/payout-requests"
     requested = await api.post(request_path, headers=headers, json={
         "request_key": str(uuid4()), "amount": "40.00", "currency": "USD", "reason": "Synthetic accepted return",
@@ -592,3 +622,9 @@ async def test_partial_fx_customer_return_posts_one_approved_payout(issuance_pg)
         paid.json()["entry_id"], "credit", "124.00", "operating",
     )
     assert report["cashflow_ledger"]["activities"]["operating"]["outflow"] == "124.00"
+
+    saved_report = await api.get(report_path)
+    assert saved_report.status_code == 200 and saved_report.json() == original_report.json(), saved_report.text
+    closed_again = await api.post(closing_path + "-confirm", json=closing_command)
+    assert closed_again.status_code == 201 and closed_again.json() == closed.json(), closed_again.text
+    assert await ledger_snapshot() == after_payout
