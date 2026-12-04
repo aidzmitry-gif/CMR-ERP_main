@@ -66,6 +66,25 @@ def prepare_bitrix_open_tasks(
     return _prepare_bitrix_tasks(task_rows, deal_rows, admitted_deal_numbers=admitted_deal_numbers)
 
 
+def bitrix_open_cutover_blockers(capture: dict) -> list[dict[str, str | int]]:
+    """Report missing source evidence for the reviewed scope."""
+    unverified_access = 0
+    for card in capture["cards"]:
+        readiness = card.get("readiness")
+        if not isinstance(readiness, dict) or readiness.get("accessPolicyVerified") is not True:
+            unverified_access += 1
+    blockers: list[dict[str, str | int]] = []
+    if unverified_access:
+        blockers.append({"reason": "crm_access_policy_unverified", "cardCount": unverified_access})
+    references = capture.get("taskReferences")
+    if capture.get("taskDetailsVerified") is not True or not isinstance(references, list):
+        task_blocker: dict[str, str | int] = {"reason": "task_details_unverified"}
+        if isinstance(references, list):
+            task_blocker["taskReferenceCount"] = len(references)
+        blockers.append(task_blocker)
+    return blockers
+
+
 def prepare_bitrix_open_cutover(
     *,
     cards: dict,
@@ -77,8 +96,8 @@ def prepare_bitrix_open_cutover(
 ) -> dict[str, Any]:
     """Cross-check a captured scope and preserve typed links for a rehearsal.
 
-    The private batch contains source records. It confers no CRM permissions
-    and must not be used by the live importer as a routing or task payload.
+    Cutover blockers report gaps in the captured access and task evidence.
+    Live routing and task import require their own verified source inputs.
     """
     captured_at = cards["summary"]["observedUTC"]
     _require(
@@ -294,7 +313,7 @@ def prepare_bitrix_open_cutover(
             }
         )
 
-    return {
+    batch = {
         "format": 1,
         "capturedAt": captured_at,
         "cards": planned_cards,
@@ -309,7 +328,9 @@ def prepare_bitrix_open_cutover(
         "unavailableContacts": directory["missingContacts"],
         "activities": crm_activities["activities"],
         "taskReferences": tasks["taskReferences"],
-        "taskDetailsVerified": tasks["summary"]["fullTaskApiVerified"],
+        "taskDetailsVerified": tasks["summary"].get("fullTaskApiVerified") is True,
         "taskCommentActivityAssociations": tasks["taskCommentActivityAssociations"],
         "sourcePackSha256": readiness["sourcePackSha256"],
     }
+    batch["cutoverBlockers"] = bitrix_open_cutover_blockers(batch)
+    return batch

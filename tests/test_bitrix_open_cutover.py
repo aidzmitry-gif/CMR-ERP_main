@@ -148,6 +148,29 @@ def test_preserves_typed_cards_multiple_contacts_and_shared_task(capture):
     assert lead["readiness"]["sourceOpened"] == "N"
     assert deal["readiness"]["accessPolicyVerified"] is False
     assert batch["taskDetailsVerified"] is False
+    assert batch["cutoverBlockers"] == [
+        {"reason": "crm_access_policy_unverified", "cardCount": 2},
+        {"reason": "task_details_unverified", "taskReferenceCount": 1},
+    ]
+
+
+def test_cutover_blockers_require_explicit_access_and_task_evidence(capture):
+    lead, deal = capture["readiness"]["cards"]
+    lead["accessPolicyVerified"] = True
+    deal.pop("accessPolicyVerified")
+    task_summary = capture["tasks"]["summary"]
+    task_summary["fullTaskApiVerified"] = "true"
+
+    batch = prepare_bitrix_open_cutover(**capture)
+    assert batch["taskDetailsVerified"] is False
+    assert batch["cutoverBlockers"] == [
+        {"reason": "crm_access_policy_unverified", "cardCount": 1},
+        {"reason": "task_details_unverified", "taskReferenceCount": 1},
+    ]
+
+    deal["accessPolicyVerified"] = True
+    task_summary["fullTaskApiVerified"] = True
+    assert prepare_bitrix_open_cutover(**capture)["cutoverBlockers"] == []
 
 
 @pytest.mark.parametrize(
@@ -305,6 +328,10 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
         assert output.err == ""
         assert json.loads(output.out) == {
             "captured_at_utc": "2026-11-30T12:00:00+00:00", "open_card_counts": {"bx_leads": 1, "bx_deals": 1},
+            "cutover_blockers": [
+                {"reason": "crm_access_policy_unverified", "cardCount": 2},
+                {"reason": "task_details_unverified", "taskReferenceCount": 1},
+            ],
         }
 
 
@@ -371,6 +398,9 @@ def test_compare_open_scopes_cli_checks_both_pins_and_counts_typed_changes(tmp_p
         assert "Synthetic private title" not in output.out and "C42:FOLLOW_UP" not in output.out
         report = json.loads(output.out)
         assert report["source_visibility_verified"] is False
+        assert report["current"]["cutover_blockers"] == [
+            {"reason": "crm_access_policy_unverified", "cardCount": 3}, {"reason": "task_details_unverified"},
+        ]
         assert report["changes"] == {
             "bx_leads": {"added_to_capture": 1, "absent_from_capture": 0, "unchanged": 1, "changed": 0,
                          "stage_changed": 0, "funnel_changed": 0, "owner_changed": 0, "opened_flag_changed": 0},

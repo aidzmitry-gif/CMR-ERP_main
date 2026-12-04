@@ -39,6 +39,8 @@ IMPORT_BITRIX_OPEN_SCOPE и IMPORT_BITRIX_OPEN_SCOPE_SHA256 закрепляют
 CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и source
 из prepare_bitrix_open_cutover. IMPORT_BITRIX_OPEN_SCOPE_SINCE — начало окна
 сверки с часовым поясом. Команда проверяет состав, не создавая базу данных.
+В отчёте ``cutover_blockers`` показывает неполноту свидетельств о правах CRM
+и деталях задач. Проверка не применяет настройки доступа.
 Для compare-bitrix-open-scopes текущий срез задаётся теми же переменными,
 а предыдущий — IMPORT_BITRIX_PREVIOUS_CACHE_DIR, IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE,
 IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SHA256 и IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SINCE.
@@ -3647,6 +3649,8 @@ def _verify_bitrix_open_scope(
     for_load: bool = False,
     scope_env: str = "IMPORT_BITRIX_OPEN_SCOPE",
 ) -> tuple[dict, set[tuple[str, str]] | None, set[str]]:
+    from scripts.bitrix_open_cutover import bitrix_open_cutover_blockers
+
     path = Path(os.getenv(scope_env, ""))
     expected_sha = os.getenv(f"{scope_env}_SHA256", "")
     since_value = os.getenv(f"{scope_env}_SINCE", "")
@@ -3719,7 +3723,11 @@ def _verify_bitrix_open_scope(
     ):
         raise ValueError("BITRIX_OPEN_SCOPE_DESTINATION_STAGE")
     return (
-        {"captured_at_utc": observed.astimezone(timezone.utc).isoformat(), "open_card_counts": counts},
+        {
+            "captured_at_utc": observed.astimezone(timezone.utc).isoformat(),
+            "open_card_counts": counts,
+            "cutover_blockers": bitrix_open_cutover_blockers(capture),
+        },
         known_task_links,
         explicit_task_bindings,
     )
