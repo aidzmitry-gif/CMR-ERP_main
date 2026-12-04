@@ -63,7 +63,7 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
     from decimal import Decimal
     from uuid import uuid4
 
-    from sqlalchemy import delete
+    from sqlalchemy import delete, func, select
 
     from core.domain.models import User
     from modules.accounting.models import AccessGrant
@@ -71,6 +71,7 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
     from modules.procurement.expected_reservations import ReservationCreate, create_expected
     from modules.procurement.models import PurchaseOrder, PurchaseOrderLine
     from modules.procurement.ownership import PurchaseOwnership
+    from modules.sales.invoice_issuance import InvoiceLateReservationReceipt
     from modules.sales.models import Deal
     from modules.wms.models import StockMovement
     from tests.integration._invoice_issue_quarter import (
@@ -257,11 +258,59 @@ async def test_pg_same_sku_invoice_progress_keeps_other_purchase_and_reserve_unc
     })
     assert rejected.status_code == 409, rejected.text
     assert await progress(first_id) == first_before
+
+    async def reservation_receipt_count():
+        async with factory() as session:
+            return await session.scalar(select(func.count()).select_from(InvoiceLateReservationReceipt).where(
+                InvoiceLateReservationReceipt.organization_id == ids["org"],
+                InvoiceLateReservationReceipt.document_id == first_id,
+                InvoiceLateReservationReceipt.request_key == reserve_body["request_key"],
+            ))
+
+    assert await reservation_receipt_count() == 0
+    reconcile_url = reservation_url + "/reconcile"
+    not_observed = await api.post(reconcile_url, json=reserve_body, headers=seller_headers)
+    assert not_observed.status_code == 200, not_observed.text
+    assert not_observed.headers["Cache-Control"] == "private, no-store"
+    unseen = not_observed.json()
+    assert (
+        unseen["version"], unseen["state"], unseen["request_key"], unseen["retry_allowed"],
+        unseen["reservation"], unseen["current_document"],
+    ) == (1, "not_observed", reserve_body["request_key"], False, None, None)
+    assert len(unseen["request_hash"]) == 64
+    assert await reservation_receipt_count() == 0
+
     reserved = await api.post(reservation_url, json=reserve_body, headers=seller_headers)
     assert reserved.status_code == 201, reserved.text
     assert reserved.json()["document"]["id"] == first_id
+    assert await reservation_receipt_count() == 1
+    found = await api.post(reconcile_url, json=reserve_body, headers=seller_headers)
+    assert found.status_code == 200, found.text
+    assert found.headers["Cache-Control"] == "private, no-store"
+    reconciled = found.json()
+    assert (
+        reconciled["version"], reconciled["state"], reconciled["request_key"],
+        reconciled["request_hash"], reconciled["retry_allowed"],
+    ) == (1, "found", reserve_body["request_key"], unseen["request_hash"], False)
+    assert (
+        reconciled["reservation"]["document_id"],
+        reconciled["reservation"]["document_version"],
+        reconciled["reservation"]["content_sha256"],
+        reconciled["reservation"]["status_at_reservation"],
+        reconciled["reservation"]["reservation_digest"],
+        reconciled["current_document"]["id"],
+    ) == (
+        first_id, first["document_version"], first["content_sha256"], "issued",
+        reserved.json()["reservation_digest"], first_id,
+    )
+    assert await reservation_receipt_count() == 1
     repeated = await api.post(reservation_url, json=reserve_body, headers=seller_headers)
     assert repeated.status_code == 200 and repeated.json() == {**reserved.json(), "replayed": True}, repeated.text
+    changed_command = await api.post(reservation_url, headers=seller_headers, json={
+        **reserve_body, "evidence": reserve_body["evidence"] + " (changed after lost response)",
+    })
+    assert changed_command.status_code == 409, changed_command.text
+    assert await reservation_receipt_count() == 1
     core = api._transport.app.state.core
     assert await core.event_bus.relay_pending(
         factory, core.services, event_types={"sales.stock.reserved"},
