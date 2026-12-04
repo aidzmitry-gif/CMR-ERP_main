@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/api", () => ({
@@ -99,6 +99,29 @@ describe("DealContacts", () => {
     expect(await screen.findByText("Борис")).toBeInTheDocument();
     fireEvent.click(screen.getByTitle("Сделать основным"));
     await waitFor(() => expect(api.setPrimaryContact).toHaveBeenCalledWith(7));
+  });
+
+  it("сортирует контакты сделки по исходной позиции и отделяет остальные контакты клиента", async () => {
+    mock(api.fetchContactsResult).mockResolvedValue(ok([
+      { ...contact(8, "Контакт сделки 2"), deal_position: 1, deal_is_primary: false },
+      { ...contact(9, "Другой контакт клиента", true), deal_position: null, deal_is_primary: null },
+      { ...contact(7, "Контакт сделки 1"), deal_position: 0, deal_is_primary: true },
+    ]));
+    mock(api.setPrimaryContact).mockResolvedValue(true);
+    render(<DealContacts dealId="1" />);
+
+    const dealGroup = await screen.findByRole("region", { name: "Контакты сделки" });
+    const dealRows = within(dealGroup).getAllByRole("listitem");
+    expect(dealRows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Контакт сделки 1"),
+      expect.stringContaining("Контакт сделки 2"),
+    ]);
+    expect(within(dealGroup).getByText("Основной в сделке")).toBeInTheDocument();
+    expect(within(dealRows[0]).getByTitle("Сделать основным у клиента")).toBeInTheDocument();
+
+    const otherGroup = screen.getByRole("region", { name: "Другие контакты клиента" });
+    expect(within(otherGroup).getByText("Другой контакт клиента")).toBeInTheDocument();
+    expect(within(otherGroup).getByText("Основной у клиента")).toBeInTheDocument();
   });
 
   it.each(["false", "rejection"])("сохраняет поля контакта при %s, разрешает успешный повтор", async (failure) => {

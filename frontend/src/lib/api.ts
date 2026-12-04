@@ -957,6 +957,8 @@ export interface DealContact {
   phone: string | null;
   email: string | null;
   is_primary: boolean;
+  deal_position?: number | null;
+  deal_is_primary?: boolean | null;
 }
 
 export type FetchContactsResult =
@@ -975,7 +977,11 @@ function isDealContact(value: unknown): value is DealContact {
     && typeof contact.full_name === "string"
     && (typeof contact.phone === "string" || contact.phone === null)
     && (typeof contact.email === "string" || contact.email === null)
-    && typeof contact.is_primary === "boolean";
+    && typeof contact.is_primary === "boolean"
+    && (contact.deal_position === undefined || contact.deal_position === null
+      || (typeof contact.deal_position === "number" && Number.isSafeInteger(contact.deal_position) && contact.deal_position >= 0))
+    && (contact.deal_is_primary === undefined || contact.deal_is_primary === null
+      || typeof contact.deal_is_primary === "boolean");
 }
 
 function isDealContactList(value: unknown): value is DealContact[] {

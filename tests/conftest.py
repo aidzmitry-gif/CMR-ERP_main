@@ -31,6 +31,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+import core.domain.bitrix_card_contact  # noqa: F401
 import core.domain.models  # noqa: F401  — регистрация таблиц на Base.metadata
 from config.modules import ENABLED_MODULES
 from core.db.base import Base

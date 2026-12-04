@@ -136,6 +136,28 @@ export function DealContacts({ dealId: dealProp, clientId, focusContactId }: ({ 
   }, [dealId, loadContacts]);
 
   const visibleItems = useMemo(() => itemsDealId === dealId ? items : [], [dealId, items, itemsDealId]);
+  const dealContacts = useMemo(
+    () => clientId === undefined
+      ? visibleItems.filter((contact) => contact.deal_position != null)
+        .sort((left, right) => (left.deal_position ?? 0) - (right.deal_position ?? 0))
+      : [],
+    [clientId, visibleItems],
+  );
+  const hasDealContacts = dealContacts.length > 0;
+  const otherClientContacts = useMemo(
+    () => hasDealContacts
+      ? visibleItems.filter((contact) => contact.deal_position == null)
+      : [],
+    [hasDealContacts, visibleItems],
+  );
+  const contactGroups = hasDealContacts
+    ? [
+      { label: "Контакты сделки", contacts: dealContacts, isDealGroup: true },
+      ...(otherClientContacts.length > 0
+        ? [{ label: "Другие контакты клиента", contacts: otherClientContacts, isDealGroup: false }]
+        : []),
+    ]
+    : visibleItems.length > 0 ? [{ label: null, contacts: visibleItems, isDealGroup: false }] : [];
   const hasLoadedData = itemsDealId === dealId && loadState === "ready";
   const scrolledToContact = useRef<number | null>(null);
   useEffect(() => {
@@ -256,45 +278,58 @@ export function DealContacts({ dealId: dealProp, clientId, focusContactId }: ({ 
       {stale && <p role="status" className="mt-2 text-sm text-amber-700">Показан последний успешно загруженный список; он может быть устаревшим.</p>}
 
       {hasLoadedData && (visibleItems.length > 0 || showEmpty) && (
-        <ul className="mt-3 space-y-2">
-          {showEmpty && <li className="text-sm text-muted">Контактов пока нет</li>}
-          {visibleItems.map((c) => (
-            <li id={`crm-contact-${c.id}`} key={c.id} className="flex items-center gap-3 rounded-lg bg-sunken px-3 py-2">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 text-sm font-medium text-ink">
-                  {c.full_name}
-                  {c.is_primary && (
-                    <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-600">
-                      <Star size={11} className="fill-current" /> основной
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted">
-                  {c.phone && (
-                    <span className="inline-flex items-center gap-1">
-                      <Phone size={11} /> {c.phone}
-                    </span>
-                  )}
-                  {c.email && (
-                    <span className="inline-flex items-center gap-1">
-                      <Mail size={11} /> {c.email}
-                    </span>
-                  )}
-                </div>
-              </div>
-              {!c.is_primary && (
-                <button
-                  onClick={() => onPrimary(c.id)}
-                  disabled={busy || refreshing || Boolean(refreshError)}
-                  title="Сделать основным"
-                  className="shrink-0 text-faint hover:text-amber-500 disabled:opacity-60"
-                >
-                  <Star size={16} />
-                </button>
-              )}
-            </li>
+        <div className="mt-3 space-y-4">
+          {showEmpty && <p className="text-sm text-muted">Контактов пока нет</p>}
+          {contactGroups.map((group) => (
+            <section key={group.label ?? "all-contacts"} aria-label={group.label ?? "Контакты клиента"}>
+              {group.label && <h3 className="mb-2 text-xs font-semibold text-muted">{group.label}</h3>}
+              <ul className="space-y-2">
+                {group.contacts.map((c) => (
+                  <li id={`crm-contact-${c.id}`} key={c.id} className="flex items-center gap-3 rounded-lg bg-sunken px-3 py-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium text-ink">
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{c.full_name}</span>
+                        {group.isDealGroup && c.deal_is_primary && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-600">
+                            <Star size={11} className="fill-current" /> Основной в сделке
+                          </span>
+                        )}
+                        {c.is_primary && (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-600">
+                            <Star size={11} className="fill-current" /> {hasDealContacts ? "Основной у клиента" : "основной"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-muted">
+                        {c.phone && (
+                          <span className="inline-flex items-center gap-1">
+                            <Phone size={11} /> {c.phone}
+                          </span>
+                        )}
+                        {c.email && (
+                          <span className="inline-flex min-w-0 items-center gap-1">
+                            <Mail size={11} className="shrink-0" />
+                            <span className="min-w-0 [overflow-wrap:anywhere]">{c.email}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {!c.is_primary && (
+                      <button
+                        onClick={() => onPrimary(c.id)}
+                        disabled={busy || refreshing || Boolean(refreshError)}
+                        title={hasDealContacts ? "Сделать основным у клиента" : "Сделать основным"}
+                        className="shrink-0 text-faint hover:text-amber-500 disabled:opacity-60"
+                      >
+                        <Star size={16} />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
           ))}
-        </ul>
+        </div>
       )}
 
       {adding && (
