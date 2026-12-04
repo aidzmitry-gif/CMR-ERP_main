@@ -308,8 +308,12 @@ async def test_cutover_preview_reports_missing_and_incompatible_historical_accou
     with pytest.raises(service.AccountingError):
         await apply_cutover(org_id, package, {}, "0" * 64)
     async with pg_factory() as session:
+        source = await onec_ledger_intake.admit(session, org_id, package, digest)
+        with pytest.raises(service.AccountingError, match="отсутствует исходный счёт"):
+            await onec_ledger_replay.book_source(session, org_id, source["receipt_id"], digest, {})
         assert await session.scalar(select(func.count()).select_from(Entry)) == 0
         assert await session.scalar(select(func.count()).select_from(Line)) == 0
+        await session.rollback()
 
     async with pg_factory.begin() as session:
         session.add(Account(

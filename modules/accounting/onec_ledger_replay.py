@@ -453,8 +453,13 @@ async def book_source(session, org_id, receipt_id, digest, currencies, *, depart
         Entry.organization_id == org_id, Entry.posting_date >= cutover, Entry.opening.is_(False),
     ).limit(1)) is not None:
         raise service.AccountingError("Для репетиции требуется книга без операций с даты переноса.")
-    prepared = await _prepare_entries(session, org_id, payload, cutover, digest, currencies, departments)
-    return await _post_prepared(session, org, receipt, digest, currencies, prepared, departments)
+    opening, pending, account_blockers = await _prepare_entries(
+        session, org_id, payload, cutover, digest, currencies, departments,
+    )
+    if account_blockers:
+        account_code = account_blockers[0]["account_code"]
+        raise service.AccountingError(f"В книге репетиции отсутствует исходный счёт {account_code}.")
+    return await _post_prepared(session, org, receipt, digest, currencies, (opening, pending), departments)
 
 
 async def _post_prepared(session, org, receipt, digest, currencies, prepared, departments, inventory_map=None):

@@ -30,8 +30,8 @@ describe("full lead activity", () => {
     render(<LeadActivity {...base} dealId={dealId} nextStepNote="Подготовить предложение" />);
     expect(screen.getByText("Подготовить предложение")).toBeInTheDocument();
     expect(screen.getByText("Срок не указан")).toBeInTheDocument();
-    expect(await screen.findByText("Задачи заявки")).toBeInTheDocument();
-    expect(screen.getByText("Задач пока нет.")).toBeInTheDocument();
+    expect(screen.getByText("Задачи заявки")).toBeInTheDocument();
+    expect(await screen.findByText("Задач пока нет.")).toBeInTheDocument();
     expect(leadTasks).toHaveBeenCalledWith(8, expect.any(AbortSignal));
     expect(tasks).not.toHaveBeenCalled(); expect(messages).not.toHaveBeenCalled();
   });

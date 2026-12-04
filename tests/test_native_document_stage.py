@@ -41,6 +41,7 @@ from core.services.native_document_stage import (
     move_document,
     stage_documents,
 )
+from tests.accounting.test_postgres import pg_factory  # noqa: F401
 
 ENTITY = "Document_SyntheticReceipt"
 SHARED_ENTITY = "Document_SyntheticShared"
@@ -169,6 +170,43 @@ def test_cutover_reuses_older_partition_and_preserves_a_verified_move(db):
     assert count(db) == 4
     assert db.scalar(select(func.count()).select_from(DocumentSourceMove)) == 1
     assert db.scalar(select(Revision.namespace).where(Revision.source_guid == original["source_guid"])) == "synthetic:jul-aug"
+
+
+@pytest.mark.asyncio
+async def test_cutover_rolls_back_first_full_batch_when_previous_version_conflicts(pg_factory):  # noqa: F811
+    original = row(401)
+    correction = row(401, version="v2", Date="2026-09-10T12:00:00")
+    key = ENTITY, original["source_guid"]
+    # The correction sorts into the second batch, after 400 eligible new documents.
+    rows = [row(number, Date="2026-10-10T12:00:00") for number in range(1, 401)] + [correction]
+    previous_namespace = "synthetic:archive-previous"
+    extended_namespace = "synthetic:archive-cutover"
+
+    def merge(session, previous_sha):
+        return merge_cutover_archive(
+            session, extended_namespace, rows, actor="synthetic-test", entity_scopes={ENTITY: BOUND},
+            organization_sha256=digest(ORG), period_start=START, period_end=datetime(2026, 12, 1),
+            expected_previous={key: previous_sha},
+        )
+
+    async with pg_factory.begin() as session:
+        assert (await session.run_sync(lambda sync: load(sync, [original], namespace=previous_namespace)))["created"] == 1
+    async with pg_factory.begin() as session:
+        with pytest.raises(DocumentStageConflict, match="EXPECTED_PREVIOUS_SHA"):
+            await session.run_sync(lambda sync: merge(sync, "0" * 64))
+    async with pg_factory.begin() as session:
+        [stored] = (await session.scalars(select(Revision))).all()
+        assert (stored.namespace, stored.source_text, stored.source_sha) == (
+            previous_namespace, original["source_text"], original["source_sha256"],
+        )
+        assert await session.scalar(select(func.count()).select_from(DocumentSourceMove)) == 0
+        accepted = await session.run_sync(lambda sync: merge(sync, original["source_sha256"]))
+        assert accepted == {"created": 400, "corrected": 0, "moved": 1, "replayed": 0, "held": 401}
+    async with pg_factory.begin() as session:
+        replayed = await session.run_sync(lambda sync: merge(sync, original["source_sha256"]))
+        assert replayed == {"created": 0, "corrected": 0, "moved": 0, "replayed": 401, "held": 401}
+        assert await session.scalar(select(func.count()).select_from(Revision)) == 402
+        assert await session.scalar(select(func.count()).select_from(DocumentSourceMove)) == 1
 
 
 def test_cutover_stops_when_earlier_archive_already_has_overlapping_active_sources(db):
