@@ -41,6 +41,8 @@ CRM-FIN-Q3-001-open-card-scope-v1 с cache_sha256 для bx_leads/bx_deals и so
 сверки с часовым поясом. Команда проверяет состав, не создавая базу данных.
 В отчёте ``cutover_blockers`` показывает неполноту свидетельств о правах CRM
 и деталях задач. Проверка не применяет настройки доступа.
+``task_pagination`` сверяет список задач, видимых экспортёру, и показывает,
+сколько ссылок из согласованного среза нашлось в нём. Это не проверка прав портала.
 Для compare-bitrix-open-scopes текущий срез задаётся теми же переменными,
 а предыдущий — IMPORT_BITRIX_PREVIOUS_CACHE_DIR, IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE,
 IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SHA256 и IMPORT_BITRIX_PREVIOUS_OPEN_SCOPE_SINCE.
@@ -337,6 +339,7 @@ class _PrivateCacheSnapshot:
     cache_format: str
     entries: Mapping[str, tuple[int, int, str]]
     comment_binary_bytes: int = 0
+    task_ids_from_pagination: frozenset[str] | None = None
 
 
 def _require_isolated_cache_snapshot(*, postgres_target: URL | None = None) -> _PrivateCacheSnapshot | None:
@@ -804,6 +807,7 @@ def _verify_private_cache(cache_dir: Path) -> _PrivateCacheSnapshot | None:
             ):
                 raise RuntimeError("PRIVATE_CACHE_NOT_LOADABLE")
         verified_entries: dict[str, tuple[int, int, str]] = {}
+        task_ids_from_pagination = None
         for name, expected in entries.items():
             if not isinstance(expected, dict):
                 raise RuntimeError("PRIVATE_CACHE_CHANGED")
@@ -812,11 +816,28 @@ def _verify_private_cache(cache_dir: Path) -> _PrivateCacheSnapshot | None:
                 raise RuntimeError("PRIVATE_CACHE_CHANGED")
             digest = hashlib.sha256()
             size = count = 0
+            paginated = name == "bx_tasks" and "pagination" in expected
+            if paginated:
+                from scripts.export_bitrix_private import (
+                    ExportError,
+                    _task_identity,
+                    _verified_task_pagination,
+                )
+
+                task_ids: set[str] = set()
             with path.open("rb") as stream:
                 for line in stream:
                     digest.update(line)
                     size += len(line)
                     count += 1
+                    if paginated:
+                        row = json.loads(line, object_pairs_hook=_json_object_without_duplicate_keys)
+                        if not isinstance(row, dict):
+                            raise RuntimeError("BITRIX_TASK_PAGINATION_INVALID")
+                        try:
+                            task_ids.add(_task_identity(row, "TASK_PAGINATION_EVIDENCE_MISMATCH"))
+                        except ExportError:
+                            raise RuntimeError("BITRIX_TASK_PAGINATION_INVALID") from None
             if (type(expected.get("records")) is not int or count != expected["records"]
                     or type(expected.get("bytes")) is not int or size != expected["bytes"]
                     or not isinstance(expected.get("sha256"), str)
@@ -825,6 +846,14 @@ def _verify_private_cache(cache_dir: Path) -> _PrivateCacheSnapshot | None:
             verified_entries[name] = (
                 expected["records"], expected["bytes"], expected["sha256"]
             )
+            if paginated:
+                if len(task_ids) != count:
+                    raise RuntimeError("BITRIX_TASK_PAGINATION_INVALID")
+                try:
+                    _verified_task_pagination(expected["pagination"], task_ids)
+                except ExportError:
+                    raise RuntimeError("BITRIX_TASK_PAGINATION_INVALID") from None
+                task_ids_from_pagination = frozenset(task_ids)
         cache_snapshot = _PrivateCacheSnapshot(
             cache_dir=cache_dir,
             cache_format=cache_format,
@@ -833,6 +862,7 @@ def _verify_private_cache(cache_dir: Path) -> _PrivateCacheSnapshot | None:
                 manifest["comment_binary_files"]["bytes"]
                 if cache_format == _PRIVATE_CACHE_V2_FORMAT else 0
             ),
+            task_ids_from_pagination=task_ids_from_pagination,
         )
         if cache_format in {_PRIVATE_CACHE_V2_FORMAT, _PRIVATE_CACHE_V3_FORMAT}:
             _verify_private_comment_binary_files(
@@ -3740,7 +3770,19 @@ def _read_bitrix_open_scope(
     if snapshot is None:
         raise ValueError("BITRIX_OPEN_SCOPE_CACHE_MISMATCH")
     rows = {name: _load_jsonl(name, snapshot) for name in _BITRIX_OPEN_CARD_GROUPS}
-    report, _, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
+    report, known_task_links, _ = _verify_bitrix_open_scope(snapshot, rows, scope_env=scope_env)
+    visible_task_ids = snapshot.task_ids_from_pagination
+    if visible_task_ids is not None:
+        pagination: dict[str, str | int] = {
+            "scope": "visible_to_connection", "task_count": len(visible_task_ids),
+        }
+        if known_task_links is not None:
+            referenced_task_ids = {
+                source_ref.removeprefix(_BITRIX_TASK_PREFIX) for source_ref, _ in known_task_links
+            }
+            pagination["captured_task_count"] = len(referenced_task_ids)
+            pagination["captured_tasks_missing"] = len(referenced_task_ids - visible_task_ids)
+        report["task_pagination"] = pagination
     return report, rows
 
 
@@ -7812,6 +7854,8 @@ def _safe_cli_diagnostic(exc: Exception) -> str:
         code = "DB_INTEGRITY"
     elif isinstance(exc, OperationalError):
         code = "DB_OPERATION"
+    elif isinstance(exc, RuntimeError) and str(exc) == "BITRIX_TASK_PAGINATION_INVALID":
+        code = str(exc)
     elif (
         isinstance(exc, RuntimeError)
         and str(exc)

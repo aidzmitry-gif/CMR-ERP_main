@@ -260,6 +260,10 @@ def test_rejects_mixed_or_duplicate_source_evidence(capture, source, field, muta
         ("stage-drift", "CARDS_MISMATCH"),
         ("owner-drift", "CARDS_MISMATCH"),
         ("duplicate-lead", "CARDS_MISMATCH"),
+        ("empty-task-pages", None),
+        ("matched-task-pages", None),
+        ("invalid-task-pages", "BITRIX_TASK_PAGINATION_INVALID"),
+        ("duplicate-task-pages", "BITRIX_TASK_PAGINATION_INVALID"),
     ],
 )
 def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, monkeypatch, tmp_path, capsys, change, code):
@@ -293,7 +297,28 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
         lead["ASSIGNED_BY_ID"] = "99"
     _write_jsonl(cache, "bx_leads", leads)
     _write_jsonl(cache, "bx_deals", [deal])
-    _seal_private_cache_for_test(cache)
+    has_task_pages = bool(change and change.endswith("task-pages"))
+    task_ids = [] if change == "empty-task-pages" else ["70"]
+    if has_task_pages:
+        task_rows = [{"id": task_id, "title": "Private task title"} for task_id in task_ids]
+        if change == "duplicate-task-pages":
+            task_rows *= 2
+        _write_jsonl(cache, "bx_tasks", task_rows)
+    _seal_private_cache_for_test(cache, include_tasks=has_task_pages)
+    if has_task_pages:
+        manifest_path = cache / "private-source-manifest.json"
+        manifest = json.loads(manifest_path.read_bytes())
+        manifest["cache"]["bx_tasks"]["pagination"] = {
+            "scope": "visible_to_connection", "api_total": len(task_ids),
+            "page_sizes": [50 if change == "invalid-task-pages" else len(task_ids)],
+            "task_ids_sha256": hashlib.sha256("\n".join(task_ids).encode()).hexdigest(),
+        }
+        manifest_body = json.dumps(manifest).encode()
+        manifest_path.write_bytes(manifest_body)
+        cache_format = manifest["format"]
+        (cache / "PRIVATE_CACHE_FORMAT").write_bytes(
+            f"{cache_format}:{hashlib.sha256(manifest_body).hexdigest()}\n".encode("ascii")
+        )
     approval_file = (tmp_path / "open-scope.json").resolve()
     body = json.dumps({
         "format": "CRM-FIN-Q3-001-open-card-scope-v1", "source": source,
@@ -321,18 +346,26 @@ def test_open_scope_cli_matches_pinned_active_cards_without_database(capture, mo
             importer._run_cli()
         assert failure.value.code == 2
         output = capsys.readouterr()
-        assert output.out == "" and output.err == f"import: failed; code=BITRIX_OPEN_SCOPE_{code}\n"
+        error_code = code if code.startswith("BITRIX_") else f"BITRIX_OPEN_SCOPE_{code}"
+        assert output.out == "" and output.err == f"import: failed; code={error_code}\n"
     else:
         importer._run_cli()
         output = capsys.readouterr()
         assert output.err == ""
-        assert json.loads(output.out) == {
+        expected = {
             "captured_at_utc": "2026-11-30T12:00:00+00:00", "open_card_counts": {"bx_leads": 1, "bx_deals": 1},
             "cutover_blockers": [
                 {"reason": "crm_access_policy_unverified", "cardCount": 2},
                 {"reason": "task_details_unverified", "taskReferenceCount": 1},
             ],
         }
+        if has_task_pages:
+            expected["task_pagination"] = {
+                "scope": "visible_to_connection", "task_count": len(task_ids),
+                "captured_task_count": 1, "captured_tasks_missing": 1 - len(task_ids),
+            }
+        assert "Private task title" not in output.out
+        assert json.loads(output.out) == expected
 
 
 @pytest.mark.parametrize("error", [None, "APPROVAL_INVALID", "CAPTURE_ORDER"])
